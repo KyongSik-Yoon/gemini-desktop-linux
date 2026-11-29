@@ -91,6 +91,8 @@ pub enum Icon {
     Flag,
     Progress,
     CornerDownRight,
+    Branch,
+    ArrowDown,
 }
 
 impl Icon {
@@ -193,10 +195,14 @@ impl Icon {
             Self::Progress => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="3.5 3.5"><circle cx="12" cy="12" r="8.5"/></svg>"#,
             // 후속 제안/빠른 답장 화살표 (↪)
             Self::CornerDownRight => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>"#,
+            // 분기 (Branch)
+            Self::Branch => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>"#,
+            // 아래 화살표 (맨 아래로 스크롤)
+            Self::ArrowDown => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="18 13 12 19 6 13"/></svg>"#,
         }
     }
 
-    const ALL: [Self; 49] = [
+    const ALL: [Self; 51] = [
         Self::Sparkle,
         Self::SidebarToggle,
         Self::NewChat,
@@ -246,10 +252,12 @@ impl Icon {
         Self::Flag,
         Self::Progress,
         Self::CornerDownRight,
+        Self::Branch,
+        Self::ArrowDown,
     ];
 
     fn cached_handle(self) -> svg::Handle {
-        static HANDLES: OnceLock<[svg::Handle; 49]> = OnceLock::new();
+        static HANDLES: OnceLock<[svg::Handle; 51]> = OnceLock::new();
         let table = HANDLES.get_or_init(|| Self::ALL.map(|icon| svg::Handle::from_memory(icon.raw_svg())));
         table[self as usize].clone()
     }

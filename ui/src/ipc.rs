@@ -1,9 +1,9 @@
-use iced::futures::{Stream, StreamExt};
+use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::stream;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 static CACHED_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -278,8 +278,9 @@ pub enum RemoteEvent {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ConversationSummary {
+    #[serde(default)]
     pub conversation_id: String,
     #[serde(default)]
     pub title: String,
@@ -510,6 +511,89 @@ pub struct ShareResponse {
     pub url: String,
     #[serde(default)]
     pub remote: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BranchConversationResponse {
+    #[serde(default)]
+    pub conversation: ConversationSummary,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct RemoteSkill {
+    #[serde(default)]
+    pub skill_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub is_shared: bool,
+    #[serde(default)]
+    pub updated_at_unix: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListSkillsResponse {
+    #[serde(default)]
+    pub skills: Vec<RemoteSkill>,
+    #[serde(default)]
+    pub next_page_token: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SetSkillEnabledResponse {
+    #[serde(default)]
+    pub skill: RemoteSkill,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QuotaContext {
+    #[serde(default)]
+    pub mode: i32,
+    #[serde(default)]
+    pub action: i32,
+    #[serde(default)]
+    pub user_tier: i32,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GeminiQuotaItem {
+    #[serde(default)]
+    pub context: QuotaContext,
+    #[serde(default)]
+    pub unit: i32,
+    #[serde(default)]
+    pub percentage: i32,
+    #[serde(default)]
+    pub next_refill_at_unix: i64,
+    #[serde(default)]
+    pub available_quota: f32,
+    #[serde(default)]
+    pub max_quota: f32,
+    #[serde(default)]
+    pub banner_text: String,
+    #[serde(default)]
+    pub subtitle_text: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GeminiQuotaResult {
+    #[serde(default)]
+    pub quotas: Vec<GeminiQuotaItem>,
+    #[serde(default)]
+    pub best_bard_mode_for_next_turn: String,
 }
 
 #[allow(dead_code)]
@@ -1116,6 +1200,48 @@ pub async fn get_usage() -> Result<UsageInfo, String> {
     request_json("GET", "/v1/usage", None).await
 }
 
+pub async fn get_quota() -> Result<GeminiQuotaResult, String> {
+    request_json("GET", "/v1/quota", None).await
+}
+
+pub async fn list_skills(force_refresh: bool) -> Result<ListSkillsResponse, String> {
+    let path = if force_refresh {
+        "/v1/skills?refresh=1"
+    } else {
+        "/v1/skills"
+    };
+    request_json("GET", path, None).await
+}
+
+pub async fn set_skill_enabled(skill_id: String, enabled: bool) -> Result<RemoteSkill, String> {
+    let enc_id = url_encode_query(&skill_id);
+    let body = serde_json::to_vec(&serde_json::json!({ "enabled": enabled }))
+        .map_err(|e| e.to_string())?;
+    let resp: SetSkillEnabledResponse =
+        request_json("PATCH", &format!("/v1/skills/{enc_id}"), Some(&body)).await?;
+    Ok(resp.skill)
+}
+
+pub async fn branch_conversation(
+    conv_id: String,
+    req_id: String,
+    resp_id: String,
+) -> Result<ConversationSummary, String> {
+    let enc_id = url_encode_query(&conv_id);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "request_id": req_id,
+        "response_id": resp_id,
+    }))
+    .map_err(|e| e.to_string())?;
+    let resp: BranchConversationResponse = request_json(
+        "POST",
+        &format!("/v1/conversations/{enc_id}/branch"),
+        Some(&body),
+    )
+    .await?;
+    Ok(resp.conversation)
+}
+
 pub async fn share_conversation(conv_id: String, title: String) -> Result<ShareResponse, String> {
     let enc_id = url_encode_query(&conv_id);
     let body = serde_json::to_vec(&serde_json::json!({ "title": title }))
@@ -1255,7 +1381,147 @@ impl LineBuffer {
     }
 }
 
-fn dispatch_chat_sse_event(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SseFrame {
+    event: String,
+    data: String,
+}
+
+/// Chunked 또는 Plain HTTP 바디를 공통 크기·CRLF 가드와 `LineBuffer`로 읽어 SSE 이벤트 단위로 반환한다.
+struct SseStreamReader<R> {
+    reader: R,
+    chunked: bool,
+    max_chunk_bytes: usize,
+    pending: LineBuffer,
+    cur_event: String,
+    cur_data: String,
+    eof: bool,
+}
+
+impl<R: AsyncBufRead + Unpin> SseStreamReader<R> {
+    fn new(reader: R, chunked: bool) -> Self {
+        Self::with_max_chunk_bytes(reader, chunked, MAX_HTTP_BODY_BYTES)
+    }
+
+    fn with_max_chunk_bytes(reader: R, chunked: bool, max_chunk_bytes: usize) -> Self {
+        Self {
+            reader,
+            chunked,
+            max_chunk_bytes,
+            pending: LineBuffer::default(),
+            cur_event: String::new(),
+            cur_data: String::new(),
+            eof: false,
+        }
+    }
+
+    async fn read_next_piece(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.chunked {
+            let mut size_line = String::new();
+            let n = self
+                .reader
+                .read_line(&mut size_line)
+                .await
+                .map_err(|e| format!("스트림 읽기 오류: {e}"))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let hex = size_line.trim().split(';').next().unwrap_or("0");
+            let sz = usize::from_str_radix(hex, 16)
+                .map_err(|e| format!("SSE chunk 크기 파싱 실패 ({hex}): {e}"))?;
+            if sz == 0 {
+                return Ok(None);
+            }
+            if sz > self.max_chunk_bytes {
+                return Err(format!(
+                    "SSE chunk 크기가 최대 허용 한도({}B)를 초과했습니다",
+                    self.max_chunk_bytes
+                ));
+            }
+            let mut buf = vec![0u8; sz];
+            self.reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| format!("SSE chunk 읽기 실패: {e}"))?;
+            let mut crlf = [0u8; 2];
+            self.reader
+                .read_exact(&mut crlf)
+                .await
+                .map_err(|e| format!("SSE chunk 종결 CRLF 읽기 실패: {e}"))?;
+            if crlf != *b"\r\n" {
+                return Err("SSE chunk 종결자가 CRLF가 아닙니다".into());
+            }
+            Ok(Some(buf))
+        } else {
+            let mut line = Vec::new();
+            let n = self
+                .reader
+                .read_until(b'\n', &mut line)
+                .await
+                .map_err(|e| format!("스트림 읽기 오류: {e}"))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if line.len() > self.max_chunk_bytes {
+                return Err(format!(
+                    "SSE 줄 크기가 최대 허용 한도({}B)를 초과했습니다",
+                    self.max_chunk_bytes
+                ));
+            }
+            Ok(Some(line))
+        }
+    }
+
+    fn apply_sse_line(&mut self, line: &str) {
+        if let Some(rest) = line.strip_prefix("event:") {
+            self.cur_event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !self.cur_data.is_empty() {
+                self.cur_data.push('\n');
+            }
+            self.cur_data.push_str(rest.trim());
+        }
+    }
+
+    async fn next_event(&mut self) -> Result<Option<SseFrame>, String> {
+        loop {
+            while let Some(line) = self.pending.take_next_utf8_line() {
+                if line.is_empty() {
+                    if !self.cur_data.is_empty() {
+                        return Ok(Some(SseFrame {
+                            event: std::mem::take(&mut self.cur_event),
+                            data: std::mem::take(&mut self.cur_data),
+                        }));
+                    }
+                    self.cur_event.clear();
+                } else {
+                    self.apply_sse_line(&line);
+                }
+            }
+
+            if self.eof {
+                // EOF 직전 개행 없이 남은 마지막 줄과 미플러시 이벤트를 정리한다.
+                if let Some(last_line) = self.pending.take_remaining_utf8_line() {
+                    self.apply_sse_line(&last_line);
+                }
+                if !self.cur_data.is_empty() {
+                    return Ok(Some(SseFrame {
+                        event: std::mem::take(&mut self.cur_event),
+                        data: std::mem::take(&mut self.cur_data),
+                    }));
+                }
+                return Ok(None);
+            }
+
+            match self.read_next_piece().await? {
+                Some(piece) => self.pending.extend_from_slice(&piece),
+                None => self.eof = true,
+            }
+        }
+    }
+}
+
+async fn dispatch_chat_sse_event(
     ev: &str,
     data: &str,
     tx: &mut iced::futures::channel::mpsc::Sender<StreamEvent>,
@@ -1267,8 +1533,7 @@ fn dispatch_chat_sse_event(
             .and_then(|v| v.get("error")?.as_str().map(String::from))
             .unwrap_or_else(|| data.to_string());
         *sent_terminal = true;
-        let _ = tx.try_send(StreamEvent::Error(msg));
-        return true;
+        return tx.send(StreamEvent::Error(msg)).await.is_ok();
     }
     if let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
         let item = if ev == "done" {
@@ -1277,7 +1542,7 @@ fn dispatch_chat_sse_event(
         } else {
             StreamEvent::Chunk(Box::new(chunk))
         };
-        if tx.try_send(item).is_err() {
+        if tx.send(item).await.is_err() {
             return false;
         }
     }
@@ -1290,16 +1555,16 @@ pub fn stream_chat(req: ChatStreamRequest) -> impl Stream<Item = StreamEvent> {
         let body = match serde_json::to_vec(&req) {
             Ok(b) => b,
             Err(e) => {
-                let _ = tx.try_send(StreamEvent::Error(e.to_string()));
+                let _ = tx.send(StreamEvent::Error(e.to_string())).await;
                 return;
             }
         };
 
-        let (status, chunked, _content_len, mut reader) =
+        let (status, chunked, _content_len, reader) =
             match send_http_request("POST", "/v1/chat/stream", Some(&body)).await {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = tx.try_send(StreamEvent::Error(e));
+                    let _ = tx.send(StreamEvent::Error(e)).await;
                     return;
                 }
             };
@@ -1307,127 +1572,47 @@ pub fn stream_chat(req: ChatStreamRequest) -> impl Stream<Item = StreamEvent> {
         if status >= 400 {
             let mut rest = Vec::new();
             let _ = reader.take(64 * 1024).read_to_end(&mut rest).await;
-            let _ = tx.try_send(StreamEvent::Error(format!(
-                "HTTP {status}: {}",
-                String::from_utf8_lossy(&rest)
-            )));
+            let _ = tx
+                .send(StreamEvent::Error(format!(
+                    "HTTP {status}: {}",
+                    String::from_utf8_lossy(&rest)
+                )))
+                .await;
             return;
         }
 
-        let mut pending = LineBuffer::default();
-        let mut cur_event = String::new();
-        let mut cur_data = String::new();
+        let mut sse = SseStreamReader::new(reader, chunked);
         let mut sent_terminal = false;
 
         loop {
-            let piece: Vec<u8> = if chunked {
-                let mut size_line = String::new();
-                match reader.read_line(&mut size_line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let hex = size_line.trim().split(';').next().unwrap_or("0");
-                        let sz = match usize::from_str_radix(hex, 16) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                sent_terminal = true;
-                                let _ = tx.try_send(StreamEvent::Error(format!(
-                                    "SSE chunk 크기 파싱 실패 ({hex}): {e}"
-                                )));
-                                break;
-                            }
-                        };
-                        if sz == 0 {
-                            break;
-                        }
-                        if sz > MAX_HTTP_BODY_BYTES {
-                            sent_terminal = true;
-                            let _ = tx.try_send(StreamEvent::Error(
-                                "SSE chunk 크기가 최대 허용 한도를 초과했습니다".into(),
-                            ));
-                            break;
-                        }
-                        let mut buf = vec![0u8; sz];
-                        if let Err(e) = reader.read_exact(&mut buf).await {
-                            sent_terminal = true;
-                            let _ = tx.try_send(StreamEvent::Error(format!(
-                                "SSE chunk 읽기 실패: {e}"
-                            )));
-                            break;
-                        }
-                        let mut crlf = [0u8; 2];
-                        if let Err(e) = reader.read_exact(&mut crlf).await {
-                            sent_terminal = true;
-                            let _ = tx.try_send(StreamEvent::Error(format!(
-                                "SSE chunk 종결 CRLF 읽기 실패: {e}"
-                            )));
-                            break;
-                        }
-                        buf
-                    }
-                    Err(e) => {
-                        sent_terminal = true;
-                        let _ = tx.try_send(StreamEvent::Error(format!("스트림 읽기 오류: {e}")));
-                        break;
+            match sse.next_event().await {
+                Ok(Some(frame)) => {
+                    if !dispatch_chat_sse_event(
+                        &frame.event,
+                        &frame.data,
+                        &mut tx,
+                        &mut sent_terminal,
+                    )
+                    .await
+                    {
+                        return;
                     }
                 }
-            } else {
-                let mut line = Vec::new();
-                match reader.read_until(b'\n', &mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => line,
-                    Err(e) => {
-                        sent_terminal = true;
-                        let _ = tx.try_send(StreamEvent::Error(format!("스트림 읽기 오류: {e}")));
-                        break;
-                    }
-                }
-            };
-
-            pending.extend_from_slice(&piece);
-            while let Some(line) = pending.take_next_utf8_line() {
-                if line.is_empty() {
-                    if !cur_data.is_empty() {
-                        let ev = std::mem::take(&mut cur_event);
-                        let data = std::mem::take(&mut cur_data);
-                        if !dispatch_chat_sse_event(&ev, &data, &mut tx, &mut sent_terminal) {
-                            return;
-                        }
-                    } else {
-                        cur_event.clear();
-                    }
-                } else if let Some(rest) = line.strip_prefix("event:") {
-                    cur_event = rest.trim().to_string();
-                } else if let Some(rest) = line.strip_prefix("data:") {
-                    if !cur_data.is_empty() {
-                        cur_data.push('\n');
-                    }
-                    cur_data.push_str(rest.trim());
+                Ok(None) => break,
+                Err(e) => {
+                    sent_terminal = true;
+                    let _ = tx.send(StreamEvent::Error(e)).await;
+                    break;
                 }
             }
         }
 
-        // EOF 직전 개행 없이 남은 마지막 줄과 미플러시 이벤트를 정리한다.
-        if let Some(last_line) = pending.take_remaining_utf8_line() {
-            if let Some(rest) = last_line.strip_prefix("event:") {
-                cur_event = rest.trim().to_string();
-            } else if let Some(rest) = last_line.strip_prefix("data:") {
-                if !cur_data.is_empty() {
-                    cur_data.push('\n');
-                }
-                cur_data.push_str(rest.trim());
-            }
-        }
-        if !cur_data.is_empty() {
-            let ev = std::mem::take(&mut cur_event);
-            let data = std::mem::take(&mut cur_data);
-            if !dispatch_chat_sse_event(&ev, &data, &mut tx, &mut sent_terminal) {
-                return;
-            }
-        }
         if !sent_terminal {
-            let _ = tx.try_send(StreamEvent::Error(
-                "스트림이 완료 신호 없이 종료되었습니다".into(),
-            ));
+            let _ = tx
+                .send(StreamEvent::Error(
+                    "스트림이 완료 신호 없이 종료되었습니다".into(),
+                ))
+                .await;
         }
     })
     .boxed()
@@ -1439,75 +1624,24 @@ pub fn stream_remote_events() -> impl Stream<Item = RemoteEvent> {
         32,
         move |mut tx: iced::futures::channel::mpsc::Sender<RemoteEvent>| async move {
             loop {
-                if let Ok((status, chunked, _content_len, mut reader)) =
+                if let Ok((status, chunked, _content_len, reader)) =
                     send_http_request("GET", "/v1/remote/events", None).await
                     && status < 400
                 {
-                    let mut pending = LineBuffer::default();
-                    let mut cur_event = String::new();
-                    let mut cur_data = String::new();
-
-                    loop {
-                        let piece: Vec<u8> = if chunked {
-                            let mut size_line = String::new();
-                            match reader.read_line(&mut size_line).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    let hex = size_line.trim().split(';').next().unwrap_or("0");
-                                    let Ok(sz) = usize::from_str_radix(hex, 16) else {
-                                        break;
-                                    };
-                                    if sz == 0 {
-                                        break;
-                                    }
-                                    let mut buf = vec![0u8; sz];
-                                    if reader.read_exact(&mut buf).await.is_err() {
-                                        break;
-                                    }
-                                    let mut crlf = [0u8; 2];
-                                    let _ = reader.read_exact(&mut crlf).await;
-                                    buf
-                                }
+                    let mut sse = SseStreamReader::new(reader, chunked);
+                    while let Ok(Some(frame)) = sse.next_event().await {
+                        if frame.event == "status" {
+                            if let Ok(snap) =
+                                serde_json::from_str::<RemoteStatusSnapshot>(&frame.data)
+                                && tx.send(RemoteEvent::Status(snap)).await.is_err()
+                            {
+                                return;
                             }
-                        } else {
-                            let mut line = Vec::new();
-                            match reader.read_until(b'\n', &mut line).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => line,
-                            }
-                        };
-
-                        pending.extend_from_slice(&piece);
-                        while let Some(line) = pending.take_next_utf8_line() {
-                            if line.is_empty() {
-                                if !cur_data.is_empty() {
-                                    let ev = std::mem::take(&mut cur_event);
-                                    let data = std::mem::take(&mut cur_data);
-                                    if ev == "status" {
-                                        if let Ok(snap) =
-                                            serde_json::from_str::<RemoteStatusSnapshot>(&data)
-                                            && tx.try_send(RemoteEvent::Status(snap)).is_err()
-                                        {
-                                            return;
-                                        }
-                                    } else if ev == "tool"
-                                        && let Ok(tool_ev) =
-                                            serde_json::from_str::<ToolExecEvent>(&data)
-                                        && tx.try_send(RemoteEvent::Tool(tool_ev)).is_err()
-                                    {
-                                        return;
-                                    }
-                                } else {
-                                    cur_event.clear();
-                                }
-                            } else if let Some(rest) = line.strip_prefix("event:") {
-                                cur_event = rest.trim().to_string();
-                            } else if let Some(rest) = line.strip_prefix("data:") {
-                                if !cur_data.is_empty() {
-                                    cur_data.push('\n');
-                                }
-                                cur_data.push_str(rest.trim());
-                            }
+                        } else if frame.event == "tool"
+                            && let Ok(tool_ev) = serde_json::from_str::<ToolExecEvent>(&frame.data)
+                            && tx.send(RemoteEvent::Tool(tool_ev)).await.is_err()
+                        {
+                            return;
                         }
                     }
                 }
@@ -1592,5 +1726,173 @@ mod tests {
             serde_json::from_str("{}").expect("빈 UIPreferences 역직렬화 성공");
         assert!(minimal.close_to_tray);
         assert_eq!(minimal.sidebar_width, 0);
+    }
+
+    #[test]
+    fn sse_백프레셔로_포화_채널에서_유실_방지_및_수신자_해제_감지() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("테스트 런타임 생성");
+        rt.block_on(async {
+            let (mut tx, mut rx) = iced::futures::channel::mpsc::channel::<StreamEvent>(1);
+            let producer = tokio::spawn(async move {
+                let mut sent_terminal = false;
+                assert!(
+                    dispatch_chat_sse_event(
+                        "chunk",
+                        r#"{"delta":"첫번째"}"#,
+                        &mut tx,
+                        &mut sent_terminal,
+                    )
+                    .await
+                );
+                assert!(!sent_terminal);
+                assert!(
+                    dispatch_chat_sse_event(
+                        "chunk",
+                        r#"{"delta":"두번째"}"#,
+                        &mut tx,
+                        &mut sent_terminal,
+                    )
+                    .await
+                );
+                assert!(
+                    dispatch_chat_sse_event(
+                        "done",
+                        r#"{"text":"첫번째두번째","done":true}"#,
+                        &mut tx,
+                        &mut sent_terminal,
+                    )
+                    .await
+                );
+                assert!(sent_terminal);
+            });
+
+            let mut received = Vec::new();
+            while let Some(ev) = rx.next().await {
+                received.push(ev);
+            }
+            producer.await.expect("프로듀서 정상 종료");
+            assert_eq!(received.len(), 3);
+            assert!(matches!(&received[0], StreamEvent::Chunk(c) if c.delta == "첫번째"));
+            assert!(matches!(&received[1], StreamEvent::Chunk(c) if c.delta == "두번째"));
+            assert!(matches!(&received[2], StreamEvent::Done(c) if c.text == "첫번째두번째"));
+
+            // 수신자가 해제된 경우에는 false를 반환해 스트림을 중단한다.
+            let (mut tx2, rx2) = iced::futures::channel::mpsc::channel::<StreamEvent>(1);
+            drop(rx2);
+            let mut sent_terminal = false;
+            assert!(
+                !dispatch_chat_sse_event(
+                    "error",
+                    r#"{"error":"boom"}"#,
+                    &mut tx2,
+                    &mut sent_terminal,
+                )
+                .await
+            );
+            assert!(sent_terminal);
+        });
+    }
+
+    #[test]
+    fn 공통_sse_리더_청크_크기_상한_및_crlf_오류_검증() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("테스트 런타임 생성");
+        rt.block_on(async {
+            // 1) 정상 chunked SSE 다중 이벤트 복원
+            let ev1 = "event: status\ndata: {\"remote_enabled\":true}\n\n";
+            let ev2 = "event: tool\ndata: {\"tool_name\":\"bash\"}\n\n";
+            let chunked_raw = format!(
+                "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                ev1.len(),
+                ev1,
+                ev2.len(),
+                ev2
+            );
+            let mut reader = SseStreamReader::new(BufReader::new(chunked_raw.as_bytes()), true);
+            assert_eq!(
+                reader.next_event().await.unwrap(),
+                Some(SseFrame {
+                    event: "status".into(),
+                    data: "{\"remote_enabled\":true}".into(),
+                })
+            );
+            assert_eq!(
+                reader.next_event().await.unwrap(),
+                Some(SseFrame {
+                    event: "tool".into(),
+                    data: "{\"tool_name\":\"bash\"}".into(),
+                })
+            );
+            assert_eq!(reader.next_event().await.unwrap(), None);
+
+            // 2) MAX_HTTP_BODY_BYTES 초과 청크 크기 거부 (메모리 할당 전 즉시 차단)
+            let oversized = format!("{:x}\r\n", MAX_HTTP_BODY_BYTES + 1);
+            let mut over_reader = SseStreamReader::new(BufReader::new(oversized.as_bytes()), true);
+            let err = over_reader
+                .next_event()
+                .await
+                .expect_err("최대 청크 크기 초과 시 오류 반환");
+            assert!(err.contains("최대 허용 한도"), "err={err}");
+
+            // 3) 청크 종결 CRLF 누락/오류 감지
+            let truncated_crlf = b"4\r\ndata";
+            let mut crlf_reader = SseStreamReader::new(BufReader::new(&truncated_crlf[..]), true);
+            let crlf_err = crlf_reader
+                .next_event()
+                .await
+                .expect_err("CRLF 누락 시 오류 반환");
+            assert!(crlf_err.contains("CRLF"), "crlf_err={crlf_err}");
+
+            let bad_crlf = b"4\r\ndataXX";
+            let mut bad_crlf_reader = SseStreamReader::new(BufReader::new(&bad_crlf[..]), true);
+            let bad_err = bad_crlf_reader
+                .next_event()
+                .await
+                .expect_err("잘못된 CRLF 시 오류 반환");
+            assert!(bad_err.contains("CRLF"), "bad_err={bad_err}");
+
+            // 4) Plain SSE 개행 없는 마지막 줄 플러시
+            let plain_raw = b"event: done\ndata: {\"ok\":true}";
+            let mut plain_reader = SseStreamReader::new(BufReader::new(&plain_raw[..]), false);
+            assert_eq!(
+                plain_reader.next_event().await.unwrap(),
+                Some(SseFrame {
+                    event: "done".into(),
+                    data: "{\"ok\":true}".into(),
+                })
+            );
+            assert_eq!(plain_reader.next_event().await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn 신규_v150_dto_하위호환_역직렬화() {
+        let br: BranchConversationResponse = serde_json::from_str(
+            r#"{"conversation":{"conversation_id":"c_br","title":"분기됨","unknown_field":1}}"#,
+        )
+        .expect("BranchConversationResponse 파싱");
+        assert_eq!(br.conversation.conversation_id, "c_br");
+        assert_eq!(br.conversation.title, "분기됨");
+
+        let sk: ListSkillsResponse = serde_json::from_str(
+            r#"{"skills":[{"skill_id":"s1","display_name":"리뷰어","enabled":true,"is_shared":true,"extra":42}]}"#,
+        )
+        .expect("ListSkillsResponse 파싱");
+        assert_eq!(sk.skills.len(), 1);
+        assert!(sk.skills[0].enabled);
+        assert!(sk.skills[0].is_shared);
+
+        let qt: GeminiQuotaResult = serde_json::from_str(
+            r#"{"quotas":[{"unit":2,"percentage":0,"available_quota":11999,"max_quota":12000,"banner_text":"정상"}],"best_bard_mode_for_next_turn":"neon"}"#,
+        )
+        .expect("GeminiQuotaResult 파싱");
+        assert_eq!(qt.quotas.len(), 1);
+        assert_eq!(qt.quotas[0].available_quota, 11999.0);
+        assert_eq!(qt.best_bard_mode_for_next_turn, "neon");
     }
 }

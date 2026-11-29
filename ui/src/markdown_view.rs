@@ -24,14 +24,39 @@ pub(crate) enum CopyTarget {
     CanvasPreview,
 }
 
+/// Canvas 아티팩트 카드 렌더링 시 매 프레임 줄 수·형식 재스캔을 피하기 위한 사전 계산 메타데이터.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArtifactRenderMeta {
+    pub(crate) line_count: usize,
+    pub(crate) is_markdown: bool,
+    pub(crate) is_html: bool,
+}
+
+impl ArtifactRenderMeta {
+    pub(crate) fn from_artifact(art: &TurnArtifact) -> Self {
+        let trimmed_head = art.content.trim_start();
+        let is_html = art.language.eq_ignore_ascii_case("html")
+            || art.language.eq_ignore_ascii_case("htm")
+            || starts_with_ignore_ascii_case(trimmed_head, "<!doctype html")
+            || starts_with_ignore_ascii_case(trimmed_head, "<html");
+        Self {
+            line_count: art.content.lines().count(),
+            is_markdown: is_markdown_artifact(art),
+            is_html,
+        }
+    }
+}
+
 /// 마크다운 렌더링 시 인라인 생성 이미지·Canvas 아티팩트 매칭에 사용하는 컨텍스트.
 pub(crate) struct RenderContext<'a> {
     pub(crate) message_idx: usize,
     pub(crate) copy_target: CopyTarget,
     pub(crate) generated_images: &'a [GeneratedImage],
     pub(crate) artifacts: &'a [TurnArtifact],
+    pub(crate) artifact_metas: &'a [ArtifactRenderMeta],
     pub(crate) image_cache: &'a HashMap<String, image::Handle>,
     pub(crate) failed_images: &'a HashSet<String>,
+    pub(crate) inflight_images: &'a HashSet<String>,
 }
 
 /// 마크다운 원문을 일반 마크다운·커스텀 GFM 표·생성 이미지·Canvas 플레이스홀더 블록으로 분할 보관한다.
@@ -1433,7 +1458,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
                         items.as_slice()
                     }
                 };
-                let number = text(format!("{}.", start + i as u64))
+                let number = text(format!("{}.", start.saturating_add(i as u64)))
                     .size(settings.text_size)
                     .line_height(text::LineHeight::Relative(BODY_LINE_HEIGHT))
                     .font(font_medium())
@@ -2040,7 +2065,6 @@ impl<'p> GeminiMarkdownViewer<'p> {
             .into()
         } else if ctx.failed_images.contains(&cache_key) {
             let retry_key = cache_key.clone();
-            let retry_url = img_meta.url.clone();
             container(
                 column![
                     row![
@@ -2052,7 +2076,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
                     .spacing(8)
                     .align_y(Alignment::Center),
                     button(text(t(loc, "다시 시도")).size(12).color(accent))
-                        .on_press(Message::RetryImageLoad(retry_key, retry_url))
+                        .on_press(Message::RetryLibraryImage(retry_key))
                         .padding([5, 12])
                         .style(move |_, status| {
                             let hovered = matches!(status, button::Status::Hovered);
@@ -2092,7 +2116,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
                 ..container::Style::default()
             })
             .into()
-        } else {
+        } else if ctx.inflight_images.contains(&cache_key) {
             container(
                 row![
                     Icon::Image.view(18.0, text_secondary),
@@ -2105,6 +2129,62 @@ impl<'p> GeminiMarkdownViewer<'p> {
             )
             .width(Fill)
             .height(Length::Fixed(180.0))
+            .center(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg_thought)),
+                border: Border {
+                    radius: iced::border::Radius {
+                        top_left: 13.0,
+                        top_right: 13.0,
+                        bottom_right: 0.0,
+                        bottom_left: 0.0,
+                    },
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            })
+            .into()
+        } else {
+            let retry_key = cache_key.clone();
+            let unloaded_msg = if loc.is_en() {
+                "Image not cached"
+            } else {
+                "캐시에서 비워진 이미지"
+            };
+            container(
+                column![
+                    row![
+                        Icon::Image.view(18.0, text_secondary),
+                        text(unloaded_msg).size(13).color(text_secondary),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    button(text(t(loc, "다시 시도")).size(12).color(accent))
+                        .on_press(Message::RetryLibraryImage(retry_key))
+                        .padding([5, 12])
+                        .style(move |_, status| {
+                            let hovered = matches!(status, button::Status::Hovered);
+                            button::Style {
+                                background: Some(Background::Color(if hovered {
+                                    bg_hover
+                                } else {
+                                    bg_card
+                                })),
+                                text_color: accent,
+                                border: Border {
+                                    radius: 8.0.into(),
+                                    width: 1.0,
+                                    color: border_col,
+                                },
+                                ..button::Style::default()
+                            }
+                        }),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Fill)
+            .height(Length::Fixed(150.0))
             .center(Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(bg_thought)),
@@ -2220,8 +2300,13 @@ impl<'p> GeminiMarkdownViewer<'p> {
         } else {
             art.title.clone()
         };
-        let line_count = art.content.lines().count();
-        let is_md = is_markdown_artifact(art);
+        let meta = ctx
+            .artifact_metas
+            .get(canvas_idx)
+            .copied()
+            .unwrap_or_else(|| ArtifactRenderMeta::from_artifact(art));
+        let line_count = meta.line_count;
+        let is_md = meta.is_markdown;
         let lang_label = if !art.language.is_empty() {
             art.language.as_str()
         } else if is_md {
@@ -2290,12 +2375,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
             );
         }
 
-        let trimmed_head = art.content.trim_start();
-        let is_html = art.language.eq_ignore_ascii_case("html")
-            || art.language.eq_ignore_ascii_case("htm")
-            || starts_with_ignore_ascii_case(trimmed_head, "<!doctype html")
-            || starts_with_ignore_ascii_case(trimmed_head, "<html");
-        if is_html && !art.content.is_empty() {
+        if meta.is_html && !art.content.is_empty() {
             actions = actions.push(
                 button(text(t(loc, "브라우저에서 실행")).size(12).color(accent))
                     .on_press(Message::RunCanvasHtml(ctx.message_idx, resolved_idx))
@@ -2764,5 +2844,35 @@ mod tests {
             Span::new(")"),
         ];
         assert!(is_parenthesized_citation_span(&cite_spans, 1));
+    }
+
+    #[test]
+    fn canvas_아티팩트_사전계산_메타데이터_정확성() {
+        use super::ArtifactRenderMeta;
+        use crate::ipc::TurnArtifact;
+
+        let md_art = TurnArtifact {
+            id: "a1".into(),
+            title: "리포트".into(),
+            language: String::new(),
+            content: "# 제목\n\n본문 1줄\n본문 2줄".into(),
+            url: String::new(),
+        };
+        let md_meta = ArtifactRenderMeta::from_artifact(&md_art);
+        assert_eq!(md_meta.line_count, 4);
+        assert!(md_meta.is_markdown);
+        assert!(!md_meta.is_html);
+
+        let html_art = TurnArtifact {
+            id: "a2".into(),
+            title: "데모".into(),
+            language: String::new(),
+            content: "<!DOCTYPE html>\n<html>\n<body>hi</body>\n</html>".into(),
+            url: String::new(),
+        };
+        let html_meta = ArtifactRenderMeta::from_artifact(&html_art);
+        assert_eq!(html_meta.line_count, 4);
+        assert!(!html_meta.is_markdown);
+        assert!(html_meta.is_html);
     }
 }

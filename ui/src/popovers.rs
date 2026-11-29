@@ -1,6 +1,6 @@
-use crate::i18n::{pick, t};
+use crate::i18n::{LanguagePref, pick, t};
 use crate::icons::Icon;
-use crate::theme::{font_medium, font_regular};
+use crate::theme::{ThemeMode, font_medium, font_regular};
 use crate::{
     ActiveSection, App, CONTENT_MAX_WIDTH, ComposerMode, ConvFilter, FEATURE_MODE_CANVAS,
     FEATURE_MODE_DEEP_RESEARCH, FEATURE_MODE_GUIDED_LEARNING, FEATURE_MODE_IMAGE,
@@ -47,6 +47,24 @@ fn popover_divider<'a>(color: Color) -> Element<'a, Message> {
             ..container::Style::default()
         })
         .into()
+}
+
+pub(crate) fn more_popover_top(sidebar_scroll_y: f32, window_height: f32) -> f32 {
+    let est_menu_h = 96.0;
+    let max_top = (window_height - est_menu_h - 20.0).max(56.0);
+    (235.0 - sidebar_scroll_y).clamp(56.0, max_top)
+}
+
+pub(crate) fn filter_popover_top(
+    notebooks_len: usize,
+    sidebar_scroll_y: f32,
+    window_height: f32,
+) -> f32 {
+    let nb_visible = notebooks_len.min(3) as f32;
+    let raw_top = 50.0 + 214.0 + (100.0 + nb_visible * 33.0) + 44.0 - sidebar_scroll_y;
+    let est_menu_h = 212.0;
+    let max_top = (window_height - est_menu_h - 20.0).max(56.0);
+    raw_top.clamp(56.0, max_top)
 }
 
 impl App {
@@ -232,6 +250,13 @@ impl App {
                 pi_on,
                 Some(pi_badge.into()),
                 Message::TogglePersonalIntelligence,
+            ));
+            list = list.push(menu_item(
+                Icon::Laptop,
+                t(loc, "태스크 모드"),
+                false,
+                None,
+                Message::SetComposerMode(ComposerMode::Task),
             ));
         }
 
@@ -663,7 +688,7 @@ impl App {
         stack![backdrop, positioned].width(Fill).height(Fill).into()
     }
 
-    /// 사이드바 `더보기` 클릭 시 우측에 뜨는 플로팅 팝오버 (`맞춤설정`, `동영상`, `Gems`).
+    /// 사이드바 `더보기` 클릭 시 우측에 뜨는 플로팅 팝오버 (`맞춤설정`, `동영상` — 공식 앱 1:1 구성, Gems는 설정으로 이동).
     pub(crate) fn view_more_popover_overlay(&self) -> Element<'_, Message> {
         let pal = &self.palette;
         let loc = self.locale;
@@ -723,12 +748,6 @@ impl App {
                 self.active_section == ActiveSection::Videos,
                 ActiveSection::Videos,
             ),
-            item(
-                Icon::Gem,
-                "Gems",
-                self.active_section == ActiveSection::GemsHub,
-                ActiveSection::GemsHub,
-            ),
         ]
         .spacing(2);
 
@@ -736,9 +755,10 @@ impl App {
         let backdrop = mouse_area(container(space::horizontal()).width(Fill).height(Fill))
             .on_press(Message::CloseMoreMenu);
 
+        let top = more_popover_top(self.sidebar_scroll_y, self.window_height);
         let positioned = container(card)
             .padding(Padding {
-                top: 235.0,
+                top,
                 right: 0.0,
                 bottom: 0.0,
                 left: (self.sidebar_width - 36.0).max(16.0),
@@ -773,15 +793,32 @@ impl App {
         for (filter, icon_opt) in options {
             let selected = self.conv_filter == filter;
             let mut r = row![].spacing(9).align_y(Alignment::Center);
-            if let Some(ic) = icon_opt {
+            if filter == ConvFilter::Ready {
+                // 원본 앱과 동일하게 '준비됨'은 파란 원형 점으로 표시한다.
+                let dot = container(space::horizontal())
+                    .width(Length::Fixed(8.0))
+                    .height(Length::Fixed(8.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(accent)),
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    });
+                r = r.push(
+                    container(dot)
+                        .width(Length::Fixed(15.0))
+                        .center_x(Length::Fixed(15.0)),
+                );
+            } else if let Some(ic) = icon_opt {
                 let ic_col = match filter {
-                    ConvFilter::Ready => accent,
                     ConvFilter::NeedsAttention => pal.warning,
                     _ => text_primary,
                 };
                 r = r.push(ic.view(15.0, ic_col));
             } else {
-                r = r.push(space::horizontal().width(Length::Fixed(15.0)));
+                r = r.push(Icon::Filter.view(14.5, text_primary));
             }
             r = r
                 .push(
@@ -825,9 +862,14 @@ impl App {
         let backdrop = mouse_area(container(space::horizontal()).width(Fill).height(Fill))
             .on_press(Message::CloseFilterMenu);
 
+        let top = filter_popover_top(
+            self.notebooks.len(),
+            self.sidebar_scroll_y,
+            self.window_height,
+        );
         let positioned = container(card)
             .padding(Padding {
-                top: 420.0,
+                top,
                 right: 0.0,
                 bottom: 0.0,
                 left: (self.sidebar_width - 88.0).max(16.0),
@@ -1049,7 +1091,7 @@ impl App {
 
         let active_id = self
             .selected_target_device()
-            .map(|d| d.device_id);
+            .map(|d| d.device_id.as_str());
         let devices = self.available_remote_devices();
 
         let mut list = column![
@@ -1074,9 +1116,8 @@ impl App {
             );
         } else {
             for d in devices {
-                let is_selected = active_id
-                    .as_ref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&d.device_id));
+                let is_selected =
+                    active_id.is_some_and(|id| id.eq_ignore_ascii_case(&d.device_id));
                 let is_local = !self.remote_status.device_id.is_empty()
                     && d.device_id
                         .eq_ignore_ascii_case(&self.remote_status.device_id);
@@ -1123,7 +1164,7 @@ impl App {
                                 ..container::Style::default()
                             }),
                         Icon::Laptop.view(14.0, text_primary),
-                        text(d.device_name.clone())
+                        text(&d.device_name)
                             .size(13.5)
                             .font(font_medium())
                             .color(if is_selected { text_strong } else { text_primary }),
@@ -1256,6 +1297,339 @@ impl App {
             .height(Fill)
             .into()
         };
+
+        stack![backdrop, positioned].width(Fill).height(Fill).into()
+    }
+
+    /// 사이드바 하단 `⚙` 클릭 시 표시되는 공식 앱 1:1 드롭업 설정 메뉴 팝오버.
+    pub(crate) fn view_settings_popover_overlay<'a>(&'a self) -> Element<'a, Message> {
+        let pal = &self.palette;
+        let loc = self.locale;
+        let bg_popover = pal.bg_popover;
+        let bg_hover = pal.bg_hover;
+        let accent_soft = pal.accent_soft;
+        let border_subtle = pal.border_subtle;
+        let text_primary = pal.text_primary;
+        let text_strong = pal.text_strong;
+        let text_secondary = pal.text_secondary;
+        let text_muted = pal.text_muted;
+        let accent = pal.accent;
+
+        let section_hdr = |label: &'static str| {
+            container(
+                text(label)
+                    .size(11.5)
+                    .font(font_medium())
+                    .color(text_muted),
+            )
+            .padding(Padding {
+                top: 8.0,
+                right: 12.0,
+                bottom: 4.0,
+                left: 12.0,
+            })
+        };
+
+        let menu_row = |icon: Icon,
+                        label: &'static str,
+                        trailing: Option<Element<'a, Message>>,
+                        msg: Message|
+         -> button::Button<'a, Message> {
+            let mut r = row![
+                icon.view(16.0, text_primary),
+                text(label).size(13.5).color(text_primary),
+                space::horizontal(),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if let Some(tr) = trailing {
+                r = r.push(tr);
+            }
+            button(r)
+                .on_press(msg)
+                .width(Fill)
+                .padding([8, 12])
+                .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 10.0))
+        };
+
+        let theme_chev = if self.settings_theme_sub {
+            Icon::ChevronUp.view(14.0, text_secondary)
+        } else {
+            Icon::ChevronRight.view(14.0, text_secondary)
+        };
+        let lang_chev = if self.settings_lang_sub {
+            Icon::ChevronUp.view(14.0, text_secondary)
+        } else {
+            Icon::ChevronRight.view(14.0, text_secondary)
+        };
+
+        let mut list = column![
+            section_hdr(t(loc, "계정")),
+            menu_row(
+                Icon::Clock,
+                t(loc, "사용량 한도"),
+                None,
+                Message::SwitchSection(ActiveSection::UsageLimits),
+            ),
+            popover_divider(border_subtle),
+            section_hdr(t(loc, "환경설정")),
+            menu_row(
+                Icon::Sparkle,
+                t(loc, "개인 인텔리전스"),
+                None,
+                Message::SwitchSection(ActiveSection::Personalize),
+            ),
+            menu_row(Icon::Gem, "Gems", None, Message::OpenGemsFromSettings),
+            menu_row(
+                Icon::Tune,
+                t(loc, "테마"),
+                Some(
+                    row![
+                        text(self.theme_mode.label_for(loc))
+                            .size(11.5)
+                            .color(text_secondary),
+                        theme_chev,
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into(),
+                ),
+                Message::ToggleSettingsThemeSub,
+            ),
+        ]
+        .spacing(1);
+
+        if self.settings_theme_sub {
+            let mut sub = row![].spacing(4).padding(Padding {
+                top: 2.0,
+                right: 10.0,
+                bottom: 4.0,
+                left: 34.0,
+            });
+            for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                let active = self.theme_mode == mode;
+                sub = sub.push(
+                    button(
+                        text(mode.label_for(loc))
+                            .size(12)
+                            .font(if active { font_medium() } else { font_regular() })
+                            .color(if active { accent } else { text_primary }),
+                    )
+                    .on_press(Message::SetThemeMode(mode))
+                    .padding([5, 10])
+                    .style(move |_, status| {
+                        let h = matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if active {
+                                accent_soft
+                            } else if h {
+                                bg_hover
+                            } else {
+                                Color::TRANSPARENT
+                            })),
+                            text_color: if active { accent } else { text_primary },
+                            border: Border {
+                                radius: 10.0.into(),
+                                width: if active { 1.0 } else { 0.0 },
+                                color: accent,
+                            },
+                            ..button::Style::default()
+                        }
+                    }),
+                );
+            }
+            list = list.push(sub);
+        }
+
+        list = list.push(menu_row(
+            Icon::Book,
+            t(loc, "언어"),
+            Some(
+                row![
+                    text(self.language_pref.label(loc))
+                        .size(11.5)
+                        .color(text_secondary),
+                    lang_chev,
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into(),
+            ),
+            Message::ToggleSettingsLangSub,
+        ));
+
+        if self.settings_lang_sub {
+            let mut sub = row![].spacing(4).padding(Padding {
+                top: 2.0,
+                right: 10.0,
+                bottom: 4.0,
+                left: 34.0,
+            });
+            for pref in [LanguagePref::System, LanguagePref::Ko, LanguagePref::En] {
+                let active = self.language_pref == pref;
+                sub = sub.push(
+                    button(
+                        text(pref.label(loc))
+                            .size(12)
+                            .font(if active { font_medium() } else { font_regular() })
+                            .color(if active { accent } else { text_primary }),
+                    )
+                    .on_press(Message::SetLanguagePref(pref))
+                    .padding([5, 10])
+                    .style(move |_, status| {
+                        let h = matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if active {
+                                accent_soft
+                            } else if h {
+                                bg_hover
+                            } else {
+                                Color::TRANSPARENT
+                            })),
+                            text_color: if active { accent } else { text_primary },
+                            border: Border {
+                                radius: 10.0.into(),
+                                width: if active { 1.0 } else { 0.0 },
+                                color: accent,
+                            },
+                            ..button::Style::default()
+                        }
+                    }),
+                );
+            }
+            list = list.push(sub);
+        }
+
+        list = list
+            .push(menu_row(
+                Icon::Laptop,
+                t(loc, "태스크 · 원격 설정"),
+                None,
+                Message::OpenSettingsModal,
+            ))
+            .push(popover_divider(border_subtle))
+            .push(menu_row(
+                Icon::Settings,
+                t(loc, "전체 설정 및 기기 관리"),
+                None,
+                Message::OpenSettingsModal,
+            ))
+            .push(menu_row(
+                Icon::Refresh,
+                t(loc, "지금 동기화"),
+                None,
+                Message::RefreshAll,
+            ));
+
+        let _ = text_strong;
+        let card = popover_card(list, 254.0, bg_popover, border_subtle, pal.is_dark);
+        let backdrop = mouse_area(container(space::horizontal()).width(Fill).height(Fill))
+            .on_press(Message::CloseSettingsMenu);
+
+        let positioned = container(
+            column![space::vertical().height(Fill), card]
+                .width(Fill)
+                .height(Fill),
+        )
+        .padding(Padding {
+            top: 24.0,
+            right: 0.0,
+            bottom: 14.0,
+            left: (self.sidebar_width - 28.0).max(16.0),
+        })
+        .width(Fill)
+        .height(Fill);
+
+        stack![backdrop, positioned].width(Fill).height(Fill).into()
+    }
+
+    /// 대화방 우측 상단 `⋮` 클릭 시 표시되는 현재 대화 옵션 드롭다운 메뉴 (공식 앱 1:1 구성).
+    pub(crate) fn view_header_conv_menu_overlay(&self) -> Element<'_, Message> {
+        let Some(cid) = self.active_conv_id.clone() else {
+            return container(space::horizontal()).into();
+        };
+        let conv = self
+            .conversations
+            .iter()
+            .find(|c| c.conversation_id == cid);
+        let title = conv
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| self.active_title.clone());
+        let pinned = conv.is_some_and(|c| c.pinned);
+        let has_unread = conv.is_some_and(|c| c.has_unread);
+
+        let pal = &self.palette;
+        let loc = self.locale;
+        let bg_popover = pal.bg_popover;
+        let bg_hover = pal.bg_hover;
+        let border_subtle = pal.border_subtle;
+        let text_primary = pal.text_primary;
+
+        let item = |icon: Icon, label: &'static str, msg: Message| {
+            button(
+                row![
+                    icon.view(15.5, text_primary),
+                    text(label).size(13.5).color(text_primary),
+                    space::horizontal(),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .on_press(msg)
+            .width(Fill)
+            .padding([8, 12])
+            .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 10.0))
+        };
+
+        let list = column![
+            item(
+                Icon::Share,
+                t(loc, "대화 공유"),
+                Message::ShareConversation(cid.clone(), title.clone()),
+            ),
+            item(
+                if pinned { Icon::PinFilled } else { Icon::Pin },
+                t(loc, if pinned { "고정 해제" } else { "고정" }),
+                Message::TogglePinConversation(cid.clone(), !pinned),
+            ),
+            item(
+                Icon::Edit,
+                t(loc, "이름 변경"),
+                Message::StartRename(cid.clone(), title),
+            ),
+            item(
+                Icon::Unread,
+                t(
+                    loc,
+                    if has_unread {
+                        "읽음으로 표시"
+                    } else {
+                        "읽지 않음으로 표시"
+                    }
+                ),
+                Message::ToggleUnreadConversation(cid.clone(), !has_unread),
+            ),
+            item(
+                Icon::Trash,
+                t(loc, "삭제"),
+                Message::DeleteConversation(cid),
+            ),
+        ]
+        .spacing(2);
+
+        let card = popover_card(list, 204.0, bg_popover, border_subtle, pal.is_dark);
+        let backdrop = mouse_area(container(space::horizontal()).width(Fill).height(Fill))
+            .on_press(Message::CloseHeaderConvMenu);
+
+        let positioned = container(row![space::horizontal(), card].width(Fill))
+            .padding(Padding {
+                top: 52.0,
+                right: 18.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Fill)
+            .height(Fill);
 
         stack![backdrop, positioned].width(Fill).height(Fill).into()
     }

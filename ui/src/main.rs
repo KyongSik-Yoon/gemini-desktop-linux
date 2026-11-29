@@ -26,11 +26,12 @@ use iced::{
 use ipc::{
     BardModeOption, BotSummary, BotsResponse, ChatStreamChunk, ChatStreamRequest,
     ConversationSummary, ConversationTurn, DevicesResponse, ElicitationsGroup, FollowUpPrompt,
-    GeneratedImage, HealthResponse, LibraryEntry, LibraryResponse, ListConversationsResponse,
-    ListTurnsResponse, ModelsResponse, Notebook, NotebooksResponse, RecommendedSchedule,
-    RegisteredDevice, RemoteEvent, RemoteStatusSnapshot, RemoteToolActivity, ScheduleRunResult,
-    ScheduledTask, SchedulesResponse, SearchHit, SearchResponse, ShareResponse, StreamEvent,
-    TurnArtifact, TurnAttachment, UIPreferences, UsageInfo, UserProfile,
+    GeminiQuotaResult, GeneratedImage, HealthResponse, LibraryEntry, LibraryResponse,
+    ListConversationsResponse, ListSkillsResponse, ListTurnsResponse, ModelsResponse, Notebook,
+    NotebooksResponse, RecommendedSchedule, RegisteredDevice, RemoteEvent, RemoteSkill,
+    RemoteStatusSnapshot, RemoteToolActivity, ScheduleRunResult, ScheduledTask, SchedulesResponse,
+    SearchHit, SearchResponse, ShareResponse, StreamEvent, TurnArtifact, TurnAttachment,
+    UIPreferences, UsageInfo, UserProfile,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -45,6 +46,9 @@ pub(crate) const SIDEBAR_DEFAULT_WIDTH: f32 = 284.0;
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 const SIDEBAR_MAIN_MIN_RESERVE: f32 = 360.0;
+const MAX_IMAGE_CACHE_ENTRIES: usize = 96;
+const MAX_IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_FAILED_IMAGE_KEYS: usize = 256;
 
 // 기능 모드 코드 (서버 채팅 옵션 연동)
 pub(crate) const FEATURE_MODE_DEEP_RESEARCH: i32 = 1;
@@ -88,6 +92,8 @@ fn main() -> iced::Result {
         return Ok(());
     }
 
+    let _ = capture::cleanup_stale_media_files();
+
     let start_hidden = launch_mode == tray::LaunchMode::StartInTray;
     iced::daemon(move || App::new(start_hidden), App::update, App::view)
         .title(App::title)
@@ -114,6 +120,7 @@ pub(crate) enum ActiveSection {
     GemsHub,
     Videos,
     Personalize,
+    UsageLimits,
     Gem(String),
 }
 
@@ -158,9 +165,11 @@ pub(crate) struct ChatMessage {
     pub(crate) tools_expanded: bool,
     pub(crate) target_device_name: String,
     pub(crate) attachments: Vec<String>,
+    pub(crate) attachment_paths: Vec<PathBuf>,
     pub(crate) attachment_items: Vec<TurnAttachment>,
     pub(crate) generated_images: Vec<GeneratedImage>,
     pub(crate) artifacts: Vec<TurnArtifact>,
+    pub(crate) artifact_metas: Vec<markdown_view::ArtifactRenderMeta>,
     pub(crate) follow_up: Option<FollowUpPrompt>,
     pub(crate) elicitations: Option<ElicitationsGroup>,
     pub(crate) is_scheduled_run: bool,
@@ -185,9 +194,11 @@ impl ChatMessage {
             tools_expanded: false,
             target_device_name: String::new(),
             attachments,
+            attachment_paths: Vec::new(),
             attachment_items: Vec::new(),
             generated_images: Vec::new(),
             artifacts: Vec::new(),
+            artifact_metas: Vec::new(),
             follow_up: None,
             elicitations: None,
             is_scheduled_run: false,
@@ -213,15 +224,33 @@ impl ChatMessage {
             tools_expanded: false,
             target_device_name: String::new(),
             attachments: Vec::new(),
+            attachment_paths: Vec::new(),
             attachment_items: Vec::new(),
             generated_images: Vec::new(),
             artifacts: Vec::new(),
+            artifact_metas: Vec::new(),
             follow_up: None,
             elicitations: None,
             is_scheduled_run: false,
             scheduled_title: String::new(),
             aborted: false,
             timestamp_unix: 0,
+        }
+    }
+
+    fn set_artifacts(&mut self, artifacts: Vec<TurnArtifact>) {
+        self.artifact_metas = artifacts
+            .iter()
+            .map(markdown_view::ArtifactRenderMeta::from_artifact)
+            .collect();
+        self.artifacts = artifacts;
+    }
+
+    fn append_raw_text(&mut self, delta: &str, full_text: &str) {
+        if !delta.is_empty() && (full_text.is_empty() || full_text.starts_with(&self.raw_text)) {
+            self.raw_text.push_str(delta);
+        } else if !full_text.is_empty() && full_text != self.raw_text {
+            self.raw_text = full_text.to_string();
         }
     }
 
@@ -268,11 +297,18 @@ pub(crate) struct App {
     pub(crate) avatar_handle: Option<image::Handle>,
     pub(crate) devices: Vec<RegisteredDevice>,
     pub(crate) remote_status: RemoteStatusSnapshot,
+    cached_remote_devices: Vec<RegisteredDevice>,
     pub(crate) selected_device_id: Option<String>,
     pub(crate) device_menu_open: bool,
     pub(crate) remote_busy: bool,
     pub(crate) folder_input_draft: String,
     pub(crate) usage_info: Option<UsageInfo>,
+    pub(crate) quota_info: Option<GeminiQuotaResult>,
+    pub(crate) skills: Vec<RemoteSkill>,
+    pub(crate) skills_loading: bool,
+    pub(crate) skills_loaded: bool,
+    pub(crate) toggling_skill_id: Option<String>,
+    pub(crate) branching_msg_idx: Option<usize>,
 
     // 내비게이션 · 사이드바 · 팝오버 · 모달
     pub(crate) sidebar_open: bool,
@@ -283,6 +319,7 @@ pub(crate) struct App {
     window_width: f32,
     pub(crate) window_height: f32,
     pub(crate) sidebar_scroll_y: f32,
+    pub(crate) chat_scrolled_up: bool,
     pub(crate) hovered_conv_id: Option<String>,
     pub(crate) active_section: ActiveSection,
     pub(crate) more_menu_open: bool,
@@ -294,7 +331,12 @@ pub(crate) struct App {
     pub(crate) search_query: String,
     pub(crate) search_hits: Vec<SearchHit>,
     pub(crate) search_loading: bool,
+    search_seq: u64,
     settings_modal_open: bool,
+    pub(crate) settings_menu_open: bool,
+    pub(crate) settings_theme_sub: bool,
+    pub(crate) settings_lang_sub: bool,
+    pub(crate) header_conv_menu_open: bool,
     canvas_preview: Option<CanvasPreviewState>,
     pub(crate) local_tz_offset_secs: i64,
 
@@ -309,6 +351,8 @@ pub(crate) struct App {
     pub(crate) selected_feature_mode: i32,
     pub(crate) personal_intelligence: bool,
     pub(crate) custom_instructions_draft: String,
+    pub(crate) personalize_tab: String,
+    pub(crate) personalize_search: String,
     pub(crate) mention_query: Option<String>,
 
     // Gems / 노트북 / 예약 / 라이브러리
@@ -316,10 +360,12 @@ pub(crate) struct App {
     pub(crate) active_bot_id: Option<String>,
     pub(crate) notebooks: Vec<Notebook>,
     pub(crate) editing_notebook: Notebook,
+    pub(crate) notebook_editor_open: bool,
     pub(crate) notebook_notes_editor: text_editor::Content,
     pub(crate) schedules: Vec<ScheduledTask>,
     pub(crate) recommended_schedules: Vec<RecommendedSchedule>,
     pub(crate) sched_filter: String,
+    pub(crate) sched_options_open: bool,
     pub(crate) sched_title_draft: String,
     pub(crate) sched_prompt_draft: String,
     pub(crate) sched_type_draft: String,
@@ -328,22 +374,30 @@ pub(crate) struct App {
     pub(crate) library_items: Vec<LibraryEntry>,
     pub(crate) library_filter: String,
     pub(crate) library_image_cache: HashMap<String, image::Handle>,
+    library_image_sizes: HashMap<String, usize>,
+    library_image_bytes: usize,
     library_image_order: VecDeque<String>,
     pub(crate) failed_image_keys: HashSet<String>,
+    failed_image_order: VecDeque<String>,
     pub(crate) inflight_image_keys: HashSet<String>,
 
     // 이미지 · 동영상 스튜디오 상태
     pub(crate) image_prompt_draft: String,
     pub(crate) image_aspect: String,
     pub(crate) image_style: String,
+    pub(crate) image_aspect_open: bool,
+    pub(crate) image_style_open: bool,
     pub(crate) video_prompt_draft: String,
     pub(crate) video_aspect: String,
     pub(crate) video_duration: String,
+    pub(crate) video_category: String,
+    pub(crate) video_selected_template: Option<String>,
 
     // 대화 상태
     pub(crate) conversations: Vec<ConversationSummary>,
     pub(crate) conversations_next_page_token: Option<String>,
     pub(crate) loading_more_conversations: bool,
+    conv_list_seq: u64,
     pub(crate) active_conv_id: Option<String>,
     pub(crate) active_conv_is_agent: bool,
     pub(crate) active_project_id: Option<String>,
@@ -372,6 +426,7 @@ pub(crate) struct App {
 
     pub(crate) loading_history: bool,
     conv_load_seq: u64,
+    stream_seq: u64,
     pub(crate) is_streaming: bool,
     pub(crate) streaming_req_id: String,
     stream_abort_handle: Option<task::Handle>,
@@ -379,6 +434,7 @@ pub(crate) struct App {
     last_stream_scroll: Option<Instant>,
     stream_markdown_dirty: bool,
     stream_had_attachments: bool,
+    stream_temp_files: Vec<PathBuf>,
 
     // 캔버스 지오메트리 캐시 (테마/모드 변경 시 무효화)
     pub(crate) welcome_glow_cache: canvas::Cache,
@@ -417,7 +473,7 @@ pub(crate) enum Message {
     RemoteEventReceived(RemoteEvent),
     ConversationsLoaded(Result<ListConversationsResponse, String>),
     LoadMoreConversations,
-    MoreConversationsLoaded(Result<ListConversationsResponse, String>),
+    MoreConversationsLoaded(u64, Result<ListConversationsResponse, String>),
     NotebooksLoaded(Result<NotebooksResponse, String>),
     SchedulesLoaded(Result<SchedulesResponse, String>),
     LibraryLoaded(Result<LibraryResponse, String>),
@@ -425,6 +481,11 @@ pub(crate) enum Message {
     PreferencesLoaded(Result<UIPreferences, String>),
     PreferencesSaved(Result<UIPreferences, String>),
     UsageLoaded(Result<UsageInfo, String>),
+    QuotaLoaded(Result<GeminiQuotaResult, String>),
+    RefreshSkills,
+    SkillsLoaded(Result<ListSkillsResponse, String>),
+    ToggleSkillEnabled(usize),
+    SkillToggled(String, bool, Result<RemoteSkill, String>),
     RefreshAll,
 
     // 원격 PC 선택 · 제어
@@ -458,22 +519,33 @@ pub(crate) enum Message {
     HoverConv(String),
     LeaveConv(String),
     SidebarScrolled(f32),
+    ChatScrolled(f32, bool),
+    ScrollChatToBottom,
 
     // 검색 모달
     OpenSearchModal,
     CloseSearchModal,
     SearchQueryChanged(String),
     SubmitServerSearch,
-    ServerSearchLoaded(Result<SearchResponse, String>),
+    ServerSearchLoaded(u64, Result<SearchResponse, String>),
 
-    // 설정 모달 · 환경설정 · 맞춤설정
+    // 설정 모달 · 설정 드롭업 메뉴 · 대화방 헤더 메뉴 · 환경설정 · 맞춤설정
     OpenSettingsModal,
     CloseSettingsModal,
+    ToggleSettingsMenu,
+    CloseSettingsMenu,
+    ToggleSettingsThemeSub,
+    ToggleSettingsLangSub,
+    ToggleHeaderConvMenu,
+    CloseHeaderConvMenu,
+    OpenGemsFromSettings,
     SetThemeMode(ThemeMode),
     SetLanguagePref(LanguagePref),
     TogglePersonalIntelligence,
     CustomInstructionsChanged(String),
     SaveCustomInstructions,
+    SetPersonalizeTab(String),
+    PersonalizeSearchChanged(String),
 
     // 모델 선택기 · 사고 수준 · 도구 팝오버 · @멘션
     ToggleModelMenu,
@@ -505,18 +577,21 @@ pub(crate) enum Message {
     ConversationUnreadSynced(String, Result<(String, bool), String>),
     ShareConversation(String, String),
     ConversationShared(Result<ShareResponse, String>),
+    BranchConversation(usize),
+    ConversationBranched(Result<ConversationSummary, String>),
     AddConvToNotebook(String, String),
     ConvAddedToNotebook(Result<(), String>),
     DeleteConversation(String),
     ConversationDeleted(Result<String, String>),
     SendFeedback(usize, bool),
-    FeedbackSent(usize, Option<bool>, Result<(), String>),
+    FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
     SendElicitation(usize, usize),
 
     // 노트북
     NewNotebook,
     OpenNotebook(String),
+    CloseNotebookEditor,
     NotebookTitleChanged(String),
     NotebookDescChanged(String),
     NotebookNotesAction(text_editor::Action),
@@ -531,6 +606,7 @@ pub(crate) enum Message {
 
     // 예약 작업
     SetSchedFilter(String),
+    ToggleSchedOptions,
     SchedTitleChanged(String),
     SchedPromptChanged(String),
     SchedTypeChanged(String),
@@ -553,10 +629,15 @@ pub(crate) enum Message {
     ImagePromptChanged(String),
     SetImageAspect(String),
     SetImageStyle(String),
+    ToggleImageAspectMenu,
+    ToggleImageStyleMenu,
     GenerateImagePrompt,
     VideoPromptChanged(String),
     SetVideoAspect(String),
     SetVideoDuration(String),
+    SetVideoCategory(String),
+    SelectVideoTemplate(String, String),
+    ClearVideoTemplate,
     GenerateVideoPrompt,
     StartBotPrompt(String, String),
     StartBotChat(String),
@@ -573,6 +654,7 @@ pub(crate) enum Message {
     RunCanvasHtml(usize, usize),
     CanvasHtmlOpened(Result<PathBuf, String>),
     RetryImageLoad(String, String),
+    RetryLibraryImage(String),
     OpenFilePicker,
     FilesPicked(Result<Vec<PathBuf>, String>),
     StartScreenCapture,
@@ -583,7 +665,7 @@ pub(crate) enum Message {
     RemoveAttachment(usize),
     SendPrompt,
     RegenerateLast,
-    StreamReceived(StreamEvent),
+    StreamReceived(u64, StreamEvent),
     AbortStream,
     AbortFinished(Result<(), String>),
 
@@ -635,11 +717,18 @@ impl App {
             avatar_handle: None,
             devices: Vec::new(),
             remote_status: RemoteStatusSnapshot::default(),
+            cached_remote_devices: Vec::new(),
             selected_device_id: None,
             device_menu_open: false,
             remote_busy: false,
             folder_input_draft: String::new(),
             usage_info: None,
+            quota_info: None,
+            skills: Vec::new(),
+            skills_loading: false,
+            skills_loaded: false,
+            toggling_skill_id: None,
+            branching_msg_idx: None,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_resizing: false,
@@ -648,6 +737,7 @@ impl App {
             window_width: 1240.0,
             window_height: 820.0,
             sidebar_scroll_y: 0.0,
+            chat_scrolled_up: false,
             hovered_conv_id: None,
             active_section: ActiveSection::Chat,
             more_menu_open: false,
@@ -659,7 +749,12 @@ impl App {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_loading: false,
+            search_seq: 0,
             settings_modal_open: false,
+            settings_menu_open: false,
+            settings_theme_sub: false,
+            settings_lang_sub: false,
+            header_conv_menu_open: false,
             canvas_preview: None,
             local_tz_offset_secs: detect_local_tz_offset_secs(),
             mode_picker_title: String::new(),
@@ -672,15 +767,19 @@ impl App {
             selected_feature_mode: 0,
             personal_intelligence: false,
             custom_instructions_draft: String::new(),
+            personalize_tab: "explore".into(),
+            personalize_search: String::new(),
             mention_query: None,
             bots: Vec::new(),
             active_bot_id: None,
             notebooks: Vec::new(),
             editing_notebook: Notebook::default(),
+            notebook_editor_open: false,
             notebook_notes_editor: text_editor::Content::new(),
             schedules: Vec::new(),
             recommended_schedules: Vec::new(),
             sched_filter: "all".into(),
+            sched_options_open: false,
             sched_title_draft: String::new(),
             sched_prompt_draft: String::new(),
             sched_type_draft: "daily".into(),
@@ -689,18 +788,26 @@ impl App {
             library_items: Vec::new(),
             library_filter: "all".into(),
             library_image_cache: HashMap::new(),
+            library_image_sizes: HashMap::new(),
+            library_image_bytes: 0,
             library_image_order: VecDeque::new(),
             failed_image_keys: HashSet::new(),
+            failed_image_order: VecDeque::new(),
             inflight_image_keys: HashSet::new(),
             image_prompt_draft: String::new(),
             image_aspect: "1:1".into(),
             image_style: "도시락".into(),
+            image_aspect_open: false,
+            image_style_open: false,
             video_prompt_draft: String::new(),
             video_aspect: "16:9".into(),
-            video_duration: "5초".into(),
+            video_duration: "8초".into(),
+            video_category: "all".into(),
+            video_selected_template: None,
             conversations: Vec::new(),
             conversations_next_page_token: None,
             loading_more_conversations: false,
+            conv_list_seq: 0,
             active_conv_id: None,
             active_conv_is_agent: false,
             active_project_id: None,
@@ -724,6 +831,7 @@ impl App {
             recording_seconds: 0,
             loading_history: false,
             conv_load_seq: 0,
+            stream_seq: 0,
             is_streaming: false,
             streaming_req_id: String::new(),
             stream_abort_handle: None,
@@ -731,6 +839,7 @@ impl App {
             last_stream_scroll: None,
             stream_markdown_dirty: false,
             stream_had_attachments: false,
+            stream_temp_files: Vec::new(),
             welcome_glow_cache: canvas::Cache::new(),
             avatar_mask_cache: canvas::Cache::new(),
             main_window,
@@ -807,8 +916,11 @@ impl App {
     /// 창을 트레이로 숨길 때 재생성 가능한 이미지·캔버스 캐시와 토스트 타이머를 비워 백그라운드 RAM·깨어남을 줄인다.
     fn release_hidden_window_caches(&mut self) {
         self.library_image_cache.clear();
+        self.library_image_sizes.clear();
+        self.library_image_bytes = 0;
         self.library_image_order.clear();
         self.failed_image_keys.clear();
+        self.failed_image_order.clear();
         self.clear_canvas_caches();
         self.toast = None;
     }
@@ -878,6 +990,9 @@ impl App {
 
     fn quit_app(&mut self) -> Task<Message> {
         self.cancel_active_stream();
+        for path in std::mem::take(&mut self.attached_files) {
+            capture::remove_managed_media_file(&path);
+        }
         if let Some(rec) = self.voice_recorder.take() {
             drop(rec);
         }
@@ -906,7 +1021,10 @@ impl App {
         self.messages.clear();
         self.message_feedback.clear();
         self.renaming_conv_id = None;
+        self.header_conv_menu_open = false;
         self.canvas_preview = None;
+        self.chat_scrolled_up = false;
+        self.branching_msg_idx = None;
         self.loading_history = false;
         self.error_banner = None;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
@@ -965,7 +1083,7 @@ impl App {
                             matches!(
                                 key,
                                 keyboard::Key::Character(ch)
-                                    if matches!(ch.as_str(), "n" | "N" | "b" | "B" | "k" | "K" | "q" | "Q" | ",")
+                                    if matches!(ch.as_str(), "n" | "N" | "o" | "O" | "b" | "B" | "k" | "K" | "q" | "Q" | ",")
                             )
                         } else {
                             matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
@@ -1045,8 +1163,8 @@ impl App {
         self.bots.iter().find(|b| b.id == id)
     }
 
-    /// 서버에 등록된 기기와 이 PC 데몬 상태를 병합한 선택 가능 원격 기기 목록을 반환한다.
-    pub(crate) fn available_remote_devices(&self) -> Vec<RegisteredDevice> {
+    /// 서버에 등록된 기기와 이 PC 데몬 상태를 병합해 캐시된 원격 기기 목록을 재계산한다.
+    fn rebuild_cached_remote_devices(&mut self) {
         let mut out: Vec<RegisteredDevice> = self.devices.clone();
         if !self.remote_status.device_id.is_empty() {
             if let Some(local) = out
@@ -1071,36 +1189,84 @@ impl App {
                 );
             }
         }
-        out
+        self.cached_remote_devices = out;
+    }
+
+    /// 서버에 등록된 기기와 이 PC 데몬 상태를 병합한 선택 가능 원격 기기 목록을 반환한다.
+    pub(crate) fn available_remote_devices(&self) -> &[RegisteredDevice] {
+        &self.cached_remote_devices
     }
 
     /// 현재 태스크 모드에서 대상으로 선택된 원격 기기를 반환한다.
-    pub(crate) fn selected_target_device(&self) -> Option<RegisteredDevice> {
+    pub(crate) fn selected_target_device(&self) -> Option<&RegisteredDevice> {
         let all = self.available_remote_devices();
         if let Some(id) = &self.selected_device_id
             && let Some(found) = all.iter().find(|d| d.device_id.eq_ignore_ascii_case(id))
         {
-            return Some(found.clone());
+            return Some(found);
         }
         all.iter()
             .find(|d| d.remote_enabled)
             .or_else(|| all.first())
-            .cloned()
     }
 
     fn ensure_selected_device(&mut self) {
-        let all = self.available_remote_devices();
-        let valid = self
-            .selected_device_id
-            .as_ref()
-            .is_some_and(|id| all.iter().any(|d| d.device_id.eq_ignore_ascii_case(id)));
+        self.rebuild_cached_remote_devices();
+        let valid = self.selected_device_id.as_ref().is_some_and(|id| {
+            self.cached_remote_devices
+                .iter()
+                .any(|d| d.device_id.eq_ignore_ascii_case(id))
+        });
         if !valid {
-            self.selected_device_id = all
+            self.selected_device_id = self
+                .cached_remote_devices
                 .iter()
                 .find(|d| d.remote_enabled)
-                .or_else(|| all.first())
+                .or_else(|| self.cached_remote_devices.first())
                 .map(|d| d.device_id.clone());
         }
+    }
+
+    fn reload_conversations(&mut self) -> Task<Message> {
+        self.conv_list_seq = self.conv_list_seq.wrapping_add(1);
+        self.loading_more_conversations = false;
+        Task::perform(ipc::list_conversations(60), Message::ConversationsLoaded)
+    }
+
+    fn refresh_all_data(&mut self, include_recovery_init: bool) -> Task<Message> {
+        self.error_banner = None;
+        let conv_task = self.reload_conversations();
+        let mut tasks = vec![
+            Task::perform(ipc::health(), Message::HealthLoaded),
+            Task::perform(ipc::get_profile(), Message::ProfileLoaded),
+            Task::perform(ipc::get_usage(), Message::UsageLoaded),
+            Task::perform(ipc::list_models(), Message::ModelsLoaded),
+            Task::perform(ipc::list_bots(), Message::BotsLoaded),
+            Task::perform(ipc::list_devices(), Message::DevicesLoaded),
+            Task::perform(ipc::get_remote_status(), Message::RemoteStatusLoaded),
+            conv_task,
+            Task::perform(ipc::list_notebooks(), Message::NotebooksLoaded),
+            Task::perform(ipc::list_schedules(), Message::SchedulesLoaded),
+            Task::perform(ipc::list_library(), Message::LibraryLoaded),
+        ];
+        if include_recovery_init {
+            tasks.push(Task::perform(ipc::get_preferences(), Message::PreferencesLoaded));
+            if self.avatar_handle.is_none() {
+                tasks.push(Task::perform(ipc::get_avatar_bytes(), Message::AvatarLoaded));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn recover_daemon_if_disconnected(&mut self, device_name: &str) -> Task<Message> {
+        if self.daemon_connected {
+            return Task::none();
+        }
+        self.daemon_connected = true;
+        if !device_name.is_empty() {
+            self.daemon_label = device_name.to_string();
+        }
+        self.refresh_all_data(true)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1146,6 +1312,9 @@ impl App {
                 tray::TrayEvent::Ready { available, updater } => {
                     self.tray_available = available;
                     self.tray_tx = updater;
+                    if !available && self.main_window.is_none() {
+                        return self.open_or_focus_window();
+                    }
                     Task::none()
                 }
                 tray::TrayEvent::WatcherAvailabilityChanged(available) => {
@@ -1261,6 +1430,9 @@ impl App {
                         if let keyboard::Key::Character(ref ch) = key {
                             match ch.as_str() {
                                 "n" | "N" => return self.update_inner(Message::NewChat),
+                                "o" | "O" if modifiers.shift() => {
+                                    return self.update_inner(Message::NewChat);
+                                }
                                 "b" | "B" => return self.update_inner(Message::ToggleSidebar),
                                 "k" | "K" => return self.update_inner(Message::OpenSearchModal),
                                 "q" | "Q" => return self.quit_app(),
@@ -1279,6 +1451,16 @@ impl App {
                         }
                         if self.settings_modal_open {
                             self.settings_modal_open = false;
+                            return Task::none();
+                        }
+                        if self.settings_menu_open {
+                            self.settings_menu_open = false;
+                            self.settings_theme_sub = false;
+                            self.settings_lang_sub = false;
+                            return Task::none();
+                        }
+                        if self.header_conv_menu_open {
+                            self.header_conv_menu_open = false;
                             return Task::none();
                         }
                         if self.tools_menu_open {
@@ -1325,10 +1507,19 @@ impl App {
             Message::HealthLoaded(Ok(h)) => {
                 self.daemon_connected = h.ok;
                 self.daemon_label = if h.ok {
-                    h.device_name
+                    h.device_name.clone()
                 } else {
                     t(self.locale, "데몬 비정상").into()
                 };
+                if h.ok && !h.device_id.is_empty() && self.remote_status.device_id.is_empty() {
+                    self.remote_status.device_id = h.device_id;
+                    if self.remote_status.device_name.is_empty() {
+                        self.remote_status.device_name = h.device_name;
+                    }
+                    self.ensure_selected_device();
+                } else {
+                    self.rebuild_cached_remote_devices();
+                }
                 Task::none()
             }
             Message::HealthLoaded(Err(e)) => {
@@ -1384,24 +1575,23 @@ impl App {
             }
             Message::DevicesLoaded(Err(_)) => Task::none(),
             Message::RemoteStatusLoaded(Ok(snap)) => {
+                let device_name = snap.device_name.clone();
                 self.remote_status = snap;
                 self.ensure_selected_device();
-                Task::none()
+                self.recover_daemon_if_disconnected(&device_name)
             }
             Message::RemoteStatusLoaded(Err(_)) => Task::none(),
             Message::RemoteEventReceived(ev) => match ev {
                 RemoteEvent::Status(snap) => {
+                    let device_name = snap.device_name.clone();
                     self.remote_status = snap;
                     self.ensure_selected_device();
-                    Task::none()
+                    self.recover_daemon_if_disconnected(&device_name)
                 }
                 RemoteEvent::Tool(tool_ev) => {
                     if tool_ev.phase == "status_changed" {
                         if tool_ev.tool_name == "conversations_updated" {
-                            return Task::perform(
-                                ipc::list_conversations(60),
-                                Message::ConversationsLoaded,
-                            );
+                            return self.reload_conversations();
                         }
                         if let Some(task_name) = tool_ev.tool_name.strip_prefix("scheduled_task:") {
                             self.show_toast(if self.locale.is_en() {
@@ -1410,10 +1600,7 @@ impl App {
                                 format!("예약 작업 완료: {task_name}")
                             });
                             return Task::batch([
-                                Task::perform(
-                                    ipc::list_conversations(60),
-                                    Message::ConversationsLoaded,
-                                ),
+                                self.reload_conversations(),
                                 Task::perform(ipc::list_schedules(), Message::SchedulesLoaded),
                             ]);
                         }
@@ -1422,14 +1609,20 @@ impl App {
                     match tool_ev.phase.as_str() {
                         "started" | "start" => {
                             self.remote_status.current_tool = tool_ev.tool_name.clone();
+                            self.remote_status.current_tool_args = tool_ev.args_brief.clone();
                         }
-                        "finished" | "done" | "error" | "session_ended" => {
+                        "finished" | "done" | "error" | "session_ended" | "turn_completed" => {
                             self.remote_status.current_tool.clear();
+                            self.remote_status.current_tool_args.clear();
                         }
                         _ => {}
                     }
-                    self.remote_status.recent_events.insert(0, tool_ev);
-                    self.remote_status.recent_events.truncate(20);
+                    const MAX_RECENT_TOOL_EVENTS: usize = 20;
+                    self.remote_status.recent_events.push(tool_ev);
+                    if self.remote_status.recent_events.len() > MAX_RECENT_TOOL_EVENTS {
+                        let excess = self.remote_status.recent_events.len() - MAX_RECENT_TOOL_EVENTS;
+                        self.remote_status.recent_events.drain(..excess);
+                    }
                     Task::none()
                 }
             },
@@ -1574,20 +1767,36 @@ impl App {
                     return Task::none();
                 }
                 if bytes.is_empty() {
-                    self.failed_image_keys.insert(id);
+                    self.record_failed_image_key(id);
                 } else {
-                    self.failed_image_keys.remove(&id);
-                    self.cache_library_image(id, image::Handle::from_bytes(bytes));
+                    let bytes_len = bytes.len();
+                    self.remove_failed_image_key(&id);
+                    self.cache_library_image(id, bytes_len, image::Handle::from_bytes(bytes));
                 }
                 Task::none()
             }
             Message::LibraryImageLoaded(id, Err(_)) => {
                 self.inflight_image_keys.remove(&id);
-                self.failed_image_keys.insert(id);
+                self.record_failed_image_key(id);
                 Task::none()
             }
             Message::RetryImageLoad(key, url) => {
-                self.failed_image_keys.remove(&key);
+                self.remove_failed_image_key(&key);
+                if url.trim().is_empty() || !self.inflight_image_keys.insert(key.clone()) {
+                    return Task::none();
+                }
+                Task::perform(ipc::fetch_library_image(url), move |r| {
+                    Message::LibraryImageLoaded(key, r)
+                })
+            }
+            Message::RetryLibraryImage(key) => {
+                self.remove_failed_image_key(&key);
+                if self.library_image_cache.contains_key(&key) {
+                    return Task::none();
+                }
+                let Some(url) = self.resolve_image_url_for_key(&key) else {
+                    return Task::none();
+                };
                 if url.trim().is_empty() || !self.inflight_image_keys.insert(key.clone()) {
                     return Task::none();
                 }
@@ -1636,8 +1845,84 @@ impl App {
                 Task::none()
             }
             Message::UsageLoaded(Err(_)) => Task::none(),
+            Message::QuotaLoaded(Ok(q)) => {
+                self.quota_info = Some(q);
+                Task::none()
+            }
+            Message::QuotaLoaded(Err(_)) => Task::none(),
+            Message::RefreshSkills => {
+                self.skills_loading = true;
+                Task::perform(ipc::list_skills(true), Message::SkillsLoaded)
+            }
+            Message::SkillsLoaded(Ok(res)) => {
+                self.skills = res.skills;
+                self.skills_loading = false;
+                self.skills_loaded = true;
+                Task::none()
+            }
+            Message::SkillsLoaded(Err(e)) => {
+                self.skills_loading = false;
+                self.error_banner = Some(if self.locale.is_en() {
+                    format!("Failed to load server skills: {e}")
+                } else {
+                    format!("서버 스킬 조회 실패: {e}")
+                });
+                Task::none()
+            }
+            Message::ToggleSkillEnabled(idx) => {
+                let Some(sk) = self.skills.get_mut(idx) else {
+                    return Task::none();
+                };
+                if self.toggling_skill_id.as_deref() == Some(sk.skill_id.as_str()) {
+                    return Task::none();
+                }
+                let prev = sk.enabled;
+                let next = !prev;
+                let skill_id = sk.skill_id.clone();
+                sk.enabled = next;
+                self.toggling_skill_id = Some(skill_id.clone());
+                Task::perform(
+                    ipc::set_skill_enabled(skill_id.clone(), next),
+                    move |res| Message::SkillToggled(skill_id, prev, res),
+                )
+            }
+            Message::SkillToggled(skill_id, prev, Ok(updated)) => {
+                if self.toggling_skill_id.as_deref() == Some(skill_id.as_str()) {
+                    self.toggling_skill_id = None;
+                }
+                let final_enabled = if !updated.skill_id.is_empty() {
+                    if let Some(sk) = self.skills.iter_mut().find(|s| s.skill_id == skill_id) {
+                        *sk = updated.clone();
+                    }
+                    updated.enabled
+                } else {
+                    !prev
+                };
+                self.show_toast(t(
+                    self.locale,
+                    if final_enabled {
+                        "스킬을 켰습니다"
+                    } else {
+                        "스킬을 껐습니다"
+                    },
+                ));
+                Task::none()
+            }
+            Message::SkillToggled(skill_id, prev, Err(e)) => {
+                if self.toggling_skill_id.as_deref() == Some(skill_id.as_str()) {
+                    self.toggling_skill_id = None;
+                }
+                if let Some(sk) = self.skills.iter_mut().find(|s| s.skill_id == skill_id) {
+                    sk.enabled = prev;
+                }
+                self.error_banner = Some(if self.locale.is_en() {
+                    format!("Failed to toggle skill: {e}")
+                } else {
+                    format!("스킬 상태 변경 실패: {e}")
+                });
+                Task::none()
+            }
             Message::RefreshAll => {
-                self.error_banner = None;
                 self.model_menu_open = false;
                 self.thinking_submenu_open = false;
                 self.device_menu_open = false;
@@ -1645,19 +1930,13 @@ impl App {
                 self.more_menu_open = false;
                 self.filter_menu_open = false;
                 self.conv_menu_target = None;
-                Task::batch([
-                    Task::perform(ipc::health(), Message::HealthLoaded),
-                    Task::perform(ipc::get_profile(), Message::ProfileLoaded),
-                    Task::perform(ipc::get_usage(), Message::UsageLoaded),
-                    Task::perform(ipc::list_models(), Message::ModelsLoaded),
-                    Task::perform(ipc::list_bots(), Message::BotsLoaded),
-                    Task::perform(ipc::list_devices(), Message::DevicesLoaded),
-                    Task::perform(ipc::get_remote_status(), Message::RemoteStatusLoaded),
-                    Task::perform(ipc::list_conversations(60), Message::ConversationsLoaded),
-                    Task::perform(ipc::list_notebooks(), Message::NotebooksLoaded),
-                    Task::perform(ipc::list_schedules(), Message::SchedulesLoaded),
-                    Task::perform(ipc::list_library(), Message::LibraryLoaded),
-                ])
+                let mut tasks = vec![self.refresh_all_data(false)];
+                if self.settings_modal_open || self.skills_loaded {
+                    tasks.push(Task::perform(ipc::get_quota(), Message::QuotaLoaded));
+                    self.skills_loading = true;
+                    tasks.push(Task::perform(ipc::list_skills(true), Message::SkillsLoaded));
+                }
+                Task::batch(tasks)
             }
             Message::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
@@ -1726,7 +2005,16 @@ impl App {
                 self.tools_menu_open = false;
                 self.more_menu_open = false;
                 self.filter_menu_open = false;
+                self.settings_menu_open = false;
+                self.settings_theme_sub = false;
+                self.settings_lang_sub = false;
+                self.header_conv_menu_open = false;
                 self.conv_menu_target = None;
+                self.image_aspect_open = false;
+                self.image_style_open = false;
+                if sec == ActiveSection::Notebooks {
+                    self.notebook_editor_open = false;
+                }
                 self.active_section = sec.clone();
                 match sec {
                     ActiveSection::Library | ActiveSection::Images => Task::batch([
@@ -1740,6 +2028,18 @@ impl App {
                         Task::perform(ipc::list_notebooks(), Message::NotebooksLoaded)
                     }
                     ActiveSection::GemsHub => Task::perform(ipc::list_bots(), Message::BotsLoaded),
+                    ActiveSection::UsageLimits => Task::batch([
+                        Task::perform(ipc::get_usage(), Message::UsageLoaded),
+                        Task::perform(ipc::get_quota(), Message::QuotaLoaded),
+                    ]),
+                    ActiveSection::Personalize => {
+                        if !self.skills_loaded && !self.skills_loading {
+                            self.skills_loading = true;
+                            Task::perform(ipc::list_skills(false), Message::SkillsLoaded)
+                        } else {
+                            Task::none()
+                        }
+                    }
                     _ => Task::none(),
                 }
             }
@@ -1803,8 +2103,20 @@ impl App {
                 self.sidebar_scroll_y = y;
                 Task::none()
             }
+            Message::ChatScrolled(rel_y, overflow) => {
+                let next = overflow && rel_y < 0.96;
+                if self.chat_scrolled_up != next {
+                    self.chat_scrolled_up = next;
+                }
+                Task::none()
+            }
+            Message::ScrollChatToBottom => {
+                self.chat_scrolled_up = false;
+                Self::scroll_to_bottom()
+            }
             Message::OpenSearchModal => {
                 self.search_modal_open = true;
+                self.canvas_preview = None;
                 self.model_menu_open = false;
                 self.thinking_submenu_open = false;
                 self.tools_menu_open = false;
@@ -1822,6 +2134,8 @@ impl App {
             }
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
+                self.search_seq = self.search_seq.wrapping_add(1);
+                self.search_loading = false;
                 if self.search_query.trim().is_empty() {
                     self.search_hits.clear();
                 }
@@ -1829,19 +2143,30 @@ impl App {
             }
             Message::SubmitServerSearch => {
                 let q = self.search_query.trim().to_string();
+                self.search_seq = self.search_seq.wrapping_add(1);
                 if q.is_empty() {
                     self.search_hits.clear();
+                    self.search_loading = false;
                     return Task::none();
                 }
+                let seq = self.search_seq;
                 self.search_loading = true;
-                Task::perform(ipc::search_conversations(q), Message::ServerSearchLoaded)
+                Task::perform(ipc::search_conversations(q), move |res| {
+                    Message::ServerSearchLoaded(seq, res)
+                })
             }
-            Message::ServerSearchLoaded(Ok(res)) => {
+            Message::ServerSearchLoaded(seq, Ok(res)) => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
                 self.search_loading = false;
                 self.search_hits = res.hits;
                 Task::none()
             }
-            Message::ServerSearchLoaded(Err(e)) => {
+            Message::ServerSearchLoaded(seq, Err(e)) => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
                 self.search_loading = false;
                 self.error_banner = Some(if self.locale.is_en() {
                     format!("Conversation search failed: {e}")
@@ -1852,7 +2177,12 @@ impl App {
             }
             Message::OpenSettingsModal => {
                 self.settings_modal_open = true;
+                self.settings_menu_open = false;
+                self.settings_theme_sub = false;
+                self.settings_lang_sub = false;
+                self.header_conv_menu_open = false;
                 self.search_modal_open = false;
+                self.canvas_preview = None;
                 self.model_menu_open = false;
                 self.thinking_submenu_open = false;
                 self.tools_menu_open = false;
@@ -1860,14 +2190,91 @@ impl App {
                 self.more_menu_open = false;
                 self.filter_menu_open = false;
                 self.conv_menu_target = None;
-                Task::batch([
+                self.conv_menu_notebook_sub = false;
+                let mut tasks = vec![
                     Task::perform(ipc::list_devices(), Message::DevicesLoaded),
                     Task::perform(ipc::get_remote_status(), Message::RemoteStatusLoaded),
                     Task::perform(ipc::get_usage(), Message::UsageLoaded),
-                ])
+                    Task::perform(ipc::get_quota(), Message::QuotaLoaded),
+                ];
+                if !self.skills_loaded && !self.skills_loading {
+                    self.skills_loading = true;
+                    tasks.push(Task::perform(ipc::list_skills(false), Message::SkillsLoaded));
+                }
+                Task::batch(tasks)
             }
             Message::CloseSettingsModal => {
                 self.settings_modal_open = false;
+                Task::none()
+            }
+            Message::ToggleSettingsMenu => {
+                self.settings_menu_open = !self.settings_menu_open;
+                self.settings_theme_sub = false;
+                self.settings_lang_sub = false;
+                if self.settings_menu_open {
+                    self.more_menu_open = false;
+                    self.filter_menu_open = false;
+                    self.conv_menu_target = None;
+                    self.header_conv_menu_open = false;
+                    self.model_menu_open = false;
+                    self.tools_menu_open = false;
+                    self.device_menu_open = false;
+                }
+                Task::none()
+            }
+            Message::CloseSettingsMenu => {
+                self.settings_menu_open = false;
+                self.settings_theme_sub = false;
+                self.settings_lang_sub = false;
+                Task::none()
+            }
+            Message::ToggleSettingsThemeSub => {
+                self.settings_theme_sub = !self.settings_theme_sub;
+                if self.settings_theme_sub {
+                    self.settings_lang_sub = false;
+                }
+                Task::none()
+            }
+            Message::ToggleSettingsLangSub => {
+                self.settings_lang_sub = !self.settings_lang_sub;
+                if self.settings_lang_sub {
+                    self.settings_theme_sub = false;
+                }
+                Task::none()
+            }
+            Message::ToggleHeaderConvMenu => {
+                self.header_conv_menu_open = !self.header_conv_menu_open;
+                if self.header_conv_menu_open {
+                    self.settings_menu_open = false;
+                    self.more_menu_open = false;
+                    self.filter_menu_open = false;
+                    self.conv_menu_target = None;
+                    self.model_menu_open = false;
+                    self.tools_menu_open = false;
+                    self.device_menu_open = false;
+                }
+                Task::none()
+            }
+            Message::CloseHeaderConvMenu => {
+                self.header_conv_menu_open = false;
+                Task::none()
+            }
+            Message::OpenGemsFromSettings => {
+                self.settings_modal_open = false;
+                self.settings_menu_open = false;
+                self.update_inner(Message::SwitchSection(ActiveSection::GemsHub))
+            }
+            Message::SetPersonalizeTab(tab) => {
+                self.personalize_tab = tab;
+                if self.personalize_tab == "skills" && !self.skills_loaded && !self.skills_loading {
+                    self.skills_loading = true;
+                    Task::perform(ipc::list_skills(false), Message::SkillsLoaded)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::PersonalizeSearchChanged(q) => {
+                self.personalize_search = q;
                 Task::none()
             }
             Message::SetThemeMode(mode) => {
@@ -2012,11 +2419,8 @@ impl App {
             }
             Message::InsertMention(name) => {
                 let current = self.composer.text();
-                let replaced = if let Some(at_idx) = current.rfind('@') {
-                    format!("{}@{} ", &current[..at_idx], name)
-                } else {
-                    format!("{current}@{name} ")
-                };
+                let replaced =
+                    replace_mention_token(&current, &name, self.mention_query.as_deref());
                 self.composer = text_editor::Content::with_text(&replaced);
                 self.composer_has_text = !replaced.trim().is_empty();
                 self.mention_query = None;
@@ -2027,6 +2431,7 @@ impl App {
                 Task::none()
             }
             Message::ConversationsLoaded(Ok(res)) => {
+                self.conv_list_seq = self.conv_list_seq.wrapping_add(1);
                 self.conversations = res.conversations;
                 self.conversations_next_page_token =
                     (!res.next_page_token.is_empty()).then_some(res.next_page_token);
@@ -2049,13 +2454,16 @@ impl App {
                 let Some(token) = self.conversations_next_page_token.clone() else {
                     return Task::none();
                 };
+                let seq = self.conv_list_seq;
                 self.loading_more_conversations = true;
-                Task::perform(
-                    ipc::list_conversations_page(60, token),
-                    Message::MoreConversationsLoaded,
-                )
+                Task::perform(ipc::list_conversations_page(60, token), move |res| {
+                    Message::MoreConversationsLoaded(seq, res)
+                })
             }
-            Message::MoreConversationsLoaded(Ok(res)) => {
+            Message::MoreConversationsLoaded(seq, Ok(res)) => {
+                if seq != self.conv_list_seq {
+                    return Task::none();
+                }
                 self.loading_more_conversations = false;
                 let existing: HashSet<String> = self
                     .conversations
@@ -2071,7 +2479,10 @@ impl App {
                     (!res.next_page_token.is_empty()).then_some(res.next_page_token);
                 Task::none()
             }
-            Message::MoreConversationsLoaded(Err(e)) => {
+            Message::MoreConversationsLoaded(seq, Err(e)) => {
+                if seq != self.conv_list_seq {
+                    return Task::none();
+                }
                 self.loading_more_conversations = false;
                 self.error_banner = Some(if self.locale.is_en() {
                     format!("Failed to load older chats: {e}")
@@ -2149,8 +2560,7 @@ impl App {
                 }
                 self.messages.clear();
                 self.message_feedback.clear();
-                let mut tasks: Vec<Task<Message>> = vec![Self::scroll_to_bottom()];
-                let mut preload_count = 0usize;
+                let mut scroll_task = Self::scroll_to_bottom();
 
                 for t in &turns {
                     if !t.user_text.is_empty() || !t.user_attachments.is_empty() {
@@ -2163,25 +2573,6 @@ impl App {
                         let mut um = ChatMessage::user(t.user_text.clone(), names);
                         um.timestamp_unix = t.timestamp_unix;
                         um.attachment_items = t.user_attachments.clone();
-                        for att in &t.user_attachments {
-                            if preload_count < 24
-                                && is_attachment_image(att)
-                                && !att.url.is_empty()
-                            {
-                                let key = markdown_view::turn_attachment_cache_key(&att.url);
-                                if !self.library_image_cache.contains_key(&key)
-                                    && !self.failed_image_keys.contains(&key)
-                                    && self.inflight_image_keys.insert(key.clone())
-                                {
-                                    let url = att.url.clone();
-                                    tasks.push(Task::perform(
-                                        ipc::fetch_library_image(url),
-                                        move |r| Message::LibraryImageLoaded(key, r),
-                                    ));
-                                    preload_count += 1;
-                                }
-                            }
-                        }
                         self.messages.push(um);
                     }
                     if !t.model_text.is_empty()
@@ -2203,29 +2594,13 @@ impl App {
                         m.status_text = t.status_text.clone();
                         m.tool_activities = t.tool_activities.clone();
                         m.generated_images = t.generated_images.clone();
-                        m.artifacts = t.artifacts.clone();
+                        m.set_artifacts(t.artifacts.clone());
                         m.follow_up = t.follow_up.clone();
                         m.elicitations = t.elicitations.clone();
                         m.is_scheduled_run = t.is_scheduled_run;
                         m.scheduled_title = t.scheduled_title.clone();
                         m.aborted = t.aborted;
                         m.timestamp_unix = t.timestamp_unix;
-                        for img in &t.generated_images {
-                            if preload_count < 24 && !img.url.is_empty() {
-                                let key = markdown_view::generated_image_cache_key(&img.url);
-                                if !self.library_image_cache.contains_key(&key)
-                                    && !self.failed_image_keys.contains(&key)
-                                    && self.inflight_image_keys.insert(key.clone())
-                                {
-                                    let url = img.url.clone();
-                                    tasks.push(Task::perform(
-                                        ipc::fetch_library_image(url),
-                                        move |r| Message::LibraryImageLoaded(key, r),
-                                    ));
-                                    preload_count += 1;
-                                }
-                            }
-                        }
                         self.messages.push(m);
                     }
                 }
@@ -2242,12 +2617,12 @@ impl App {
                 {
                     let denom = self.messages.len().saturating_sub(1).max(1) as f32;
                     let ratio = (pos as f32 / denom).clamp(0.0, 1.0);
-                    tasks[0] = operation::snap_to(
+                    scroll_task = operation::snap_to(
                         CHAT_SCROLL_ID,
                         operation::RelativeOffset { x: 0.0, y: ratio },
                     );
                 }
-                Task::batch(tasks)
+                Task::batch([scroll_task, self.preload_active_chat_images()])
             }
             Message::TurnsLoaded(seq, conv_id, Err(e)) => {
                 if seq == self.conv_load_seq
@@ -2265,6 +2640,7 @@ impl App {
             Message::StartRename(conv_id, current_title) => {
                 self.conv_menu_target = None;
                 self.conv_menu_notebook_sub = false;
+                self.header_conv_menu_open = false;
                 self.renaming_conv_id = Some(conv_id);
                 self.rename_draft = current_title;
                 Task::none()
@@ -2314,6 +2690,7 @@ impl App {
             }
             Message::TogglePinConversation(conv_id, next_pinned) => {
                 self.conv_menu_target = None;
+                self.header_conv_menu_open = false;
                 Task::perform(
                     ipc::pin_conversation(conv_id, next_pinned),
                     Message::ConversationPinned,
@@ -2350,6 +2727,7 @@ impl App {
             }
             Message::ToggleUnreadConversation(conv_id, unread) => {
                 self.conv_menu_target = None;
+                self.header_conv_menu_open = false;
                 Task::perform(
                     ipc::mark_conversation_unread(conv_id, unread),
                     Message::ConversationUnreadUpdated,
@@ -2404,6 +2782,7 @@ impl App {
             }
             Message::ShareConversation(conv_id, title) => {
                 self.conv_menu_target = None;
+                self.header_conv_menu_open = false;
                 Task::perform(
                     ipc::share_conversation(conv_id, title),
                     Message::ConversationShared,
@@ -2423,6 +2802,50 @@ impl App {
                     format!("Failed to share chat: {e}")
                 } else {
                     format!("대화 공유 실패: {e}")
+                });
+                Task::none()
+            }
+            Message::BranchConversation(idx) => {
+                if self.branching_msg_idx.is_some() || self.is_streaming {
+                    return Task::none();
+                }
+                let Some(conv_id) = self.active_conv_id.clone() else {
+                    return Task::none();
+                };
+                let (req_id, resp_id) = self
+                    .messages
+                    .get(idx)
+                    .map(|m| (m.request_id.clone(), m.response_id.clone()))
+                    .unwrap_or_default();
+                self.branching_msg_idx = Some(idx);
+                Task::perform(
+                    ipc::branch_conversation(conv_id, req_id, resp_id),
+                    Message::ConversationBranched,
+                )
+            }
+            Message::ConversationBranched(Ok(conv)) => {
+                self.branching_msg_idx = None;
+                if conv.conversation_id.is_empty() {
+                    return Task::none();
+                }
+                let conv_id = conv.conversation_id.clone();
+                let title = if conv.title.is_empty() {
+                    t(self.locale, "새 채팅").to_string()
+                } else {
+                    conv.title.clone()
+                };
+                self.conversations
+                    .retain(|c| c.conversation_id != conv_id);
+                self.conversations.insert(0, conv);
+                self.show_toast(t(self.locale, "새 채팅으로 분기했습니다"));
+                self.update_inner(Message::SelectConversation(conv_id, title))
+            }
+            Message::ConversationBranched(Err(e)) => {
+                self.branching_msg_idx = None;
+                self.error_banner = Some(if self.locale.is_en() {
+                    format!("Failed to branch chat: {e}")
+                } else {
+                    format!("새 채팅 분기 실패: {e}")
                 });
                 Task::none()
             }
@@ -2448,6 +2871,7 @@ impl App {
             }
             Message::DeleteConversation(conv_id) => {
                 self.conv_menu_target = None;
+                self.header_conv_menu_open = false;
                 Task::perform(
                     ipc::delete_conversation(conv_id),
                     Message::ConversationDeleted,
@@ -2456,11 +2880,13 @@ impl App {
             Message::ConversationDeleted(Ok(deleted_id)) => {
                 self.conversations
                     .retain(|c| c.conversation_id != deleted_id);
-                if self.active_conv_id.as_deref() == Some(deleted_id.as_str()) {
-                    return self.update(Message::NewChat);
-                }
+                let task = if self.active_conv_id.as_deref() == Some(deleted_id.as_str()) {
+                    self.update_inner(Message::NewChat)
+                } else {
+                    Task::none()
+                };
                 self.show_toast(t(self.locale, "대화가 삭제되었습니다"));
-                Task::none()
+                task
             }
             Message::ConversationDeleted(Err(e)) => {
                 self.error_banner = Some(if self.locale.is_en() {
@@ -2471,6 +2897,7 @@ impl App {
                 Task::none()
             }
             Message::SendFeedback(idx, positive) => {
+                let seq = self.conv_load_seq;
                 let prev = self.message_feedback.insert(idx, positive);
                 let conv_id = self.active_conv_id.clone().unwrap_or_default();
                 let (req_id, resp_id) = self
@@ -2488,11 +2915,14 @@ impl App {
                 ));
                 Task::perform(
                     ipc::send_feedback(conv_id, req_id, resp_id, positive),
-                    move |res| Message::FeedbackSent(idx, prev, res),
+                    move |res| Message::FeedbackSent(seq, idx, prev, res),
                 )
             }
-            Message::FeedbackSent(_, _, Ok(())) => Task::none(),
-            Message::FeedbackSent(idx, prev, Err(e)) => {
+            Message::FeedbackSent(_, _, _, Ok(())) => Task::none(),
+            Message::FeedbackSent(seq, idx, prev, Err(e)) => {
+                if seq != self.conv_load_seq {
+                    return Task::none();
+                }
                 match prev {
                     Some(v) => {
                         self.message_feedback.insert(idx, v);
@@ -2512,6 +2942,7 @@ impl App {
             // --- 노트북 ---
             Message::NewNotebook => {
                 self.active_section = ActiveSection::Notebooks;
+                self.notebook_editor_open = true;
                 self.editing_notebook = Notebook {
                     title: t(self.locale, "새 노트북").into(),
                     ..Notebook::default()
@@ -2521,10 +2952,15 @@ impl App {
             }
             Message::OpenNotebook(id) => {
                 self.active_section = ActiveSection::Notebooks;
+                self.notebook_editor_open = true;
                 if let Some(nb) = self.notebooks.iter().find(|n| n.id == id).cloned() {
                     self.notebook_notes_editor = text_editor::Content::with_text(&nb.notes);
                     self.editing_notebook = nb;
                 }
+                Task::none()
+            }
+            Message::CloseNotebookEditor => {
+                self.notebook_editor_open = false;
                 Task::none()
             }
             Message::NotebookTitleChanged(v) => {
@@ -2536,11 +2972,7 @@ impl App {
                 Task::none()
             }
             Message::NotebookNotesAction(action) => {
-                let is_edit = action.is_edit();
                 self.notebook_notes_editor.perform(action);
-                if is_edit {
-                    self.editing_notebook.notes = self.notebook_notes_editor.text();
-                }
                 Task::none()
             }
             Message::AddNotebookSource => {
@@ -2623,6 +3055,9 @@ impl App {
                 if nb.is_remote && !nb.id.is_empty() {
                     self.active_project_id = Some(nb.id.clone());
                 }
+                for old in std::mem::take(&mut self.attached_files) {
+                    capture::remove_managed_media_file(&old);
+                }
                 self.attached_files = files;
                 let nb_title = t(self.locale, &nb.title);
                 let prompt = if notes.is_empty() {
@@ -2663,6 +3098,10 @@ impl App {
                 self.sched_filter = f;
                 Task::none()
             }
+            Message::ToggleSchedOptions => {
+                self.sched_options_open = !self.sched_options_open;
+                Task::none()
+            }
             Message::SchedTitleChanged(v) => {
                 self.sched_title_draft = v;
                 Task::none()
@@ -2694,12 +3133,10 @@ impl App {
                 self.show_toast(t(self.locale, "예약 작업 입력란에 기본 템플릿을 채웠습니다"));
                 Task::none()
             }
-            Message::AddRecommendedSchedule(title, prompt, sched_type, time_of_day) => {
-                Task::perform(
-                    ipc::add_recommended_schedule(title, prompt, sched_type, time_of_day),
-                    Message::RecommendedScheduleAdded,
-                )
-            }
+            Message::AddRecommendedSchedule(id, title, description, prompt) => Task::perform(
+                ipc::add_recommended_schedule(id, title, description, prompt),
+                Message::RecommendedScheduleAdded,
+            ),
             Message::RecommendedScheduleAdded(Ok(title)) => {
                 self.show_toast(if self.locale.is_en() {
                     format!("Added recommended schedule: {title}")
@@ -2810,7 +3247,7 @@ impl App {
                 });
                 Task::batch([
                     Task::perform(ipc::list_schedules(), Message::SchedulesLoaded),
-                    Task::perform(ipc::list_conversations(60), Message::ConversationsLoaded),
+                    self.reload_conversations(),
                 ])
             }
             Message::ScheduleRunFinished(_id, Err(e)) => {
@@ -2847,10 +3284,26 @@ impl App {
             }
             Message::SetImageAspect(v) => {
                 self.image_aspect = v;
+                self.image_aspect_open = false;
                 Task::none()
             }
             Message::SetImageStyle(v) => {
                 self.image_style = v;
+                self.image_style_open = false;
+                Task::none()
+            }
+            Message::ToggleImageAspectMenu => {
+                self.image_aspect_open = !self.image_aspect_open;
+                if self.image_aspect_open {
+                    self.image_style_open = false;
+                }
+                Task::none()
+            }
+            Message::ToggleImageStyleMenu => {
+                self.image_style_open = !self.image_style_open;
+                if self.image_style_open {
+                    self.image_aspect_open = false;
+                }
                 Task::none()
             }
             Message::GenerateImagePrompt => {
@@ -2860,6 +3313,8 @@ impl App {
                     return Task::none();
                 }
                 self.image_prompt_draft.clear();
+                self.image_aspect_open = false;
+                self.image_style_open = false;
                 self.reset_chat_state(true);
                 self.selected_feature_mode = FEATURE_MODE_IMAGE;
                 let style_label = t(self.locale, &self.image_style);
@@ -2886,6 +3341,21 @@ impl App {
             }
             Message::SetVideoDuration(v) => {
                 self.video_duration = v;
+                Task::none()
+            }
+            Message::SetVideoCategory(cat) => {
+                self.video_category = cat;
+                Task::none()
+            }
+            Message::SelectVideoTemplate(name, prompt) => {
+                self.video_selected_template = Some(name);
+                if self.video_prompt_draft.trim().is_empty() {
+                    self.video_prompt_draft = prompt;
+                }
+                Task::none()
+            }
+            Message::ClearVideoTemplate => {
+                self.video_selected_template = None;
                 Task::none()
             }
             Message::GenerateVideoPrompt => {
@@ -3141,7 +3611,8 @@ impl App {
             }
             Message::RemoveAttachment(idx) => {
                 if idx < self.attached_files.len() {
-                    self.attached_files.remove(idx);
+                    let removed = self.attached_files.remove(idx);
+                    capture::remove_managed_media_file(&removed);
                 }
                 Task::none()
             }
@@ -3168,14 +3639,16 @@ impl App {
                     self.messages.pop();
                     self.message_feedback.remove(&removed_idx);
                 }
-                let prompt = if self.messages.last().is_some_and(|m| m.role == Role::User) {
-                    self.messages.pop().map(|m| m.raw_text)
+                let last_user = if self.messages.last().is_some_and(|m| m.role == Role::User) {
+                    self.messages
+                        .pop()
+                        .map(|m| (m.raw_text, m.attachment_paths))
                 } else {
                     self.messages
                         .iter()
                         .rev()
                         .find(|m| m.role == Role::User)
-                        .map(|m| m.raw_text.clone())
+                        .map(|m| (m.raw_text.clone(), m.attachment_paths.clone()))
                 };
                 if let Some(prev_model) = self.messages.iter().rev().find(|m| m.role == Role::Model) {
                     self.parent_request_id = prev_model.request_id.clone();
@@ -3184,101 +3657,107 @@ impl App {
                     self.parent_request_id.clear();
                     self.parent_response_id.clear();
                 }
-                if let Some(prompt) = prompt {
-                    return self.dispatch_prompt(prompt, Vec::new());
+                if let Some((prompt, attachment_paths)) = last_user {
+                    let existing_files: Vec<PathBuf> = attachment_paths
+                        .into_iter()
+                        .filter(|p| p.is_file())
+                        .collect();
+                    return self.dispatch_prompt(prompt, existing_files);
                 }
                 Task::none()
             }
-            Message::StreamReceived(ev) => match ev {
-                StreamEvent::Chunk(ch) => {
-                    self.apply_chunk(&ch, false);
-                    const STREAM_SCROLL_INTERVAL: Duration = Duration::from_millis(60);
-                    let now = Instant::now();
-                    if self
-                        .last_stream_scroll
-                        .is_none_or(|prev| now.duration_since(prev) >= STREAM_SCROLL_INTERVAL)
-                    {
-                        self.last_stream_scroll = Some(now);
-                        Self::scroll_to_bottom()
-                    } else {
+            Message::StreamReceived(seq, ev) => {
+                if seq != self.stream_seq {
+                    return Task::none();
+                }
+                match ev {
+                    StreamEvent::Chunk(ch) => {
+                        self.apply_chunk(&ch, false);
+                        const STREAM_SCROLL_INTERVAL: Duration = Duration::from_millis(60);
+                        let now = Instant::now();
+                        if self
+                            .last_stream_scroll
+                            .is_none_or(|prev| now.duration_since(prev) >= STREAM_SCROLL_INTERVAL)
+                        {
+                            self.last_stream_scroll = Some(now);
+                            Self::scroll_to_bottom()
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    StreamEvent::Done(ch) => {
+                        self.apply_chunk(&ch, true);
+                        self.is_streaming = false;
+                        self.stream_abort_handle = None;
+                        self.cleanup_stream_temp_files();
+                        let had_attachments = std::mem::take(&mut self.stream_had_attachments);
+                        if !self.temporary_chat {
+                            let mut tasks =
+                                vec![self.reload_conversations(), Self::scroll_to_bottom()];
+                            // 방금 완료된 응답에 생성 이미지 플레이스홀더나 미보강 Canvas 칩이 있으면
+                            // 최신 턴을 재조회해 실제 생성 이미지 URL·아티팩트를 즉시 렌더링한다.
+                            let (needs_turn_refresh, has_generated_or_artifact) = self
+                                .messages
+                                .last()
+                                .filter(|m| m.role == Role::Model)
+                                .map(|m| {
+                                    let has_img_ref = m
+                                        .raw_text
+                                        .contains("googleusercontent.com/image_generation_content/");
+                                    let has_canvas_ref = m
+                                        .raw_text
+                                        .contains("googleusercontent.com/immersive_entry_chip/");
+                                    let needs_refresh = (has_img_ref && m.generated_images.is_empty())
+                                        || (has_canvas_ref && m.artifacts.is_empty());
+                                    let has_media = has_img_ref
+                                        || has_canvas_ref
+                                        || !m.generated_images.is_empty()
+                                        || !m.artifacts.is_empty();
+                                    (needs_refresh, has_media)
+                                })
+                                .unwrap_or((false, false));
+
+                            if needs_turn_refresh
+                                || had_attachments
+                                || has_generated_or_artifact
+                                || matches!(
+                                    self.active_section,
+                                    ActiveSection::Library | ActiveSection::Images
+                                )
+                            {
+                                tasks.push(Task::perform(ipc::list_library(), Message::LibraryLoaded));
+                            }
+                            if needs_turn_refresh
+                                && let Some(conv_id) = self.active_conv_id.clone()
+                            {
+                                self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
+                                let load_seq = self.conv_load_seq;
+                                let id_cb = conv_id.clone();
+                                tasks.push(Task::perform(
+                                    ipc::list_turns(conv_id, 50),
+                                    move |res| Message::TurnsLoaded(load_seq, id_cb, res),
+                                ));
+                            }
+                            Task::batch(tasks)
+                        } else {
+                            Self::scroll_to_bottom()
+                        }
+                    }
+                    StreamEvent::Error(err) => {
+                        self.flush_dirty_stream_markdown();
+                        self.is_streaming = false;
+                        self.stream_abort_handle = None;
+                        self.stream_had_attachments = false;
+                        self.cleanup_stream_temp_files();
+                        self.error_banner = Some(if self.locale.is_en() {
+                            format!("Streaming error: {err}")
+                        } else {
+                            format!("스트리밍 오류: {err}")
+                        });
                         Task::none()
                     }
                 }
-                StreamEvent::Done(ch) => {
-                    self.apply_chunk(&ch, true);
-                    self.is_streaming = false;
-                    self.stream_abort_handle = None;
-                    let had_attachments = std::mem::take(&mut self.stream_had_attachments);
-                    if !self.temporary_chat {
-                        let mut tasks = vec![
-                            Task::perform(
-                                ipc::list_conversations(60),
-                                Message::ConversationsLoaded,
-                            ),
-                            Self::scroll_to_bottom(),
-                        ];
-                        // 방금 완료된 응답에 생성 이미지 플레이스홀더나 미보강 Canvas 칩이 있으면
-                        // 최신 턴을 재조회해 실제 생성 이미지 URL·아티팩트를 즉시 렌더링한다.
-                        let (needs_turn_refresh, has_generated_or_artifact) = self
-                            .messages
-                            .last()
-                            .filter(|m| m.role == Role::Model)
-                            .map(|m| {
-                                let has_img_ref = m
-                                    .raw_text
-                                    .contains("googleusercontent.com/image_generation_content/");
-                                let has_canvas_ref = m
-                                    .raw_text
-                                    .contains("googleusercontent.com/immersive_entry_chip/");
-                                let needs_refresh = (has_img_ref && m.generated_images.is_empty())
-                                    || (has_canvas_ref && m.artifacts.is_empty());
-                                let has_media = has_img_ref
-                                    || has_canvas_ref
-                                    || !m.generated_images.is_empty()
-                                    || !m.artifacts.is_empty();
-                                (needs_refresh, has_media)
-                            })
-                            .unwrap_or((false, false));
-
-                        if needs_turn_refresh
-                            || had_attachments
-                            || has_generated_or_artifact
-                            || matches!(
-                                self.active_section,
-                                ActiveSection::Library | ActiveSection::Images
-                            )
-                        {
-                            tasks.push(Task::perform(ipc::list_library(), Message::LibraryLoaded));
-                        }
-                        if needs_turn_refresh
-                            && let Some(conv_id) = self.active_conv_id.clone()
-                        {
-                            self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
-                            let seq = self.conv_load_seq;
-                            let id_cb = conv_id.clone();
-                            tasks.push(Task::perform(
-                                ipc::list_turns(conv_id, 50),
-                                move |res| Message::TurnsLoaded(seq, id_cb, res),
-                            ));
-                        }
-                        Task::batch(tasks)
-                    } else {
-                        Self::scroll_to_bottom()
-                    }
-                }
-                StreamEvent::Error(err) => {
-                    self.flush_dirty_stream_markdown();
-                    self.is_streaming = false;
-                    self.stream_abort_handle = None;
-                    self.stream_had_attachments = false;
-                    self.error_banner = Some(if self.locale.is_en() {
-                        format!("Streaming error: {err}")
-                    } else {
-                        format!("스트리밍 오류: {err}")
-                    });
-                    Task::none()
-                }
-            },
+            }
             Message::AbortStream => {
                 self.cancel_active_stream();
                 self.flush_dirty_stream_markdown();
@@ -3431,6 +3910,12 @@ impl App {
     }
 
     fn dispatch_prompt(&mut self, prompt: String, files: Vec<PathBuf>) -> Task<Message> {
+        if let Some(handle) = self.stream_abort_handle.take() {
+            handle.abort();
+        }
+        self.cleanup_stream_temp_files();
+        self.stream_seq = self.stream_seq.wrapping_add(1);
+        let stream_seq = self.stream_seq;
         self.error_banner = None;
         self.model_menu_open = false;
         self.thinking_submenu_open = false;
@@ -3443,6 +3928,11 @@ impl App {
         self.last_stream_scroll = None;
         self.stream_markdown_dirty = false;
         self.stream_had_attachments = !files.is_empty();
+        self.stream_temp_files = files
+            .iter()
+            .filter(|p| capture::is_managed_media_file(p))
+            .cloned()
+            .collect();
 
         let file_names: Vec<String> = files
             .iter()
@@ -3478,17 +3968,12 @@ impl App {
         } else {
             None
         };
-        let target_device_id = target_dev
-            .as_ref()
-            .map(|d| d.device_id.clone())
-            .unwrap_or_default();
-        let target_device_name = target_dev
-            .as_ref()
-            .map(|d| d.device_name.clone())
-            .unwrap_or_default();
+        let target_device_id = target_dev.map(|d| d.device_id.clone()).unwrap_or_default();
+        let target_device_name = target_dev.map(|d| d.device_name.clone()).unwrap_or_default();
 
-        self.messages
-            .push(ChatMessage::user(display_text.clone(), file_names));
+        let mut user_msg = ChatMessage::user(display_text.clone(), file_names);
+        user_msg.attachment_paths = files;
+        self.messages.push(user_msg);
         let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
         if is_task && !target_device_name.is_empty() {
             model_msg.target_device_name = target_device_name.clone();
@@ -3543,31 +4028,162 @@ impl App {
             file_paths,
         };
 
-        let (stream_task, handle) =
-            Task::run(ipc::stream_chat(req), Message::StreamReceived).abortable();
+        let (stream_task, handle) = Task::run(ipc::stream_chat(req), move |ev| {
+            Message::StreamReceived(stream_seq, ev)
+        })
+        .abortable();
         self.stream_abort_handle = Some(handle);
 
         Task::batch([stream_task, Self::scroll_to_bottom()])
     }
 
+    fn cleanup_stream_temp_files(&mut self) {
+        for path in std::mem::take(&mut self.stream_temp_files) {
+            capture::remove_managed_media_file(&path);
+        }
+    }
+
     fn cancel_active_stream(&mut self) {
+        self.stream_seq = self.stream_seq.wrapping_add(1);
         if let Some(handle) = self.stream_abort_handle.take() {
             handle.abort();
         }
         self.is_streaming = false;
+        self.cleanup_stream_temp_files();
     }
 
-    /// 이미지 캐시 크기를 최대 96개로 제한해 장시간 사용 시 메모리 누적을 방지한다.
-    fn cache_library_image(&mut self, key: String, handle: image::Handle) {
-        const MAX_IMAGE_CACHE_ENTRIES: usize = 96;
+    /// 현재 활성 대화 메시지에 포함된 이미지 캐시 키 집합을 반환한다.
+    fn active_chat_image_keys(&self) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        for msg in &self.messages {
+            for att in &msg.attachment_items {
+                if is_attachment_image(att) && !att.url.is_empty() {
+                    keys.insert(markdown_view::turn_attachment_cache_key(&att.url));
+                }
+            }
+            for img in &msg.generated_images {
+                if !img.url.is_empty() {
+                    keys.insert(markdown_view::generated_image_cache_key(&img.url));
+                }
+            }
+        }
+        keys
+    }
+
+    /// 이미지 캐시 키에 대응하는 원본 이미지 URL을 활성 대화·라이브러리·접두사에서 복원한다.
+    fn resolve_image_url_for_key(&self, key: &str) -> Option<String> {
+        for msg in &self.messages {
+            for img in &msg.generated_images {
+                if !img.url.is_empty() && markdown_view::generated_image_cache_key(&img.url) == key
+                {
+                    return Some(img.url.clone());
+                }
+            }
+            for att in &msg.attachment_items {
+                if !att.url.is_empty() && markdown_view::turn_attachment_cache_key(&att.url) == key
+                {
+                    return Some(att.url.clone());
+                }
+            }
+        }
+        if let Some(item) = self
+            .library_items
+            .iter()
+            .find(|it| it.id == key && !it.url.is_empty())
+        {
+            return Some(item.url.clone());
+        }
+        if let Some(url) = key
+            .strip_prefix("gen_img:")
+            .or_else(|| key.strip_prefix("turn_att:"))
+            && !url.trim().is_empty()
+        {
+            return Some(url.to_string());
+        }
+        None
+    }
+
+    fn record_failed_image_key(&mut self, key: String) {
+        if self.failed_image_keys.contains(&key) {
+            if let Some(pos) = self.failed_image_order.iter().position(|k| k == &key) {
+                self.failed_image_order.remove(pos);
+            }
+            self.failed_image_order.push_back(key);
+            return;
+        }
+        self.failed_image_keys.insert(key.clone());
+        self.failed_image_order.push_back(key);
+        while self.failed_image_order.len() > MAX_FAILED_IMAGE_KEYS {
+            if let Some(oldest) = self.failed_image_order.pop_front() {
+                self.failed_image_keys.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove_failed_image_key(&mut self, key: &str) {
+        if self.failed_image_keys.remove(key)
+            && let Some(pos) = self.failed_image_order.iter().position(|k| k == key)
+        {
+            self.failed_image_order.remove(pos);
+        }
+    }
+
+    /// 이미지 캐시 크기(최대 96개 · 96MiB)를 LRU로 제한하되 활성 대화 이미지 키를 우선 보존한다.
+    fn cache_library_image(&mut self, key: String, bytes_len: usize, handle: image::Handle) {
+        self.cache_library_image_with_limits(
+            key,
+            bytes_len,
+            handle,
+            MAX_IMAGE_CACHE_ENTRIES,
+            MAX_IMAGE_CACHE_BYTES,
+        );
+    }
+
+    fn cache_library_image_with_limits(
+        &mut self,
+        key: String,
+        bytes_len: usize,
+        handle: image::Handle,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
         if let Some(pos) = self.library_image_order.iter().position(|k| k == &key) {
             self.library_image_order.remove(pos);
         }
+        if let Some(old_size) = self.library_image_sizes.remove(&key) {
+            self.library_image_bytes = self.library_image_bytes.saturating_sub(old_size);
+        }
         self.library_image_cache.insert(key.clone(), handle);
+        self.library_image_sizes.insert(key.clone(), bytes_len);
+        self.library_image_bytes = self.library_image_bytes.saturating_add(bytes_len);
         self.library_image_order.push_back(key);
-        while self.library_image_order.len() > MAX_IMAGE_CACHE_ENTRIES {
-            if let Some(oldest) = self.library_image_order.pop_front() {
-                self.library_image_cache.remove(&oldest);
+
+        let needs_eviction = self.library_image_order.len() > max_entries
+            || (self.library_image_bytes > max_bytes && self.library_image_order.len() > 1);
+        if !needs_eviction {
+            return;
+        }
+
+        let protected = self.active_chat_image_keys();
+        while self.library_image_order.len() > max_entries
+            || (self.library_image_bytes > max_bytes && self.library_image_order.len() > 1)
+        {
+            let searchable = self.library_image_order.len().saturating_sub(1);
+            let evict_pos = self
+                .library_image_order
+                .iter()
+                .enumerate()
+                .take(searchable)
+                .find(|(_, k)| !protected.contains(*k))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            if let Some(evicted) = self.library_image_order.remove(evict_pos) {
+                self.library_image_cache.remove(&evicted);
+                if let Some(sz) = self.library_image_sizes.remove(&evicted) {
+                    self.library_image_bytes = self.library_image_bytes.saturating_sub(sz);
+                }
+            } else {
+                break;
             }
         }
     }
@@ -3611,22 +4227,18 @@ impl App {
                     .is_none_or(|prev| now.duration_since(prev) >= STREAM_REPARSE_INTERVAL);
 
             if self.stream_markdown_dirty && can_reparse {
-                if !ch.delta.is_empty()
-                    && (ch.text.is_empty() || ch.text.starts_with(&last.raw_text))
-                {
-                    last.raw_text.push_str(&ch.delta);
-                } else if !ch.text.is_empty() {
-                    last.raw_text = ch.text.clone();
-                }
+                last.append_raw_text(&ch.delta, &ch.text);
                 last.markdown = markdown_view::ParsedMarkdown::parse(&last.raw_text);
                 self.stream_markdown_dirty = false;
-                self.last_stream_reparse = Some(now);
+                self.last_stream_reparse = Some(Instant::now());
+            } else if self.stream_markdown_dirty {
+                last.append_raw_text(&ch.delta, &ch.text);
             } else {
                 let deferred = last.push_delta(&ch.delta, &ch.text, !can_reparse);
                 if deferred {
                     self.stream_markdown_dirty = true;
                 } else if can_reparse && (!ch.delta.is_empty() || !ch.text.is_empty()) {
-                    self.last_stream_reparse = Some(now);
+                    self.last_stream_reparse = Some(Instant::now());
                 }
             }
             if !ch.thoughts.is_empty() {
@@ -3650,7 +4262,7 @@ impl App {
                 last.status_text = ch.status_text.clone();
             }
             if !ch.artifacts.is_empty() {
-                last.artifacts = ch.artifacts.clone();
+                last.set_artifacts(ch.artifacts.clone());
             }
             if ch.follow_up.is_some() {
                 last.follow_up = ch.follow_up.clone();
@@ -3743,6 +4355,16 @@ impl App {
                 .into()
         } else if self.settings_modal_open {
             stack![base, self.view_settings_modal()]
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else if self.settings_menu_open {
+            stack![base, self.view_settings_popover_overlay()]
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else if self.header_conv_menu_open {
+            stack![base, self.view_header_conv_menu_overlay()]
                 .width(Fill)
                 .height(Fill)
                 .into()
@@ -3851,6 +4473,33 @@ fn extract_mention_query(text: &str) -> Option<String> {
     }
 }
 
+/// 입력창에서 `@query` 토큰만 `@{name}`으로 치환하고 뒤쪽 기존 텍스트는 그대로 보존한다.
+fn replace_mention_token(current: &str, name: &str, query: Option<&str>) -> String {
+    let at_idx = query
+        .and_then(|q| {
+            let needle = format!("@{q}");
+            current.rfind(&needle)
+        })
+        .or_else(|| current.rfind('@'));
+
+    if let Some(idx) = at_idx {
+        let prefix = &current[..idx];
+        let after_at = &current[idx + 1..];
+        let token_len = after_at
+            .find([' ', '\n', '\t'])
+            .unwrap_or(after_at.len());
+        let tail = &after_at[token_len..];
+        if tail.trim_end_matches('\n').is_empty() {
+            format!("{prefix}@{name} ")
+        } else {
+            format!("{prefix}@{name}{tail}")
+        }
+    } else {
+        let base = current.trim_end_matches('\n');
+        format!("{base}@{name} ")
+    }
+}
+
 /// 허용된 외부 링크 스킴(`http://`, `https://`)인지 검증한다.
 fn is_safe_external_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -3859,16 +4508,30 @@ fn is_safe_external_url(url: &str) -> bool {
         && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// `xdg-open`을 stdio 분리 상태로 실행하고 백그라운드 스레드에서 회수해 `<defunct>` 좀비 프로세스를 방지한다.
+fn spawn_xdg_open(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _ = std::thread::Builder::new()
+        .name("xdg-open-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 /// 마크다운·버튼에서 호출하는 외부 URL을 스킴 검증 후 `xdg-open`으로 연다.
 fn open_safe_external_url(url: &str) -> bool {
     let trimmed = url.trim();
     if !is_safe_external_url(trimmed) {
         return false;
     }
-    std::process::Command::new("xdg-open")
-        .arg(trimmed)
-        .spawn()
-        .is_ok()
+    spawn_xdg_open(trimmed).is_ok()
 }
 
 /// 유닉스 초 단위 초기화 시각을 현재 UI 로케일에 맞게 사람이 읽기 쉬운 문구로 변환한다.
@@ -3956,35 +4619,89 @@ pub(crate) fn chunk_elements<'a>(items: Vec<Element<'a, Message>>, per_row: usiz
     rows
 }
 
-/// Canvas HTML 아티팩트를 사용자 전용 임시 디렉터리에 저장하고 기본 브라우저로 연다.
-fn write_and_open_canvas_html(title: &str, content: &str) -> Result<PathBuf, String> {
+fn resolve_canvas_temp_dir_from(
+    runtime_dir: Option<&str>,
+    cache_home: Option<&str>,
+    temp_dir: &std::path::Path,
+    uid: u32,
+) -> PathBuf {
+    if let Some(dir) = runtime_dir.filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("gemini-ui-canvas");
+    }
+    if let Some(dir) = cache_home.filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("gemini-ui-canvas");
+    }
+    temp_dir
+        .join(format!("gemini-ui-{uid}"))
+        .join("gemini-ui-canvas")
+}
+
+fn ensure_private_canvas_dir(dir: &std::path::Path) -> Result<(), String> {
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_CACHE_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base_dir.join("gemini-ui-canvas");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Some(parent) = dir.parent()
+        && parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("gemini-ui-"))
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            let pmeta = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err("Canvas 임시 상위 경로가 안전한 디렉터리가 아닙니다".into());
+            }
+            if pmeta.uid() != capture::current_uid() {
+                return Err("Canvas 임시 상위 디렉터리 소유자가 현재 사용자와 다릅니다".into());
+            }
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("Canvas 임시 경로가 안전한 디렉터리가 아닙니다".into());
+    }
     #[cfg(unix)]
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    {
+        if meta.uid() != capture::current_uid() {
+            return Err("Canvas 임시 디렉터리 소유자가 현재 사용자와 다릅니다".into());
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_canvas_html_file(
+    dir: &std::path::Path,
+    title: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    use std::fs;
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    ensure_private_canvas_dir(dir)?;
 
     // 24시간 이상 지난 이전 임시 HTML 파일 자동 정리
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("html")
                 && let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
-                && now.duration_since(modified).map(|d| d.as_secs() > 86_400).unwrap_or(false)
+                && now
+                    .duration_since(modified)
+                    .map(|d| d.as_secs() > 86_400)
+                    .unwrap_or(false)
             {
                 let _ = fs::remove_file(p);
             }
@@ -4006,14 +4723,31 @@ fn write_and_open_canvas_html(title: &str, content: &str) -> Result<PathBuf, Str
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let path = dir.join(format!("{safe_slug}_{}_{nanos}.html", std::process::id()));
-    fs::write(&path, content).map_err(|e| e.to_string())?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&path).map_err(|e| e.to_string())?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| e.to_string())?;
     #[cfg(unix)]
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(path)
+}
 
-    std::process::Command::new("xdg-open")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+/// Canvas HTML 아티팩트를 사용자 전용 임시 디렉터리에 저장하고 기본 브라우저로 연다.
+fn write_and_open_canvas_html(title: &str, content: &str) -> Result<PathBuf, String> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    let cache_home = std::env::var("XDG_CACHE_HOME").ok();
+    let dir = resolve_canvas_temp_dir_from(
+        runtime_dir.as_deref(),
+        cache_home.as_deref(),
+        &std::env::temp_dir(),
+        capture::current_uid(),
+    );
+    let path = write_canvas_html_file(&dir, title, content)?;
+    spawn_xdg_open(&path)?;
     Ok(path)
 }
 
@@ -4155,10 +4889,189 @@ fn watch_omarchy_theme() -> impl iced::futures::Stream<Item = String> {
 #[cfg(test)]
 mod url_safety_tests {
     use super::{
-        ChatMessage, Locale, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
-        civil_from_days, clamp_sidebar_width, format_turn_timestamp, is_safe_external_url,
+        App, ChatMessage, ChatStreamChunk, Locale, Message, RemoteEvent, SIDEBAR_DEFAULT_WIDTH,
+        SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, StreamEvent, capture, civil_from_days,
+        clamp_sidebar_width, format_turn_timestamp, ipc::ToolExecEvent, is_safe_external_url,
         parse_tz_offset_hhmm, sidebar_text_units,
     };
+
+    fn dummy_chunk(delta: &str, text: &str) -> ChatStreamChunk {
+        ChatStreamChunk {
+            kind: String::new(),
+            conversation_id: String::new(),
+            request_id: String::new(),
+            response_id: String::new(),
+            text: text.to_string(),
+            delta: delta.to_string(),
+            thoughts: String::new(),
+            thoughts_delta: String::new(),
+            status_text: String::new(),
+            tool_activities: Vec::new(),
+            artifacts: Vec::new(),
+            follow_up: None,
+            elicitations: None,
+            target_device_name: String::new(),
+            title: String::new(),
+            model: String::new(),
+            done: false,
+        }
+    }
+
+    #[test]
+    fn 스트림_세대_번호_구_이벤트_차단() {
+        let (mut app, _) = App::new(true);
+        let _ = app.dispatch_prompt("첫 질문".into(), Vec::new());
+        let first_seq = app.stream_seq;
+        assert!(app.is_streaming);
+
+        // 새 스트림으로 전환하거나 취소하면 세대 번호가 증가하고 이전 세대 이벤트는 무시된다.
+        app.cancel_active_stream();
+        assert_ne!(app.stream_seq, first_seq);
+        assert!(!app.is_streaming);
+
+        let _ = app.update(Message::StreamReceived(
+            first_seq,
+            StreamEvent::Chunk(Box::new(dummy_chunk("구 청크", ""))),
+        ));
+        let _ = app.update(Message::StreamReceived(
+            first_seq,
+            StreamEvent::Error("구 오류".into()),
+        ));
+        assert!(app.messages.last().unwrap().raw_text.is_empty());
+        assert!(app.error_banner.is_none());
+
+        // 새 스트림 시작 후에도 구 세대 이벤트는 차단되고 현재 세대 이벤트만 반영된다.
+        let _ = app.dispatch_prompt("둘째 질문".into(), Vec::new());
+        let second_seq = app.stream_seq;
+        let _ = app.update(Message::StreamReceived(
+            first_seq,
+            StreamEvent::Done(Box::new(dummy_chunk("", "오염"))),
+        ));
+        assert!(app.is_streaming);
+        assert!(app.messages.last().unwrap().raw_text.is_empty());
+
+        let _ = app.update(Message::StreamReceived(
+            second_seq,
+            StreamEvent::Chunk(Box::new(dummy_chunk("정상 응답", ""))),
+        ));
+        assert_eq!(app.messages.last().unwrap().raw_text, "정상 응답");
+    }
+
+    #[test]
+    fn 마크다운_dirty_쓰로틀_중_일반_델타_구_ast_미오염() {
+        let (mut app, _) = App::new(true);
+        app.messages
+            .push(ChatMessage::model(String::new(), String::new(), String::new()));
+
+        // 1) 미완성 코드 펜스 파싱 (last_stream_reparse 갱신)
+        let ch1 = dummy_chunk("```rust\nlet a = 1;", "");
+        app.apply_chunk(&ch1, false);
+        assert!(!app.stream_markdown_dirty);
+        assert_eq!(
+            app.messages.last().unwrap().markdown.code_block_text(0, 0),
+            Some("let a = 1;")
+        );
+
+        // 2) 80ms 이내 구조 변경 델타(코드 펜스 닫기) -> dirty 전환, 재파싱 지연
+        app.last_stream_reparse = Some(std::time::Instant::now());
+        let ch2 = dummy_chunk("\n```\n", "");
+        app.apply_chunk(&ch2, false);
+        assert!(app.stream_markdown_dirty);
+        assert_eq!(
+            app.messages.last().unwrap().markdown.code_block_text(0, 0),
+            Some("let a = 1;")
+        );
+
+        // 3) 여전히 80ms 이내 일반 텍스트 델타 -> raw_text에만 누적되고 구 코드블록 AST는 오염되지 않아야 한다.
+        app.last_stream_reparse = Some(std::time::Instant::now());
+        let ch3 = dummy_chunk("펜스 바깥 문장", "");
+        app.apply_chunk(&ch3, false);
+        assert!(app.stream_markdown_dirty);
+        assert_eq!(
+            app.messages.last().unwrap().raw_text,
+            "```rust\nlet a = 1;\n```\n펜스 바깥 문장"
+        );
+        assert_eq!(
+            app.messages.last().unwrap().markdown.code_block_text(0, 0),
+            Some("let a = 1;")
+        );
+
+        // 4) 완료 청크에서 dirty가 해소되며 전체가 정상 재파싱된다.
+        let ch4 = dummy_chunk("", "");
+        app.apply_chunk(&ch4, true);
+        assert!(!app.stream_markdown_dirty);
+        assert_eq!(
+            app.messages.last().unwrap().markdown.code_block_text(0, 0),
+            Some("let a = 1;\n")
+        );
+    }
+
+    #[test]
+    fn 원격_도구_로그_시간순_보존_및_현재_도구_인자_상태_정합성() {
+        let (mut app, _) = App::new(true);
+        for i in 1..=25 {
+            let ev = ToolExecEvent {
+                tool_name: format!("tool_{i}"),
+                args_brief: format!("arg_{i}"),
+                phase: "started".into(),
+                ..ToolExecEvent::default()
+            };
+            let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(ev)));
+        }
+        assert_eq!(app.remote_status.recent_events.len(), 20);
+        assert_eq!(app.remote_status.recent_events.first().unwrap().tool_name, "tool_6");
+        assert_eq!(app.remote_status.recent_events.last().unwrap().tool_name, "tool_25");
+        assert_eq!(app.remote_status.current_tool, "tool_25");
+        assert_eq!(app.remote_status.current_tool_args, "arg_25");
+
+        let done_ev = ToolExecEvent {
+            tool_name: "tool_25".into(),
+            phase: "turn_completed".into(),
+            ..ToolExecEvent::default()
+        };
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(done_ev)));
+        assert!(app.remote_status.current_tool.is_empty());
+        assert!(app.remote_status.current_tool_args.is_empty());
+        assert_eq!(app.remote_status.recent_events.len(), 20);
+        assert_eq!(app.remote_status.recent_events.first().unwrap().tool_name, "tool_7");
+        assert_eq!(app.remote_status.recent_events.last().unwrap().phase, "turn_completed");
+    }
+
+    #[test]
+    fn 첨부_삭제_및_스트림_종료시_임시_미디어만_안전_삭제() {
+        let (mut app, _) = App::new(true);
+        let media_dir = capture::media_temp_dir();
+        std::fs::create_dir_all(&media_dir).expect("임시 미디어 디렉터리 준비");
+
+        let pid = std::process::id();
+        let temp_remove = media_dir.join(format!("gemini-screen-uitest-rm-{pid}.png"));
+        let temp_done = media_dir.join(format!("gemini-voice-uitest-done-{pid}.wav"));
+        let user_keep = std::env::temp_dir().join(format!("gemini-user-keep-{pid}.png"));
+
+        std::fs::write(&temp_remove, b"tmp1").unwrap();
+        std::fs::write(&temp_done, b"tmp2").unwrap();
+        std::fs::write(&user_keep, b"user").unwrap();
+
+        // 1) RemoveAttachment: 관리 대상 임시 파일만 삭제, 일반 사용자 파일은 유지
+        app.attached_files = vec![temp_remove.clone(), user_keep.clone()];
+        let _ = app.update(Message::RemoveAttachment(0));
+        assert!(!temp_remove.exists());
+        let _ = app.update(Message::RemoveAttachment(0));
+        assert!(user_keep.exists());
+
+        // 2) 스트림 전송 후 Done 수신 시 관리 대상 임시 파일만 삭제, 일반 사용자 파일은 유지
+        let _ = app.dispatch_prompt("확인".into(), vec![temp_done.clone(), user_keep.clone()]);
+        assert!(temp_done.exists());
+        let seq = app.stream_seq;
+        let _ = app.update(Message::StreamReceived(
+            seq,
+            StreamEvent::Done(Box::new(dummy_chunk("", "완료"))),
+        ));
+        assert!(!temp_done.exists());
+        assert!(user_keep.exists());
+
+        let _ = std::fs::remove_file(&user_keep);
+    }
 
     #[test]
     fn 사이드바_폭_클램프와_동적_말줄임_계산() {
@@ -4211,5 +5124,606 @@ mod url_safety_tests {
         let en = format_turn_timestamp(ts, 32_400, Locale::En);
         assert!(ko.contains("2024년 3월 15일") && ko.contains("오후 2:30"), "ko={ko}");
         assert!(en.contains("Mar 15, 2024") && en.contains("2:30 PM"), "en={en}");
+    }
+
+    #[test]
+    fn 데몬_지연_기동_복구_및_중복_재조회_방지() {
+        use super::RemoteStatusSnapshot;
+
+        // 1) RemoteEvent::Status로 미연결 -> 연결 복구 시 초기 데이터 재조회 트리거
+        let (mut app, _) = App::new(true);
+        let _ = app.update(Message::HealthLoaded(Err("socket missing".into())));
+        assert!(!app.daemon_connected);
+        assert!(app.error_banner.is_some());
+        let seq_before = app.conv_list_seq;
+
+        let snap = RemoteStatusSnapshot {
+            device_name: "workstation-1".into(),
+            remote_enabled: true,
+            ..RemoteStatusSnapshot::default()
+        };
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Status(snap)));
+        assert!(app.daemon_connected);
+        assert_eq!(app.daemon_label, "workstation-1");
+        assert!(app.error_banner.is_none());
+        assert_ne!(app.conv_list_seq, seq_before);
+
+        // 이미 연결된 상태에서 후속 Status 이벤트는 불필요한 재조회를 트리거하지 않는다.
+        let seq_connected = app.conv_list_seq;
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Status(
+            RemoteStatusSnapshot::default(),
+        )));
+        assert_eq!(app.conv_list_seq, seq_connected);
+
+        // 2) RemoteStatusLoaded(Ok)로도 동일하게 복구된다.
+        let _ = app.update(Message::HealthLoaded(Err("daemon restarted".into())));
+        assert!(!app.daemon_connected);
+        let seq_down = app.conv_list_seq;
+        let _ = app.update(Message::RemoteStatusLoaded(Ok(RemoteStatusSnapshot {
+            device_name: "workstation-2".into(),
+            ..RemoteStatusSnapshot::default()
+        })));
+        assert!(app.daemon_connected);
+        assert_eq!(app.daemon_label, "workstation-2");
+        assert!(app.error_banner.is_none());
+        assert_ne!(app.conv_list_seq, seq_down);
+    }
+
+    #[test]
+    fn 검색_및_대화목록_및_피드백_비동기_시퀀스_경합_차단() {
+        use super::{ConversationSummary, ListConversationsResponse, SearchHit, SearchResponse};
+
+        let (mut app, _) = App::new(true);
+
+        // 1) ServerSearchLoaded: 검색어 변경/삭제 후 도착한 구 검색 결과 폐기
+        let _ = app.update(Message::SearchQueryChanged("첫검색".into()));
+        let _ = app.update(Message::SubmitServerSearch);
+        let old_search_seq = app.search_seq;
+        assert!(app.search_loading);
+
+        let _ = app.update(Message::SearchQueryChanged(String::new()));
+        assert!(!app.search_loading);
+        let _ = app.update(Message::ServerSearchLoaded(
+            old_search_seq,
+            Ok(SearchResponse {
+                hits: vec![SearchHit {
+                    conversation_id: "c_old".into(),
+                    title: "구 결과".into(),
+                    snippet: String::new(),
+                    request_id: String::new(),
+                }],
+            }),
+        ));
+        assert!(app.search_hits.is_empty());
+
+        let _ = app.update(Message::SearchQueryChanged("새검색".into()));
+        let _ = app.update(Message::SubmitServerSearch);
+        let cur_search_seq = app.search_seq;
+        let _ = app.update(Message::ServerSearchLoaded(
+            old_search_seq,
+            Err("구 오류".into()),
+        ));
+        assert!(app.search_loading);
+        assert!(app.error_banner.is_none());
+        let _ = app.update(Message::ServerSearchLoaded(
+            cur_search_seq,
+            Ok(SearchResponse {
+                hits: vec![SearchHit {
+                    conversation_id: "c_new".into(),
+                    title: "새 결과".into(),
+                    snippet: String::new(),
+                    request_id: String::new(),
+                }],
+            }),
+        ));
+        assert!(!app.search_loading);
+        assert_eq!(app.search_hits.len(), 1);
+        assert_eq!(app.search_hits[0].conversation_id, "c_new");
+
+        // 2) MoreConversationsLoaded: RefreshAll/ConversationsLoaded 이후 구 페이지 토큰 덮어쓰기 차단
+        let make_conv = |id: &str| ConversationSummary {
+            conversation_id: id.into(),
+            title: id.into(),
+            pinned: false,
+            is_agent_chat: false,
+            has_unread: false,
+            timestamp_unix: 100,
+            bot_id: String::new(),
+            project_id: String::new(),
+        };
+        let _ = app.update(Message::ConversationsLoaded(Ok(ListConversationsResponse {
+            conversations: vec![make_conv("c1")],
+            next_page_token: "tok_page_2".into(),
+        })));
+        let stale_list_seq = app.conv_list_seq;
+        let _ = app.update(Message::LoadMoreConversations);
+        assert!(app.loading_more_conversations);
+
+        // RefreshAll 또는 새 ConversationsLoaded가 끼어들면 구 페이지 응답은 무시된다.
+        let _ = app.update(Message::RefreshAll);
+        let _ = app.update(Message::ConversationsLoaded(Ok(ListConversationsResponse {
+            conversations: vec![make_conv("c_fresh")],
+            next_page_token: "tok_fresh_2".into(),
+        })));
+        let _ = app.update(Message::MoreConversationsLoaded(
+            stale_list_seq,
+            Ok(ListConversationsResponse {
+                conversations: vec![make_conv("c_stale_page2")],
+                next_page_token: "tok_stale_3".into(),
+            }),
+        ));
+        assert_eq!(app.conversations.len(), 1);
+        assert_eq!(app.conversations[0].conversation_id, "c_fresh");
+        assert_eq!(
+            app.conversations_next_page_token.as_deref(),
+            Some("tok_fresh_2")
+        );
+
+        // 현재 세대와 일치하는 MoreConversationsLoaded만 정상 반영된다.
+        let valid_list_seq = app.conv_list_seq;
+        let _ = app.update(Message::MoreConversationsLoaded(
+            valid_list_seq,
+            Ok(ListConversationsResponse {
+                conversations: vec![make_conv("c_fresh_page2")],
+                next_page_token: "tok_fresh_3".into(),
+            }),
+        ));
+        assert_eq!(app.conversations.len(), 2);
+        assert_eq!(
+            app.conversations_next_page_token.as_deref(),
+            Some("tok_fresh_3")
+        );
+
+        // 3) FeedbackSent: 대화 전환 후 도착한 실패 롤백이 새 대화 피드백을 오염시키지 않음
+        app.messages
+            .push(ChatMessage::model("응답 A".into(), String::new(), String::new()));
+        let old_conv_seq = app.conv_load_seq;
+        let _ = app.update(Message::SendFeedback(0, true));
+        assert_eq!(app.message_feedback.get(&0), Some(&true));
+
+        // 새 대화로 전환 후 새 대화의 0번 메시지에 false 피드백 부여
+        let _ = app.update(Message::NewChat);
+        app.messages
+            .push(ChatMessage::model("응답 B".into(), String::new(), String::new()));
+        app.message_feedback.insert(0, false);
+
+        // 이전 대화의 피드백 실패가 뒤늦게 도착해도 새 대화 피드백(false)과 error_banner를 건드리지 않는다.
+        let _ = app.update(Message::FeedbackSent(
+            old_conv_seq,
+            0,
+            None,
+            Err("stale network error".into()),
+        ));
+        assert_eq!(app.message_feedback.get(&0), Some(&false));
+        assert!(app.error_banner.is_none());
+
+        // 현재 대화 세대의 실패는 정상 롤백된다.
+        let cur_conv_seq = app.conv_load_seq;
+        let _ = app.update(Message::FeedbackSent(
+            cur_conv_seq,
+            0,
+            Some(true),
+            Err("current error".into()),
+        ));
+        assert_eq!(app.message_feedback.get(&0), Some(&true));
+        assert!(app.error_banner.is_some());
+    }
+
+    #[test]
+    fn 트레이_미지원_폴백_및_활성대화삭제_토스트_및_재생성_첨부_유지() {
+        use super::{resolve_canvas_temp_dir_from, tray, write_canvas_html_file};
+        use std::path::{Path, PathBuf};
+
+        // 1) --tray 모드(창 없음)에서 트레이 미지원 시 메인 창을 자동 오픈한다.
+        let (mut app, _) = App::new(true);
+        assert!(app.main_window.is_none());
+        let _ = app.update(Message::TrayEventReceived(tray::TrayEvent::Ready {
+            available: false,
+            updater: None,
+        }));
+        assert!(app.main_window.is_some());
+
+        // 2) 활성 대화 삭제 시 NewChat 이후에도 삭제 토스트가 유지된다.
+        app.active_conv_id = Some("conv_active".into());
+        let _ = app.update(Message::ConversationDeleted(Ok("conv_active".into())));
+        assert!(app.active_conv_id.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(msg, _)| msg.contains("삭제") || msg.contains("deleted")),
+            "toast={:?}",
+            app.toast
+        );
+
+        // 3) RegenerateLast 시 실제 존재하는 첨부 파일 경로는 유지하고 삭제된 파일은 안전 제외한다.
+        let existing = std::env::temp_dir().join(format!(
+            "gemini-regen-keep-{}.txt",
+            std::process::id()
+        ));
+        let missing = std::env::temp_dir().join(format!(
+            "gemini-regen-missing-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&existing, b"hello").unwrap();
+        let _ = std::fs::remove_file(&missing);
+
+        let _ = app.dispatch_prompt(
+            "첨부 확인".into(),
+            vec![existing.clone(), missing.clone()],
+        );
+        let seq = app.stream_seq;
+        let _ = app.update(Message::StreamReceived(
+            seq,
+            StreamEvent::Done(Box::new(dummy_chunk("", "첫 답변"))),
+        ));
+        assert!(!app.is_streaming);
+
+        let _ = app.update(Message::RegenerateLast);
+        assert!(app.is_streaming);
+        let user_msg = app
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == super::Role::User)
+            .expect("재전송 사용자 메시지 존재");
+        assert_eq!(user_msg.attachment_paths, vec![existing.clone()]);
+        assert_eq!(user_msg.attachments.len(), 1);
+        app.cancel_active_stream();
+        let _ = std::fs::remove_file(&existing);
+
+        // 4) Canvas HTML /tmp 폴백 경로 UID 분리 및 0600 파일 권한 확인
+        assert_eq!(
+            resolve_canvas_temp_dir_from(None, None, Path::new("/tmp"), 1000),
+            PathBuf::from("/tmp/gemini-ui-1000/gemini-ui-canvas")
+        );
+        let test_dir = std::env::temp_dir()
+            .join(format!("gemini-ui-canvas-test-{}", std::process::id()))
+            .join("gemini-ui-canvas");
+        let _ = std::fs::remove_dir_all(test_dir.parent().unwrap());
+        let html_path = write_canvas_html_file(&test_dir, "demo", "<html></html>")
+            .expect("Canvas HTML 저장 성공");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&html_path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(&test_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(test_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn 이미지_캐시_바이트_상한_활성대화키_우선보존_및_실패키_상한() {
+        use super::{GeneratedImage, MAX_FAILED_IMAGE_KEYS, image, markdown_view};
+
+        let (mut app, _) = App::new(true);
+
+        // 활성 대화에 포함된 생성 이미지 키 등록
+        let active_url = "https://example.com/active.png";
+        let active_key = markdown_view::generated_image_cache_key(active_url);
+        let mut msg = ChatMessage::model("이미지".into(), String::new(), String::new());
+        msg.generated_images.push(GeneratedImage {
+            placeholder_id: "img_active".into(),
+            url: active_url.into(),
+            title: "active".into(),
+        });
+        app.messages.push(msg);
+
+        // 한도: 최대 10개, 최대 100바이트
+        app.cache_library_image_with_limits(
+            active_key.clone(),
+            40,
+            image::Handle::from_bytes(vec![1u8; 40]),
+            10,
+            100,
+        );
+        app.cache_library_image_with_limits(
+            "lib_old_1".into(),
+            40,
+            image::Handle::from_bytes(vec![2u8; 40]),
+            10,
+            100,
+        );
+        // 3번째(40B) 추가 시 총 120B > 100B -> 활성 대화 키(active_key) 대신 비활성 키(lib_old_1)가 먼저 퇴거되어야 한다.
+        app.cache_library_image_with_limits(
+            "lib_new_2".into(),
+            40,
+            image::Handle::from_bytes(vec![3u8; 40]),
+            10,
+            100,
+        );
+        assert!(app.library_image_cache.contains_key(&active_key));
+        assert!(!app.library_image_cache.contains_key("lib_old_1"));
+        assert!(app.library_image_cache.contains_key("lib_new_2"));
+        assert_eq!(app.library_image_bytes, 80);
+
+        // failed_image_keys 상한(256) 및 RetryLibraryImage 실패 목록 제거 + 재요청(inflight 등록) 검증
+        for i in 0..(MAX_FAILED_IMAGE_KEYS + 20) {
+            app.record_failed_image_key(format!("fail_{i}"));
+        }
+        assert_eq!(app.failed_image_keys.len(), MAX_FAILED_IMAGE_KEYS);
+        assert!(!app.failed_image_keys.contains("fail_0"));
+        assert!(app.failed_image_keys.contains(&format!("fail_{}", MAX_FAILED_IMAGE_KEYS + 19)));
+
+        // active_key가 캐시에서 비워지고 실패 상태일 때 RetryLibraryImage가 실패 목록 제거 + inflight 등록
+        app.library_image_cache.remove(&active_key);
+        app.record_failed_image_key(active_key.clone());
+        let _ = app.update(Message::RetryLibraryImage(active_key.clone()));
+        assert!(!app.failed_image_keys.contains(&active_key));
+        assert!(app.inflight_image_keys.contains(&active_key));
+    }
+
+    #[test]
+    fn 원격기기_캐시_동기화_및_참조_반환() {
+        use super::{DevicesResponse, HealthResponse, RegisteredDevice, RemoteStatusSnapshot};
+
+        let (mut app, _) = App::new(true);
+        assert!(app.available_remote_devices().is_empty());
+
+        // 1) DevicesLoaded 시 cached_remote_devices 동기화
+        let _ = app.update(Message::DevicesLoaded(Ok(DevicesResponse {
+            devices: vec![
+                RegisteredDevice {
+                    device_id: "dev-remote".into(),
+                    device_name: "MacBook".into(),
+                    remote_enabled: true,
+                    tool_count: 5,
+                    folders: None,
+                },
+                RegisteredDevice {
+                    device_id: "dev-local".into(),
+                    device_name: "ArchPC".into(),
+                    remote_enabled: false,
+                    tool_count: 0,
+                    folders: None,
+                },
+            ],
+        })));
+        assert_eq!(app.available_remote_devices().len(), 2);
+        assert_eq!(
+            app.selected_target_device().map(|d| d.device_id.as_str()),
+            Some("dev-remote")
+        );
+
+        // 2) RemoteStatusLoaded 시 로컬 기기 상태 병합 및 캐시 갱신
+        let _ = app.update(Message::RemoteStatusLoaded(Ok(RemoteStatusSnapshot {
+            device_id: "dev-local".into(),
+            device_name: "ArchPC".into(),
+            remote_enabled: true,
+            tool_count: 12,
+            connected_folders: vec!["/home/sam/work".into()],
+            ..RemoteStatusSnapshot::default()
+        })));
+        let local = app
+            .available_remote_devices()
+            .iter()
+            .find(|d| d.device_id == "dev-local")
+            .expect("로컬 기기 캐시 존재");
+        assert!(local.remote_enabled);
+        assert_eq!(local.tool_count, 12);
+        assert_eq!(local.folders.as_deref(), Some(&["/home/sam/work".to_string()][..]));
+
+        // 3) 새 기기 상태에서 HealthLoaded(Ok)로 로컬 기기 캐시 동기화
+        let (mut app2, _) = App::new(true);
+        let _ = app2.update(Message::HealthLoaded(Ok(HealthResponse {
+            ok: true,
+            device_name: "LinuxBox".into(),
+            device_id: "dev-health".into(),
+        })));
+        assert_eq!(app2.available_remote_devices().len(), 1);
+        assert_eq!(app2.available_remote_devices()[0].device_id, "dev-health");
+    }
+
+    #[test]
+    fn 멘션_삽입시_뒤쪽_기존_텍스트_보존() {
+        use super::{replace_mention_token, text_editor};
+
+        assert_eq!(
+            replace_mention_token("안녕 @cod 요약해줘", "Coding", Some("cod")),
+            "안녕 @Coding 요약해줘"
+        );
+        assert_eq!(
+            replace_mention_token("앞문장 @gem\n다음줄 내용", "Gemini", Some("gem")),
+            "앞문장 @Gemini\n다음줄 내용"
+        );
+        assert_eq!(
+            replace_mention_token("안녕 @cod\n", "Coding", Some("cod")),
+            "안녕 @Coding "
+        );
+
+        let (mut app, _) = App::new(true);
+        app.composer = text_editor::Content::with_text("검토 부탁 @cod 나머지 문장");
+        app.mention_query = Some("cod".into());
+        let _ = app.update(Message::InsertMention("Coding".into()));
+        assert_eq!(app.composer.text().trim_end_matches('\n'), "검토 부탁 @Coding 나머지 문장");
+        assert!(app.mention_query.is_none());
+    }
+
+    #[test]
+    fn 검색_및_설정_모달_열기시_canvas_preview_닫힘() {
+        use super::{CanvasPreviewState, TurnArtifact};
+
+        let make_preview = || CanvasPreviewState {
+            msg_idx: 0,
+            art_idx: 0,
+            artifact: TurnArtifact {
+                id: "art1".into(),
+                title: "코드".into(),
+                language: "rust".into(),
+                content: "fn main() {}".into(),
+                url: String::new(),
+            },
+            parsed_markdown: None,
+            show_raw: false,
+        };
+
+        let (mut app, _) = App::new(true);
+        app.canvas_preview = Some(make_preview());
+        let _ = app.update(Message::OpenSearchModal);
+        assert!(app.search_modal_open);
+        assert!(app.canvas_preview.is_none());
+
+        app.canvas_preview = Some(make_preview());
+        let _ = app.update(Message::OpenSettingsModal);
+        assert!(app.settings_modal_open);
+        assert!(!app.search_modal_open);
+        assert!(app.canvas_preview.is_none());
+    }
+
+    #[test]
+    fn 대화_분기_스킬_토글_및_실시간_쿼터_상태_전이() {
+        use super::{
+            ConversationSummary, GeminiQuotaResult, ListSkillsResponse, RemoteSkill,
+        };
+
+        let (mut app, _) = App::new(true);
+
+        // 1) 서버 스킬 로드 → 낙관적 토글 → 실패 시 원복 확인
+        let _ = app.update(Message::SkillsLoaded(Ok(ListSkillsResponse {
+            skills: vec![RemoteSkill {
+                skill_id: "sk-1".into(),
+                display_name: "테스트 스킬".into(),
+                description: "설명".into(),
+                enabled: true,
+                is_draft: false,
+                is_shared: false,
+                updated_at_unix: 0,
+            }],
+            next_page_token: String::new(),
+        })));
+        assert!(app.skills_loaded);
+        assert!(app.skills[0].enabled);
+
+        let _ = app.update(Message::ToggleSkillEnabled(0));
+        assert!(!app.skills[0].enabled);
+        assert_eq!(app.toggling_skill_id.as_deref(), Some("sk-1"));
+
+        let _ = app.update(Message::SkillToggled(
+            "sk-1".into(),
+            true,
+            Err("network error".into()),
+        ));
+        assert!(app.skills[0].enabled, "실패 시 이전 상태로 롤백되어야 함");
+        assert!(app.toggling_skill_id.is_none());
+
+        // 2) 실시간 쿼터 반영 확인
+        let _ = app.update(Message::QuotaLoaded(Ok(GeminiQuotaResult {
+            quotas: vec![],
+            best_bard_mode_for_next_turn: "gemini_4_neon".into(),
+        })));
+        assert_eq!(
+            app.quota_info
+                .as_ref()
+                .map(|q| q.best_bard_mode_for_next_turn.as_str()),
+            Some("gemini_4_neon")
+        );
+
+        // 3) 대화 분기 성공 시 목록 최상단 삽입 및 활성 대화 전환
+        app.conversations.push(ConversationSummary {
+            conversation_id: "c_old".into(),
+            title: "기존 대화".into(),
+            ..ConversationSummary::default()
+        });
+        app.branching_msg_idx = Some(1);
+        let _ = app.update(Message::ConversationBranched(Ok(ConversationSummary {
+            conversation_id: "c_branched".into(),
+            title: "분기 대화".into(),
+            ..ConversationSummary::default()
+        })));
+        assert!(app.branching_msg_idx.is_none());
+        assert_eq!(app.conversations[0].conversation_id, "c_branched");
+        assert_eq!(app.active_conv_id.as_deref(), Some("c_branched"));
+    }
+
+    #[test]
+    fn 채팅_스크롤_플로팅_버튼_및_설정_gems_이동() {
+        use super::ActiveSection;
+
+        let (mut app, _) = App::new(true);
+        assert!(!app.chat_scrolled_up);
+
+        // 오버플로 있고 위로 올라갔을 때만 플로팅 ↓ 버튼 활성화
+        let _ = app.update(Message::ChatScrolled(0.5, false));
+        assert!(!app.chat_scrolled_up);
+        let _ = app.update(Message::ChatScrolled(0.5, true));
+        assert!(app.chat_scrolled_up);
+        let _ = app.update(Message::ChatScrolled(0.98, true));
+        assert!(!app.chat_scrolled_up);
+
+        // 버튼 클릭 시 즉시 해제
+        let _ = app.update(Message::ChatScrolled(0.4, true));
+        assert!(app.chat_scrolled_up);
+        let _ = app.update(Message::ScrollChatToBottom);
+        assert!(!app.chat_scrolled_up);
+
+        // 설정 모달에서 Gems 진입 시 설정 모달 닫히고 GemsHub로 전환
+        let _ = app.update(Message::OpenSettingsModal);
+        assert!(app.settings_modal_open);
+        let _ = app.update(Message::OpenGemsFromSettings);
+        assert!(!app.settings_modal_open);
+        assert_eq!(app.active_section, ActiveSection::GemsHub);
+    }
+
+    #[test]
+    fn 공식_일대일_정합화_메뉴_탭_노트북편집_토글() {
+        use super::{ActiveSection, Notebook};
+
+        let (mut app, _) = App::new(true);
+
+        // 1) 설정 드롭업 팝오버 토글 및 서브메뉴 배타 전환
+        assert!(!app.settings_menu_open);
+        let _ = app.update(Message::ToggleSettingsMenu);
+        assert!(app.settings_menu_open);
+        let _ = app.update(Message::ToggleSettingsThemeSub);
+        assert!(app.settings_theme_sub);
+        assert!(!app.settings_lang_sub);
+        let _ = app.update(Message::ToggleSettingsLangSub);
+        assert!(!app.settings_theme_sub);
+        assert!(app.settings_lang_sub);
+
+        // 2) 사용량 한도 페이지 전환 시 설정 드롭업 자동 닫힘
+        let _ = app.update(Message::SwitchSection(ActiveSection::UsageLimits));
+        assert!(!app.settings_menu_open);
+        assert_eq!(app.active_section, ActiveSection::UsageLimits);
+
+        // 3) 노트북 기본은 그리드 전용(편집기 닫힘) → 새 노트북/열기 시에만 편집기 열림
+        app.notebooks.push(Notebook {
+            id: "nb-1".into(),
+            title: "테스트 노트북".into(),
+            ..Notebook::default()
+        });
+        let _ = app.update(Message::SwitchSection(ActiveSection::Notebooks));
+        assert!(!app.notebook_editor_open);
+        let _ = app.update(Message::OpenNotebook("nb-1".into()));
+        assert!(app.notebook_editor_open);
+        let _ = app.update(Message::CloseNotebookEditor);
+        assert!(!app.notebook_editor_open);
+
+        // 4) 맞춤설정 탭/검색 및 동영상 카테고리·템플릿 선택/해제
+        let _ = app.update(Message::SetPersonalizeTab("skills".into()));
+        assert_eq!(app.personalize_tab, "skills");
+        let _ = app.update(Message::PersonalizeSearchChanged("drive".into()));
+        assert_eq!(app.personalize_search, "drive");
+
+        let _ = app.update(Message::SetVideoCategory("style".into()));
+        assert_eq!(app.video_category, "style");
+        let _ = app.update(Message::SelectVideoTemplate(
+            "인디 파스텔".into(),
+            "프롬프트".into(),
+        ));
+        assert_eq!(app.video_selected_template.as_deref(), Some("인디 파스텔"));
+        assert_eq!(app.video_prompt_draft, "프롬프트");
+        let _ = app.update(Message::ClearVideoTemplate);
+        assert!(app.video_selected_template.is_none());
+
+        // 5) 이미지 비율/형식 드롭다운 배타 전환 및 선택 시 자동 닫힘
+        let _ = app.update(Message::ToggleImageAspectMenu);
+        assert!(app.image_aspect_open && !app.image_style_open);
+        let _ = app.update(Message::ToggleImageStyleMenu);
+        assert!(!app.image_aspect_open && app.image_style_open);
+        let _ = app.update(Message::SetImageStyle("파스텔".into()));
+        assert!(!app.image_style_open);
+        assert_eq!(app.image_style, "파스텔");
     }
 }

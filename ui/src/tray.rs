@@ -1,5 +1,5 @@
 use crate::i18n::{Locale, pick};
-use iced::futures::StreamExt;
+use iced::futures::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -779,10 +779,12 @@ pub fn run_tray_service() -> impl iced::futures::Stream<Item = TrayEvent> {
 
             let sni_bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
             let Ok(builder) = connection::Builder::session() else {
-                let _ = out.try_send(TrayEvent::Ready {
-                    available: false,
-                    updater: None,
-                });
+                let _ = out
+                    .send(TrayEvent::Ready {
+                        available: false,
+                        updater: None,
+                    })
+                    .await;
                 std::future::pending::<()>().await;
                 return;
             };
@@ -794,20 +796,24 @@ pub fn run_tray_service() -> impl iced::futures::Stream<Item = TrayEvent> {
             {
                 Ok(b) => b,
                 Err(_) => {
-                    let _ = out.try_send(TrayEvent::Ready {
-                        available: false,
-                        updater: None,
-                    });
+                    let _ = out
+                        .send(TrayEvent::Ready {
+                            available: false,
+                            updater: None,
+                        })
+                        .await;
                     std::future::pending::<()>().await;
                     return;
                 }
             };
 
             let Ok(conn) = builder.build().await else {
-                let _ = out.try_send(TrayEvent::Ready {
-                    available: false,
-                    updater: None,
-                });
+                let _ = out
+                    .send(TrayEvent::Ready {
+                        available: false,
+                        updater: None,
+                    })
+                    .await;
                 std::future::pending::<()>().await;
                 return;
             };
@@ -817,10 +823,12 @@ pub fn run_tray_service() -> impl iced::futures::Stream<Item = TrayEvent> {
             let _ = conn.request_name(sni_bus_name.as_str()).await;
 
             let initial_available = register_with_watcher(&conn, &sni_bus_name).await;
-            let _ = out.try_send(TrayEvent::Ready {
-                available: initial_available,
-                updater: Some(TrayUpdateSender { tx: snap_tx }),
-            });
+            let _ = out
+                .send(TrayEvent::Ready {
+                    available: initial_available,
+                    updater: Some(TrayUpdateSender { tx: snap_tx }),
+                })
+                .await;
 
             // 스냅샷 변경 시 D-Bus 툴팁 및 메뉴 레이아웃 시그널을 발행한다.
             let snap_conn = conn.clone();
@@ -874,9 +882,10 @@ pub fn run_tray_service() -> impl iced::futures::Stream<Item = TrayEvent> {
                         } else {
                             false
                         };
-                        if let Err(err) =
-                            watcher_out.try_send(TrayEvent::WatcherAvailabilityChanged(available))
-                            && err.is_disconnected()
+                        if watcher_out
+                            .send(TrayEvent::WatcherAvailabilityChanged(available))
+                            .await
+                            .is_err()
                         {
                             break;
                         }
@@ -885,9 +894,7 @@ pub fn run_tray_service() -> impl iced::futures::Stream<Item = TrayEvent> {
             });
 
             while let Some(action) = action_rx.recv().await {
-                if let Err(err) = out.try_send(TrayEvent::Action(action))
-                    && err.is_disconnected()
-                {
+                if out.send(TrayEvent::Action(action)).await.is_err() {
                     break;
                 }
             }

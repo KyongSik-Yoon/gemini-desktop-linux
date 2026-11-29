@@ -56,52 +56,73 @@ impl App {
                 );
         }
 
-        if self.active_section == ActiveSection::Chat
-            && !self.active_title.is_empty()
-            && !self.messages.is_empty()
-        {
-            header_row = header_row.push(
-                text(truncate_single_line(&self.active_title, 42))
-                    .size(14)
-                    .font(font_medium())
-                    .color(text_secondary),
-            );
-        }
+        // 원본과 동일한 극도로 미니멀한 메인 상단 바:
+        // 기존 대화방에서는 우측 상단에 `⋮` 대화 옵션 메뉴만, 홈·섹션에서는 임시 채팅 아이콘을 배치한다.
+        let in_active_conv = self.active_section == ActiveSection::Chat
+            && self.active_conv_id.is_some()
+            && !self.messages.is_empty();
 
-        let temp_active = self.temporary_chat;
-        let temp_fg = if temp_active { accent } else { text_secondary };
-        let temp_btn: Element<'_, Message> = if temp_active {
-            button(
-                row![
-                    Icon::TempChat.view(16.0, temp_fg),
-                    text(t(loc, "임시 채팅")).size(12).font(font_medium()).color(temp_fg),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::ToggleTemporary)
-            .padding([5, 11])
-            .style(move |_, _| button::Style {
-                background: Some(Background::Color(accent_soft)),
-                text_color: temp_fg,
-                border: Border {
-                    radius: 16.0.into(),
-                    width: 1.0,
-                    color: accent,
-                },
-                ..button::Style::default()
-            })
-            .into()
-        } else {
-            button(container(Icon::TempChat.view(19.0, text_primary)).center(Fill))
-                .on_press(Message::ToggleTemporary)
+        let right_top_btn: Element<'_, Message> = if in_active_conv {
+            let menu_open = self.header_conv_menu_open;
+            button(container(Icon::MoreVert.view(19.0, text_primary)).center(Fill))
+                .on_press(Message::ToggleHeaderConvMenu)
                 .width(Length::Fixed(36.0))
                 .height(Length::Fixed(36.0))
-                .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 18.0))
+                .style(move |_, status| {
+                    if menu_open {
+                        button::Style {
+                            background: Some(Background::Color(bg_hover)),
+                            text_color: text_primary,
+                            border: Border {
+                                radius: 18.0.into(),
+                                ..Border::default()
+                            },
+                            ..button::Style::default()
+                        }
+                    } else {
+                        ghost_btn_style(status, bg_hover, text_primary, 18.0)
+                    }
+                })
                 .into()
+        } else {
+            let temp_active = self.temporary_chat;
+            let temp_fg = if temp_active { accent } else { text_secondary };
+            if temp_active {
+                button(
+                    row![
+                        Icon::TempChat.view(16.0, temp_fg),
+                        text(t(loc, "임시 채팅"))
+                            .size(12)
+                            .font(font_medium())
+                            .color(temp_fg),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::ToggleTemporary)
+                .padding([5, 11])
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(accent_soft)),
+                    text_color: temp_fg,
+                    border: Border {
+                        radius: 16.0.into(),
+                        width: 1.0,
+                        color: accent,
+                    },
+                    ..button::Style::default()
+                })
+                .into()
+            } else {
+                button(container(Icon::TempChat.view(19.0, text_primary)).center(Fill))
+                    .on_press(Message::ToggleTemporary)
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0))
+                    .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 18.0))
+                    .into()
+            }
         };
 
-        header_row = header_row.push(space::horizontal()).push(temp_btn);
+        header_row = header_row.push(space::horizontal()).push(right_top_btn);
         let top_bar = container(header_row).padding([10, 18]).width(Fill);
 
         let is_welcome_view = self.active_section == ActiveSection::Chat
@@ -193,6 +214,7 @@ impl App {
             ActiveSection::GemsHub => self.view_gems_hub(),
             ActiveSection::Videos => self.view_videos(),
             ActiveSection::Personalize => self.view_personalize(),
+            ActiveSection::UsageLimits => self.view_usage_limits(),
             ActiveSection::Gem(bot_id) => self.view_gem_landing(bot_id),
             ActiveSection::Chat => {
                 if self.loading_history {
@@ -243,9 +265,10 @@ impl App {
             body = body.push(toast_bar);
         }
 
-        // 환영 화면에서는 채팅(블루) / 태스크(라벤더) 모드별 부드러운 라디얼 글로우 적용
-        let layered: Element<'_, Message> = if is_welcome_view {
-            let glow_color = if self.composer_mode == ComposerMode::Task {
+        // 환영 화면 및 이미지 스튜디오에서는 부드러운 라디얼 글로우 적용
+        let show_glow = is_welcome_view || self.active_section == ActiveSection::Images;
+        let layered: Element<'_, Message> = if show_glow {
+            let glow_color = if is_welcome_view && self.composer_mode == ComposerMode::Task {
                 pal.glow_task_color
             } else {
                 pal.glow_color
@@ -400,7 +423,11 @@ impl App {
         )
         .padding(3)
         .style(move |_| container::Style {
-            background: Some(Background::Color(bg_segment)),
+            background: Some(Background::Color(if pal.is_dark {
+                bg_segment
+            } else {
+                Color::from_rgba(0.0, 0.0, 0.0, 0.03)
+            })),
             border: Border {
                 radius: 20.0.into(),
                 ..Border::default()
@@ -488,6 +515,9 @@ impl App {
         items.push(space::vertical().height(Length::Fixed(16.0)).into());
 
         let scroll_fg = self.palette.text_primary;
+        let bg_popover = pal.bg_popover;
+        let bg_hover = pal.bg_hover;
+        let is_dark = pal.is_dark;
         let chat_scroll = scrollable(
             container(
                 column(items)
@@ -505,12 +535,66 @@ impl App {
             .width(Fill),
         )
         .id(CHAT_SCROLL_ID)
+        .on_scroll(|vp| {
+            let overflow = vp.content_bounds().height > vp.bounds().height + 80.0;
+            Message::ChatScrolled(vp.relative_offset().y, overflow)
+        })
         .height(Fill)
         .width(Fill)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::default().width(5).scroller_width(5),
         ))
         .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(scroll_fg, status));
+
+        let chat_area: Element<'_, Message> = if self.chat_scrolled_up {
+            let shadow_alpha = if is_dark { 0.45 } else { 0.16 };
+            let down_btn = button(
+                container(Icon::ArrowDown.view(17.0, scroll_fg)).center(Fill),
+            )
+            .on_press(Message::ScrollChatToBottom)
+            .padding(0)
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(36.0))
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(if hovered {
+                        bg_hover
+                    } else {
+                        bg_popover
+                    })),
+                    text_color: scroll_fg,
+                    border: Border {
+                        radius: 18.0.into(),
+                        width: 1.0,
+                        color: border_subtle,
+                    },
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
+                        offset: Vector::new(0.0, 3.0),
+                        blur_radius: 12.0,
+                    },
+                    ..button::Style::default()
+                }
+            });
+            let floating_down = container(down_btn)
+                .width(Fill)
+                .height(Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 10.0,
+                    left: 0.0,
+                });
+            stack![chat_scroll, floating_down]
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else {
+            chat_scroll.into()
+        };
 
         let composer_dock = container(
             column![
@@ -536,14 +620,14 @@ impl App {
         .center_x(Fill)
         .width(Fill);
 
-        column![chat_scroll, composer_dock]
+        column![chat_area, composer_dock]
             .width(Fill)
             .height(Fill)
             .into()
     }
 
     /// 원본과 동일한 라운드 카드 입력창: `Gemini에게 물어보기`, 좌측 `+`·`화면 공유`, 우측 `모델 ⌄`·`마이크/전송`.
-    fn view_composer(&self, is_welcome: bool) -> Element<'_, Message> {
+    pub(crate) fn view_composer(&self, is_welcome: bool) -> Element<'_, Message> {
         let loc = self.locale;
         let pal = &self.palette;
         let is_dark = pal.is_dark;
@@ -567,6 +651,8 @@ impl App {
 
         let placeholder: String = if self.composer_mode == ComposerMode::Task {
             t(loc, "태스크를 설명하세요").to_string()
+        } else if !is_welcome {
+            t(loc, "커넥터, 스킬 등을 보려면 @ 입력하세요").to_string()
         } else {
             t(loc, "Gemini에게 물어보기").to_string()
         };
@@ -645,7 +731,11 @@ impl App {
                     .into()
                 })
                 .collect();
-            card_col = card_col.push(row(chips).spacing(6));
+            let mut chip_rows = column![].spacing(6);
+            for chunk in chunk_elements(chips, 3) {
+                chip_rows = chip_rows.push(row(chunk).spacing(6).align_y(Alignment::Center));
+            }
+            card_col = card_col.push(chip_rows);
         }
 
         card_col = card_col.push(editor);
@@ -887,51 +977,10 @@ impl App {
             toolbar = toolbar.push(feature_chip);
         }
 
-        if !is_welcome {
-            let is_task = self.composer_mode == ComposerMode::Task;
-            let next_mode = if is_task {
-                ComposerMode::Chat
-            } else {
-                ComposerMode::Task
-            };
-            let task_toggle_btn = button(
-                row![
-                    Icon::Sparkle.view(14.0, if is_task { accent } else { text_secondary }),
-                    text(t(loc, "태스크"))
-                        .size(12.5)
-                        .font(font_medium())
-                        .color(if is_task { accent } else { text_primary }),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::SetComposerMode(next_mode))
-            .padding([6, 11])
-            .style(move |_, status| {
-                let hovered = matches!(status, button::Status::Hovered);
-                button::Style {
-                    background: Some(Background::Color(if is_task {
-                        accent_soft
-                    } else if hovered {
-                        bg_hover
-                    } else {
-                        bg_chip
-                    })),
-                    text_color: if is_task { accent } else { text_primary },
-                    border: Border {
-                        radius: 16.0.into(),
-                        width: 1.0,
-                        color: if is_task { accent } else { border_subtle },
-                    },
-                    ..button::Style::default()
-                }
-            });
-            toolbar = toolbar.push(task_toggle_btn);
-        }
-
+        // 원본 대화방과 동일하게 `+`와 `화면 공유`만 유지하고, 태스크 모드일 때만 대상 기기 칩을 표시한다.
         if self.composer_mode == ComposerMode::Task {
             let selected_dev = self.selected_target_device();
-            let (dev_label, dev_online) = if let Some(dev) = &selected_dev {
+            let (dev_label, dev_online) = if let Some(dev) = selected_dev {
                 let is_local = !self.remote_status.device_id.is_empty()
                     && dev
                         .device_id
@@ -1196,7 +1245,9 @@ impl App {
                             .into()
                         })
                         .collect();
-                    col = col.push(row(chips).spacing(6));
+                    for chunk in chunk_elements(chips, 3) {
+                        col = col.push(row(chunk).spacing(6));
+                    }
                 }
 
                 if !msg.raw_text.is_empty() {
@@ -1207,35 +1258,18 @@ impl App {
                             .color(text_primary)
                             .wrapping(text::Wrapping::WordOrGlyph),
                     )
-                    .padding([12, 18])
+                    .padding([12, 20])
                     .max_width(580.0)
                     .style(move |_| container::Style {
                         background: Some(Background::Color(bg_user)),
                         border: Border {
-                            radius: iced::border::Radius {
-                                top_left: 20.0,
-                                top_right: 6.0,
-                                bottom_right: 20.0,
-                                bottom_left: 20.0,
-                            },
+                            radius: 22.0.into(),
                             ..Border::default()
                         },
                         ..container::Style::default()
                     });
 
-                    let copy_btn = button(
-                        row![
-                            Icon::Copy.view(12.0, text_muted),
-                            text(t(loc, "복사")).size(11).color(text_muted),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::CopyChatItem(idx))
-                    .padding([3, 8])
-                    .style(move |_, status| ghost_btn_style(status, bg_hover, text_muted, 8.0));
-
-                    col = col.push(bubble).push(copy_btn);
+                    col = col.push(bubble);
                 }
                 row![space::horizontal(), col].width(Fill).into()
             }
@@ -1605,8 +1639,10 @@ impl App {
                                 copy_target: markdown_view::CopyTarget::Message(idx),
                                 generated_images: &msg.generated_images,
                                 artifacts: &msg.artifacts,
+                                artifact_metas: &msg.artifact_metas,
                                 image_cache: &self.library_image_cache,
                                 failed_images: &self.failed_image_keys,
+                                inflight_images: &self.inflight_image_keys,
                             },
                         );
                         content = content.push(md_view);
@@ -1850,6 +1886,35 @@ impl App {
                                 ghost_btn_style(status, bg_hover, text_secondary, 8.0)
                             }),
                         );
+                        if !self.temporary_chat {
+                            let is_branching = self.branching_msg_idx == Some(idx);
+                            let mut branch_btn = button(
+                                row![
+                                    Icon::Branch.view(
+                                        13.0,
+                                        if is_branching { accent } else { text_secondary },
+                                    ),
+                                    text(t(loc, if is_branching { "분기 중..." } else { "분기" }))
+                                        .size(12)
+                                        .color(if is_branching { accent } else { text_secondary }),
+                                ]
+                                .spacing(5)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([4, 10])
+                            .style(move |_, status| {
+                                ghost_btn_style(
+                                    status,
+                                    bg_hover,
+                                    if is_branching { accent } else { text_secondary },
+                                    8.0,
+                                )
+                            });
+                            if self.branching_msg_idx.is_none() {
+                                branch_btn = branch_btn.on_press(Message::BranchConversation(idx));
+                            }
+                            actions = actions.push(branch_btn);
+                        }
                     }
 
                     if is_last {

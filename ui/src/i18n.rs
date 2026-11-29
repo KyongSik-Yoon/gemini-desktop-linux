@@ -498,6 +498,22 @@ pub fn t(locale: Locale, ko: &str) -> &str {
         "웹에서 열기" => "Open in web",
         "코드 복사" => "Copy code",
         "내용 복사" => "Copy content",
+        "분기" => "Branch",
+        "분기 중..." => "Branching...",
+        "새 채팅으로 분기했습니다" => "Branched into a new chat",
+        "서버 스킬" => "Server skills",
+        "실시간 쿼터" => "Live quota",
+        "등록된 서버 스킬이 없습니다." => "No server skills found.",
+        "서버 스킬을 불러오는 중..." => "Loading server skills...",
+        "스킬을 켰습니다" => "Skill enabled",
+        "스킬을 껐습니다" => "Skill disabled",
+        "다음 턴 권장 모드" => "Recommended mode",
+        "잔여" => "Remaining",
+        "초안" => "Draft",
+        "공유됨" => "Shared",
+        "Gems가 스킬로 전환되는 동안 여기에서 Gems를 확인할 수 있습니다." => {
+            "While Gems transition to Skills, you can access Gems here."
+        }
         "브라우저에서 Canvas HTML을 열었습니다" => "Opened Canvas HTML in browser",
         "Canvas HTML 임시 파일 생성에 실패했습니다" => "Failed to create temporary Canvas HTML file",
         "첨부 파일" => "Attachment",
@@ -513,6 +529,51 @@ pub fn t(locale: Locale, ko: &str) -> &str {
         "창을 닫아도 시스템 트레이에서 백그라운드로 유지합니다." => "Keep running in the system tray when closing the window.",
         "창 닫기 시 트레이 최소화를 켰습니다" => "Close to system tray enabled",
         "창 닫기 시 앱을 바로 종료합니다" => "Closing window will quit the app",
+
+        // 1:1 UI 정합화 추가 문구
+        "커넥터, 스킬 등을 보려면 @ 입력하세요" => "Type @ to see connectors, skills, and more",
+        "템플릿을 사용해 보거나 채팅으로 아이디어를 설명하세요. Nano Banana 모델로 만듭니다." => {
+            "Try a template or describe your idea in chat. Powered by Nano Banana."
+        }
+        "이미지를 설명하세요" => "Describe your image",
+        "가로세로 비율" => "Aspect ratio",
+        "형식" => "Style",
+        "가로" => "Landscape",
+        "세로" => "Portrait",
+        "정사각형" => "Square",
+        "모두" => "All",
+        "스타일" => "Styles",
+        "축하 행사" => "Celebrations",
+        "크리에이터" => "Creators",
+        "동영상 장면을 설명하세요" => "Describe your video scene",
+        "인디 파스텔" => "Indie Pastel",
+        "축소" => "Zoom Out",
+        "과학 개념" => "Science Concept",
+        "작은 세상" => "Tiny World",
+        "새벽 한옥" => "Misty Village",
+        "라떼 아트" => "Latte Art",
+        "10초" => "10s",
+        "학습 능력을 레벨 업하세요" => "Level up your learning",
+        "Gemini 맞춤설정" => "Personalize Gemini",
+        "앱과 스킬을 추가하여 더 스마트해진 Gemini를 경험해 보세요" => {
+            "Add apps and skills to make Gemini smarter for you."
+        }
+        "탐색" => "Explore",
+        "검색" => "Search",
+        "일상 도구" => "Everyday tools",
+        "로컬 연동 MCP 및 원격 도구" => "Local MCP & remote tools",
+        "계정" => "Account",
+        "환경설정" => "Preferences",
+        "테마" => "Theme",
+        "태스크 · 원격 설정" => "Tasks & Remote",
+        "전체 설정 및 기기 관리" => "All settings & devices",
+        "지금 동기화" => "Sync now",
+        "방금 업데이트됨" => "Just updated",
+        "추천" => "Suggested",
+        "세부 옵션" => "Options",
+        "Google 검색" => "Google Search",
+        "채팅 모드" => "Chat mode",
+        "태스크 모드" => "Task mode",
 
         _ => ko,
     }

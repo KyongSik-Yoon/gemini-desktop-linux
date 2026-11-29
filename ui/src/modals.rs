@@ -4,8 +4,8 @@ use crate::ipc::{ConversationSummary, RegisteredDevice};
 use crate::markdown_view;
 use crate::theme::{AppTheme, ThemeMode, font_medium, font_regular, font_semibold};
 use crate::{
-    App, CanvasPreviewState, Message, SEARCH_INPUT_ID, format_reset_time, ghost_btn_style,
-    is_html_artifact, truncate_single_line,
+    App, CanvasPreviewState, Message, SEARCH_INPUT_ID, chunk_elements, format_reset_time,
+    ghost_btn_style, is_html_artifact, truncate_single_line,
 };
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, space, stack, text, text_input,
@@ -417,8 +417,10 @@ impl App {
                     copy_target: markdown_view::CopyTarget::CanvasPreview,
                     generated_images: &[],
                     artifacts: &[],
+                    artifact_metas: &[],
                     image_cache: &self.library_image_cache,
                     failed_images: &self.failed_image_keys,
+                    inflight_images: &self.inflight_image_keys,
                 },
             );
             let scroll_fg = self.palette.text_primary;
@@ -478,11 +480,12 @@ impl App {
             .into()
         };
 
+        let canvas_modal_height = (self.window_height - 170.0).clamp(240.0, 640.0);
         let modal_card = container(column![header, body].spacing(12).width(Fill).height(Fill))
             .padding(18)
             .max_width(880.0)
             .width(Fill)
-            .height(Length::Fixed(640.0))
+            .height(Length::Fixed(canvas_modal_height))
             .style(move |_| container::Style {
                 background: Some(Background::Color(bg_popover)),
                 border: Border {
@@ -814,6 +817,54 @@ impl App {
                     pi_btn,
                 ]
                 .align_y(Alignment::Center),
+                row![
+                    row![
+                        Icon::Gem.view(15.0, accent),
+                        column![
+                            text("Gems")
+                                .size(13)
+                                .font(font_medium())
+                                .color(text_strong),
+                            text(t(
+                                loc,
+                                "Gems가 스킬로 전환되는 동안 여기에서 Gems를 확인할 수 있습니다.",
+                            ))
+                            .size(11.5)
+                            .color(text_muted),
+                        ]
+                        .spacing(2),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Fill),
+                    button(
+                        text(pick(loc, "열기", "Open"))
+                            .size(12)
+                            .font(font_medium())
+                            .color(accent),
+                    )
+                    .on_press(Message::OpenGemsFromSettings)
+                    .padding([4, 12])
+                    .style(move |_, status| {
+                        let hovered = matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if hovered {
+                                bg_hover
+                            } else {
+                                accent_soft
+                            })),
+                            text_color: accent,
+                            border: Border {
+                                radius: 10.0.into(),
+                                width: 1.0,
+                                color: accent,
+                            },
+                            ..button::Style::default()
+                        }
+                    }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             ]
             .spacing(10),
         )
@@ -897,10 +948,20 @@ impl App {
                             },
                             ..container::Style::default()
                         });
+                    let bucket_label: &str = if loc.is_en() {
+                        match b.label.trim() {
+                            "주간 한도" => "Weekly limit",
+                            "현재 사용량" => "Current usage",
+                            "사용량 한도" => "Usage limit",
+                            other => other,
+                        }
+                    } else {
+                        b.label.as_str()
+                    };
                     usage_col = usage_col.push(
                         column![
                             row![
-                                text(&b.label)
+                                text(bucket_label)
                                     .size(12.5)
                                     .font(font_medium())
                                     .color(text_primary),
@@ -935,6 +996,148 @@ impl App {
                     .size(12)
                     .color(text_muted),
             );
+        }
+
+        if let Some(q) = &self.quota_info {
+            let has_items = !q.quotas.is_empty() || !q.best_bard_mode_for_next_turn.is_empty();
+            if has_items {
+                let mut q_header = row![
+                    text(t(loc, "실시간 쿼터"))
+                        .size(12)
+                        .font(font_semibold())
+                        .color(text_strong),
+                    space::horizontal(),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if !q.best_bard_mode_for_next_turn.is_empty() {
+                    q_header = q_header.push(
+                        container(
+                            text(format!(
+                                "{}: {}",
+                                t(loc, "다음 턴 권장 모드"),
+                                q.best_bard_mode_for_next_turn
+                            ))
+                            .size(10.5)
+                            .font(font_medium())
+                            .color(accent),
+                        )
+                        .padding([2, 8])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(accent_soft)),
+                            border: Border {
+                                radius: 8.0.into(),
+                                ..Border::default()
+                            },
+                            ..container::Style::default()
+                        }),
+                    );
+                }
+                usage_col = usage_col.push(
+                    container(space::horizontal())
+                        .width(Fill)
+                        .height(Length::Fixed(1.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(border_subtle)),
+                            ..container::Style::default()
+                        }),
+                );
+                usage_col = usage_col.push(q_header);
+
+                for (qi_idx, item) in q.quotas.iter().enumerate() {
+                    let rem_ratio = if item.max_quota > 0.0 {
+                        (item.available_quota / item.max_quota).clamp(0.0, 1.0)
+                    } else {
+                        (1.0 - (item.percentage.clamp(0, 100) as f32 / 100.0)).clamp(0.0, 1.0)
+                    };
+                    let rem_pct = (rem_ratio * 100.0).round() as i32;
+                    let fill_portion = ((rem_ratio * 100.0).round() as u16)
+                        .max(if rem_ratio > 0.0 { 2 } else { 0 });
+                    let empty_portion = 100u16.saturating_sub(fill_portion);
+                    let bar_color = if rem_ratio <= 0.15 { danger } else { success };
+
+                    let mut bar_row = row![].width(Fill).height(Length::Fixed(6.0));
+                    if fill_portion > 0 {
+                        bar_row = bar_row.push(
+                            container(space::horizontal())
+                                .width(Length::FillPortion(fill_portion))
+                                .height(Fill)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(bar_color)),
+                                    border: Border {
+                                        radius: 3.0.into(),
+                                        ..Border::default()
+                                    },
+                                    ..container::Style::default()
+                                }),
+                        );
+                    }
+                    if empty_portion > 0 {
+                        bar_row = bar_row.push(
+                            container(space::horizontal())
+                                .width(Length::FillPortion(empty_portion))
+                                .height(Fill),
+                        );
+                    }
+                    let bar_track = container(bar_row)
+                        .width(Fill)
+                        .height(Length::Fixed(6.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(bg_composer)),
+                            border: Border {
+                                radius: 3.0.into(),
+                                ..Border::default()
+                            },
+                            ..container::Style::default()
+                        });
+
+                    let title_label = if !item.subtitle_text.is_empty() {
+                        item.subtitle_text.clone()
+                    } else if q.quotas.len() == 1 {
+                        t(loc, "잔여").to_string()
+                    } else {
+                        format!("{} #{}", t(loc, "잔여"), qi_idx + 1)
+                    };
+                    let value_label = if item.max_quota > 0.0 {
+                        format!(
+                            "{:.0} / {:.0} ({rem_pct}%)",
+                            item.available_quota.max(0.0),
+                            item.max_quota
+                        )
+                    } else {
+                        format!("{rem_pct}%")
+                    };
+                    let mut item_col = column![
+                        row![
+                            text(title_label)
+                                .size(12)
+                                .font(font_medium())
+                                .color(text_primary),
+                            space::horizontal(),
+                            text(value_label).size(11.5).color(text_secondary),
+                        ]
+                        .align_y(Alignment::Center),
+                        bar_track,
+                    ]
+                    .spacing(4);
+                    if item.next_refill_at_unix > 0 {
+                        item_col = item_col.push(
+                            text(format_reset_time(item.next_refill_at_unix, loc))
+                                .size(11)
+                                .color(text_muted),
+                        );
+                    }
+                    if !item.banner_text.is_empty() {
+                        item_col = item_col.push(
+                            text(&item.banner_text)
+                                .size(11)
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        );
+                    }
+                    usage_col = usage_col.push(item_col);
+                }
+            }
         }
 
         let usage_card = container(usage_col)
@@ -1316,13 +1519,17 @@ impl App {
                     .into()
                 })
                 .collect();
+            let mut mcp_rows = column![].spacing(6);
+            for chunk in chunk_elements(mcp_chips, 3) {
+                mcp_rows = mcp_rows.push(row(chunk).spacing(6).align_y(Alignment::Center));
+            }
             local_col = local_col.push(
                 column![
                     text(t(loc, "연동 MCP 서버"))
                         .size(12.5)
                         .font(font_semibold())
                         .color(text_strong),
-                    row(mcp_chips).spacing(6),
+                    mcp_rows,
                 ]
                 .spacing(5),
             );
@@ -1519,8 +1726,17 @@ impl App {
             ..container::Style::default()
         });
 
+        let skills_card = self.view_server_skills_card(bg_chip);
+        let settings_scroll_height = (self.window_height - 180.0).clamp(240.0, 740.0);
         let modal_scroll = scrollable(
-            column![profile_card, usage_card, prefs_card, dev_col, shortcuts]
+            column![
+                profile_card,
+                usage_card,
+                prefs_card,
+                skills_card,
+                dev_col,
+                shortcuts
+            ]
                 .spacing(14)
                 .padding(Padding {
                     top: 0.0,
@@ -1529,7 +1745,7 @@ impl App {
                     left: 0.0,
                 }),
         )
-        .height(Length::Fixed(740.0))
+        .height(Length::Fixed(settings_scroll_height))
         .width(Fill)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::default().width(4).scroller_width(4),
@@ -1557,6 +1773,200 @@ impl App {
         stack![backdrop, container(card).center(Fill)]
             .width(Fill)
             .height(Fill)
+            .into()
+    }
+
+    /// 서버 스킬 목록 및 활성/비활성 토글 카드 (설정 모달과 맞춤설정 페이지 공용).
+    pub(crate) fn view_server_skills_card(&self, card_bg: Color) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let bg_composer = pal.bg_composer;
+        let bg_hover = pal.bg_hover;
+        let border_subtle = pal.border_subtle;
+        let text_primary = pal.text_primary;
+        let text_strong = pal.text_strong;
+        let text_secondary = pal.text_secondary;
+        let text_muted = pal.text_muted;
+        let accent = pal.accent;
+        let accent_soft = pal.accent_soft;
+
+        let mut header = row![
+            text(t(loc, "서버 스킬"))
+                .size(13.5)
+                .font(font_semibold())
+                .color(text_strong),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if self.skills_loaded {
+            header = header.push(
+                container(
+                    text(format!("{}", self.skills.len()))
+                        .size(11)
+                        .font(font_medium())
+                        .color(accent),
+                )
+                .padding([2, 7])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(accent_soft)),
+                    border: Border {
+                        radius: 9.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+
+        header = header.push(space::horizontal()).push(
+            button(
+                row![
+                    Icon::Refresh.view(12.5, text_secondary),
+                    text(t(loc, "동기화")).size(11.5).color(text_secondary),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::RefreshSkills)
+            .padding([4, 9])
+            .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 8.0)),
+        );
+
+        let mut col = column![header].spacing(8);
+
+        if self.skills_loading && self.skills.is_empty() {
+            col = col.push(
+                text(t(loc, "서버 스킬을 불러오는 중..."))
+                    .size(12)
+                    .color(text_muted),
+            );
+        } else if self.skills.is_empty() {
+            col = col.push(
+                text(t(loc, "등록된 서버 스킬이 없습니다."))
+                    .size(12)
+                    .color(text_muted),
+            );
+        } else {
+            for (idx, sk) in self.skills.iter().enumerate() {
+                let on = sk.enabled;
+                let busy = self.toggling_skill_id.as_deref() == Some(sk.skill_id.as_str());
+                let title = if sk.display_name.trim().is_empty() {
+                    sk.skill_id.as_str()
+                } else {
+                    sk.display_name.as_str()
+                };
+
+                let mut title_row = row![
+                    text(truncate_single_line(title, 34))
+                        .size(13)
+                        .font(font_medium())
+                        .color(text_strong),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+
+                if sk.is_shared {
+                    title_row = title_row.push(
+                        container(text(t(loc, "공유됨")).size(10).color(accent))
+                            .padding([1, 6])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(accent_soft)),
+                                border: Border {
+                                    radius: 6.0.into(),
+                                    ..Border::default()
+                                },
+                                ..container::Style::default()
+                            }),
+                    );
+                }
+                if sk.is_draft {
+                    title_row = title_row.push(
+                        container(text(t(loc, "초안")).size(10).color(text_muted))
+                            .padding([1, 6])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(bg_composer)),
+                                border: Border {
+                                    radius: 6.0.into(),
+                                    ..Border::default()
+                                },
+                                ..container::Style::default()
+                            }),
+                    );
+                }
+
+                let mut info = column![title_row].spacing(2).width(Fill);
+                if !sk.description.trim().is_empty() {
+                    info = info.push(
+                        text(truncate_single_line(&sk.description, 88))
+                            .size(11.5)
+                            .color(text_muted),
+                    );
+                }
+
+                let mut toggle_btn = button(
+                    text(if on { t(loc, "켜짐") } else { t(loc, "꺼짐") })
+                        .size(11.5)
+                        .font(font_medium())
+                        .color(if on { accent } else { text_secondary }),
+                )
+                .padding([4, 11])
+                .style(move |_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if on {
+                            accent_soft
+                        } else if hovered {
+                            bg_hover
+                        } else {
+                            bg_composer
+                        })),
+                        text_color: if on { accent } else { text_secondary },
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: 1.0,
+                            color: if on { accent } else { border_subtle },
+                        },
+                        ..button::Style::default()
+                    }
+                });
+                if !busy {
+                    toggle_btn = toggle_btn.on_press(Message::ToggleSkillEnabled(idx));
+                }
+
+                col = col.push(
+                    container(
+                        row![info, toggle_btn]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([8, 10])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg_composer)),
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: 1.0,
+                            color: border_subtle,
+                        },
+                        ..container::Style::default()
+                    }),
+                );
+            }
+        }
+
+        container(col)
+            .padding(14)
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border {
+                    radius: 14.0.into(),
+                    width: 1.0,
+                    color: border_subtle,
+                },
+                ..container::Style::default()
+            })
             .into()
     }
 }

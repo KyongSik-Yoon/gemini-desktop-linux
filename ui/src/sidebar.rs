@@ -101,8 +101,68 @@ impl App {
         let is_new_chat_active =
             self.active_section == ActiveSection::Chat && self.active_conv_id.is_none();
 
+        let new_chat_row = button(
+            row![
+                Icon::NewChat.view(
+                    17.0,
+                    if is_new_chat_active {
+                        text_strong
+                    } else {
+                        text_primary
+                    }
+                ),
+                text(t(loc, "새 채팅"))
+                    .size(13.5)
+                    .font(if is_new_chat_active {
+                        font_medium()
+                    } else {
+                        font_regular()
+                    })
+                    .color(if is_new_chat_active {
+                        text_strong
+                    } else {
+                        text_primary
+                    }),
+                space::horizontal(),
+                text(if is_new_chat_active {
+                    "Ctrl+Shift+O"
+                } else {
+                    ""
+                })
+                .size(11.0)
+                .color(text_muted),
+            ]
+            .spacing(11)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::NewChat)
+        .width(Fill)
+        .padding([7, 11])
+        .style(move |_, status| {
+            let bg = if is_new_chat_active {
+                Some(Background::Color(bg_nav_active))
+            } else if matches!(status, button::Status::Hovered) {
+                Some(Background::Color(bg_hover))
+            } else {
+                None
+            };
+            button::Style {
+                background: bg,
+                text_color: if is_new_chat_active {
+                    text_strong
+                } else {
+                    text_primary
+                },
+                border: Border {
+                    radius: 18.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        });
+
         let nav_col = column![
-            nav_row(Icon::NewChat, t(loc, "새 채팅"), is_new_chat_active, Message::NewChat),
+            new_chat_row,
             nav_row(
                 Icon::Library,
                 t(loc, "라이브러리"),
@@ -133,10 +193,7 @@ impl App {
                 self.more_menu_open
                     || matches!(
                         self.active_section,
-                        ActiveSection::Personalize
-                            | ActiveSection::Videos
-                            | ActiveSection::GemsHub
-                            | ActiveSection::Gem(_)
+                        ActiveSection::Personalize | ActiveSection::Videos
                     ),
                 Message::ToggleMoreMenu,
             ),
@@ -444,20 +501,41 @@ impl App {
             .spacing(10)
             .align_y(Alignment::Center),
         )
-        .on_press(Message::OpenSettingsModal)
+        .on_press(Message::ToggleSettingsMenu)
         .padding([4, 6])
         .width(Fill)
         .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 12.0));
 
+        let settings_open = self.settings_menu_open;
         let profile_bar = container(
             row![
                 profile_trigger,
-                button(container(Icon::Settings.view(18.5, text_primary)).center(Fill))
-                    .on_press(Message::OpenSettingsModal)
-                    .padding(0)
-                    .width(Length::Fixed(34.0))
-                    .height(Length::Fixed(34.0))
-                    .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 17.0)),
+                button(
+                    container(Icon::Settings.view(
+                        18.5,
+                        if settings_open { accent } else { text_primary }
+                    ))
+                    .center(Fill),
+                )
+                .on_press(Message::ToggleSettingsMenu)
+                .padding(0)
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .style(move |_, status| {
+                    if settings_open {
+                        button::Style {
+                            background: Some(Background::Color(bg_hover)),
+                            text_color: accent,
+                            border: Border {
+                                radius: 17.0.into(),
+                                ..Border::default()
+                            },
+                            ..button::Style::default()
+                        }
+                    } else {
+                        ghost_btn_style(status, bg_hover, text_primary, 17.0)
+                    }
+                }),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
