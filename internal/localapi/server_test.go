@@ -1,18 +1,26 @@
 package localapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/sam/gemini-remote-linux/internal/auth"
 	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
@@ -287,5 +295,663 @@ func TestPreferencesSidebarWidthPatchAndClamp(t *testing.T) {
 	st2.load()
 	if got := st2.GetPreferences().SidebarWidth; got != SidebarMaxWidth {
 		t.Fatalf("재로드 후 sidebar_width=%d가 유지되어야 함: %d", SidebarMaxWidth, got)
+	}
+}
+
+func TestPreferencesThinkingLevelZeroPersistence(t *testing.T) {
+	dir := t.TempDir()
+	st := &WorkspaceStore{
+		dir:           dir,
+		runningScheds: make(map[string]bool),
+	}
+	st.load()
+
+	// 최초 실행(ui_prefs.json 없음) 시 기본값은 ThinkingLevelMedium이어야 한다.
+	if got := st.GetPreferences().ThinkingLevel; got != proto.ThinkingLevelMedium {
+		t.Fatalf("최초 기본 thinking_level은 %d여야 함: got=%d", proto.ThinkingLevelMedium, got)
+	}
+
+	// ThinkingLevel=0(자동)으로 변경 후 재로드해도 0이 유지되어야 한다.
+	updated, err := st.PatchPreferences(map[string]any{"thinking_level": float64(0)})
+	if err != nil {
+		t.Fatalf("thinking_level=0 패치 실패: %v", err)
+	}
+	if updated.ThinkingLevel != 0 {
+		t.Fatalf("패치 반환값 thinking_level이 0이어야 함: got=%d", updated.ThinkingLevel)
+	}
+
+	st2 := &WorkspaceStore{
+		dir:           dir,
+		runningScheds: make(map[string]bool),
+	}
+	st2.load()
+	if got := st2.GetPreferences().ThinkingLevel; got != 0 {
+		t.Fatalf("재로드 후 thinking_level=0(자동)이 유지되어야 함: got=%d", got)
+	}
+
+	// 파일에 thinking_level 키 자체가 없는 구버전 설정 파일은 ThinkingLevelMedium으로 초기화되어야 한다.
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, "ui_prefs.json"), []byte(`{"theme_mode":"dark"}`), 0o600); err != nil {
+		t.Fatalf("레거시 설정 기록 실패: %v", err)
+	}
+	stLegacy := &WorkspaceStore{
+		dir:           legacyDir,
+		runningScheds: make(map[string]bool),
+	}
+	stLegacy.load()
+	if got := stLegacy.GetPreferences().ThinkingLevel; got != proto.ThinkingLevelMedium {
+		t.Fatalf("키가 없는 ui_prefs.json은 기본값 %d가 적용되어야 함: got=%d", proto.ThinkingLevelMedium, got)
+	}
+}
+
+func TestPreferencesAndNotebooksDeepCopy(t *testing.T) {
+	st := &WorkspaceStore{
+		dir:           t.TempDir(),
+		runningScheds: make(map[string]bool),
+	}
+	st.load()
+
+	if err := st.SetUnreadOverride("c_1", true); err != nil {
+		t.Fatalf("SetUnreadOverride 실패: %v", err)
+	}
+	nb, err := st.UpsertNotebook(Notebook{
+		Title:           "노트북",
+		Sources:         []string{"src-a"},
+		ConversationIDs: []string{"c_1"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertNotebook 실패: %v", err)
+	}
+	if err := st.AddConversationToNotebook(nb.ID, "c_2"); err != nil {
+		t.Fatalf("AddConversationToNotebook 실패: %v", err)
+	}
+
+	// PatchPreferences 반환값을 수정해도 스토어 내부 상태가 오염되지 않아야 한다.
+	patched, err := st.PatchPreferences(map[string]any{"theme_mode": "dark"})
+	if err != nil {
+		t.Fatalf("PatchPreferences 실패: %v", err)
+	}
+	*patched.CloseToTray = false
+	patched.UnreadOverrides["c_1"] = false
+	patched.UnreadOverrides["c_mutated"] = true
+	patched.NotebookLinks[nb.ID][0] = "mutated_conv"
+
+	gotPrefs := st.GetPreferences()
+	if gotPrefs.CloseToTray == nil || !*gotPrefs.CloseToTray {
+		t.Fatalf("PatchPreferences 반환 포인터 변경이 내부 CloseToTray를 오염시킴")
+	}
+	if !gotPrefs.UnreadOverrides["c_1"] || gotPrefs.UnreadOverrides["c_mutated"] {
+		t.Fatalf("PatchPreferences 반환 맵 변경이 내부 UnreadOverrides를 오염시킴: %+v", gotPrefs.UnreadOverrides)
+	}
+	if gotPrefs.NotebookLinks[nb.ID][0] != "c_2" {
+		t.Fatalf("PatchPreferences 반환 슬라이스 변경이 내부 NotebookLinks를 오염시킴: %+v", gotPrefs.NotebookLinks)
+	}
+
+	// ListNotebooks 반환 슬라이스를 수정해도 스토어 내부가 오염되지 않아야 한다.
+	list := st.ListNotebooks()
+	if len(list) != 1 {
+		t.Fatalf("노트북 1건 기대: %d", len(list))
+	}
+	list[0].Sources[0] = "mutated-src"
+	list[0].ConversationIDs[0] = "mutated-conv"
+
+	listAgain := st.ListNotebooks()
+	if listAgain[0].Sources[0] != "src-a" {
+		t.Fatalf("ListNotebooks Sources 변경이 내부 상태를 오염시킴: %+v", listAgain[0].Sources)
+	}
+	if listAgain[0].ConversationIDs[0] != "c_1" {
+		t.Fatalf("ListNotebooks ConversationIDs 변경이 내부 상태를 오염시킴: %+v", listAgain[0].ConversationIDs)
+	}
+}
+
+func TestLocalAPIServerRejectsActiveSocketTakeover(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "active.sock")
+	cfg := &config.Config{DeviceID: "DEV-1", DeviceName: "Linux"}
+
+	srv1 := NewServer(cfg, nil, sock)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	errCh1 := make(chan error, 1)
+	go func() {
+		errCh1 <- srv1.Serve(ctx1)
+	}()
+
+	// 첫 서버 소켓이 열릴 때까지 대기
+	var ready bool
+	for i := 0; i < 30; i++ {
+		if c, err := net.DialTimeout("unix", sock, 100*time.Millisecond); err == nil {
+			_ = c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("첫 번째 로컬 API 서버 소켓이 열리지 않았습니다")
+	}
+
+	// 동일 소켓으로 두 번째 서버 기동 시 기존 소켓을 탈취하지 않고 오류를 반환해야 한다.
+	srv2 := NewServer(cfg, nil, sock)
+	if err := srv2.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "사용 중") {
+		t.Fatalf("활성 소켓 중복 기동이 차단되지 않았습니다: %v", err)
+	}
+
+	cancel1()
+	if err := <-errCh1; err != nil {
+		t.Fatalf("첫 번째 서버 정상 종료 실패: %v", err)
+	}
+}
+
+func TestDecodeJSONBodyLimitAndNilRobinGuards(t *testing.T) {
+	srv := NewServer(&config.Config{
+		DeviceID:         "DEV-1",
+		DeviceName:       "Linux",
+		ConnectedFolders: []string{"/tmp"},
+		MCPServers:       []config.MCPServerConfig{{ServerID: "git", DisplayName: "Git", Enabled: true}},
+	}, nil, filepath.Join(t.TempDir(), "s.sock"))
+
+	// 1) 2MB 초과 JSON 본문 차단 (413)
+	oversized := `{"conversation_id":"c_1","comment":"` + strings.Repeat("a", maxJSONBodyBytes+64) + `"}`
+	reqOver := httptest.NewRequest(http.MethodPost, "/v1/feedback", strings.NewReader(oversized))
+	recOver := httptest.NewRecorder()
+	srv.handleFeedback(recOver, reqOver)
+	if recOver.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("2MB 초과 JSON 본문은 413이어야 함: got=%d", recOver.Code)
+	}
+
+	// 2) robinCli == nil 핸들러들의 안전한 503 가드 확인
+	nilEndpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/profile", ""},
+		{http.MethodGet, "/v1/profile/avatar", ""},
+		{http.MethodGet, "/v1/models", ""},
+		{http.MethodGet, "/v1/bots", ""},
+		{http.MethodGet, "/v1/devices", ""},
+		{http.MethodGet, "/v1/conversations", ""},
+		{http.MethodGet, "/v1/conversations/search?q=hello", ""},
+		{http.MethodGet, "/v1/conversations/c_1/turns", ""},
+		{http.MethodPatch, "/v1/conversations/c_1", `{"title":"new"}`},
+		{http.MethodDelete, "/v1/conversations/c_1", ""},
+		{http.MethodPost, "/v1/chat/abort", `{"conversation_id":"c_1","request_id":"r_1"}`},
+		{http.MethodPost, "/v1/chat/stream", `{"text":"hello"}`},
+	}
+	for _, ep := range nilEndpoints {
+		req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
+		rec := httptest.NewRecorder()
+		srv.httpSrv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("robinCli=nil에서 %s %s는 503이어야 함: got=%d body=%s", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3) fallbackRemoteStatus가 robinCli=nil이어도 패닉 없이 스레드 안전하게 응답
+	reqStatus := httptest.NewRequest(http.MethodGet, "/v1/remote/status", nil)
+	recStatus := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("/v1/remote/status 실패: got=%d", recStatus.Code)
+	}
+}
+
+func TestProxyLibraryImageSanitizesNonImageContentType(t *testing.T) {
+	srv := NewServer(&config.Config{}, nil, filepath.Join(t.TempDir(), "s.sock"))
+	srv.imgCache.Put("https://lh3.googleusercontent.com/evil", []byte("<script>alert(1)</script>"), "text/html; charset=utf-8")
+	srv.imgCache.Put("https://lh3.googleusercontent.com/svg", []byte("<svg/>"), "image/svg+xml")
+	srv.imgCache.Put("https://lh3.googleusercontent.com/ok", []byte{0x89, 'P', 'N', 'G'}, "image/png; charset=binary")
+
+	cases := []struct {
+		url    string
+		wantCT string
+	}{
+		{"https://lh3.googleusercontent.com/evil", "application/octet-stream"},
+		{"https://lh3.googleusercontent.com/svg", "application/octet-stream"},
+		{"https://lh3.googleusercontent.com/ok", "image/png"},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/v1/library/image?url="+tc.url, nil)
+		rec := httptest.NewRecorder()
+		srv.handleProxyLibraryImage(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s 응답 코드 200 기대, got=%d", tc.url, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); got != tc.wantCT {
+			t.Fatalf("%s Content-Type 불일치: got=%q want=%q", tc.url, got, tc.wantCT)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("X-Content-Type-Options=nosniff 누락: got=%q", got)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newTestRobinClient(t *testing.T, h2RT, imgRT http.RoundTripper) *robin.Client {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	authMgr := auth.NewManager()
+	if err := authMgr.ImportToken(context.Background(), "ya29.test-localapi-token"); err != nil {
+		t.Fatalf("테스트 토큰 초기화 실패: %v", err)
+	}
+	cfg := &config.Config{
+		DeviceID:   "TEST-DEV-SSE",
+		DeviceName: "TestLinux",
+		Locale:     "ko-KR",
+		TimeZone:   "Asia/Seoul",
+	}
+	cli := robin.NewClient(cfg, authMgr, nil, nil)
+
+	setHTTPClientField := func(fieldName string, rt http.RoundTripper) {
+		if rt == nil {
+			return
+		}
+		typ := reflect.TypeOf(cli).Elem()
+		sf, ok := typ.FieldByName(fieldName)
+		if !ok {
+			t.Fatalf("robin.Client.%s 필드를 찾을 수 없습니다", fieldName)
+		}
+		ptr := (**http.Client)(unsafe.Add(unsafe.Pointer(cli), sf.Offset))
+		*ptr = &http.Client{Transport: rt}
+	}
+	setHTTPClientField("h2Client", h2RT)
+	setHTTPClientField("imageClient", imgRT)
+	return cli
+}
+
+func buildProcessQueryGRPCFrame(convID, reqID, respID, text, thoughts string, treeCompleted bool) []byte {
+	const extClientGenerateRespStream uint32 = 1003
+
+	mr := proto.NewBuilder()
+	mr.AppendString(1, respID)
+	if text != "" {
+		dt := proto.NewBuilder()
+		dt.AppendString(1, text)
+		mr.AppendMessage(2, dt.Bytes())
+	}
+	if thoughts != "" {
+		thDt := proto.NewBuilder()
+		thDt.AppendString(1, thoughts)
+		th := proto.NewBuilder()
+		th.AppendMessage(1, thDt.Bytes())
+		mr.AppendMessage(12, th.Bytes())
+	}
+	if treeCompleted {
+		mr.AppendInt32(19, proto.CompletenessComplete)
+	} else {
+		mr.AppendInt32(19, proto.CompletenessPartial)
+	}
+
+	ids := proto.NewBuilder()
+	ids.AppendString(1, convID)
+	ids.AppendString(2, reqID)
+
+	cgr := proto.NewBuilder()
+	cgr.AppendMessage(1, mr.Bytes())
+	cgr.AppendMessage(2, ids.Bytes())
+	if treeCompleted {
+		cgr.AppendBool(9, true)
+	}
+
+	stream := proto.NewBuilder()
+	stream.AppendMessage(1, cgr.Bytes())
+
+	respFrame := proto.NewBuilder()
+	respFrame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+	return robin.FrameGRPC(respFrame.Bytes())
+}
+
+type sseEvent struct {
+	Event string
+	Data  string
+}
+
+func readNextSSEEvent(r *bufio.Reader) (sseEvent, error) {
+	var ev sseEvent
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) && (ev.Event != "" || ev.Data != "") {
+				return ev, nil
+			}
+			return sseEvent{}, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if ev.Event != "" || ev.Data != "" {
+				return ev, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			ev.Event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			ev.Data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		}
+	}
+}
+
+func TestHandleChatStreamSSEIncrementalAndDone(t *testing.T) {
+	var bodyBuf bytes.Buffer
+	bodyBuf.Write(buildProcessQueryGRPCFrame("c_sse_1", "r_sse_1", "rc_1", "안녕", "생각1", false))
+	bodyBuf.Write(buildProcessQueryGRPCFrame("c_sse_1", "r_sse_1", "rc_1", "안녕하세요", "생각1 -> 생각2", false))
+	bodyBuf.Write(buildProcessQueryGRPCFrame("c_sse_1", "r_sse_1", "rc_1", "교체된 본문", "생각1 -> 생각2", false))
+	bodyBuf.Write(buildProcessQueryGRPCFrame("c_sse_1", "r_sse_1", "rc_1", "교체된 본문!", "생각1 -> 생각2", true))
+
+	cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "application/grpc")
+		hdr.Set("Grpc-Status", "0")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     hdr,
+			Body:       io.NopCloser(bytes.NewReader(bodyBuf.Bytes())),
+		}, nil
+	}), nil)
+
+	srv := NewServer(&config.Config{DeviceID: "TEST-DEV-SSE"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/stream", strings.NewReader(`{"text":"인사해줘"}`))
+	rec := httptest.NewRecorder()
+	srv.handleChatStream(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("SSE 상태 코드 200 기대, got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("SSE Content-Type 불일치: got=%q", ct)
+	}
+
+	br := bufio.NewReader(rec.Body)
+	var chunks []proto.ChatStreamChunk
+	var doneChunk *proto.ChatStreamChunk
+	for {
+		ev, err := readNextSSEEvent(br)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("SSE 파싱 실패: %v", err)
+		}
+		var ch proto.ChatStreamChunk
+		if err := json.Unmarshal([]byte(ev.Data), &ch); err != nil {
+			t.Fatalf("SSE JSON 디코딩 실패 (event=%s data=%s): %v", ev.Event, ev.Data, err)
+		}
+		switch ev.Event {
+		case "chunk":
+			chunks = append(chunks, ch)
+		case "done":
+			c := ch
+			doneChunk = &c
+		default:
+			t.Fatalf("예상치 못한 SSE 이벤트: %s (%s)", ev.Event, ev.Data)
+		}
+	}
+
+	if len(chunks) != 4 {
+		t.Fatalf("chunk 이벤트 4건 기대, got=%d (%+v)", len(chunks), chunks)
+	}
+	// 1) 첫 청크: 접두사 증가 -> Text/Thoughts 생략, Delta/ThoughtsDelta만 전송
+	if chunks[0].Text != "" || chunks[0].Delta != "안녕" || chunks[0].Thoughts != "" || chunks[0].ThoughtsDelta != "생각1" {
+		t.Fatalf("1번 청크 증분 불일치: %+v", chunks[0])
+	}
+	// 2) 두 번째 청크: 접두사 증가 -> 델타만 전송
+	if chunks[1].Text != "" || chunks[1].Delta != "하세요" || chunks[1].Thoughts != "" || chunks[1].ThoughtsDelta != " -> 생각2" {
+		t.Fatalf("2번 청크 증분 불일치: %+v", chunks[1])
+	}
+	// 3) 세 번째 청크: 비접두사 교체 -> 전체 Text 유지, Delta 비움
+	if chunks[2].Text != "교체된 본문" || chunks[2].Delta != "" {
+		t.Fatalf("3번 청크 비접두사 교체 불일치: %+v", chunks[2])
+	}
+	// 4) 네 번째 청크: 교체 본문 뒤 접두사 증가 -> 델타만 전송
+	if chunks[3].Text != "" || chunks[3].Delta != "!" {
+		t.Fatalf("4번 청크 증분 불일치: %+v", chunks[3])
+	}
+	// 5) done 이벤트: 최종 전체 Text/Thoughts 전달
+	if doneChunk == nil {
+		t.Fatal("done SSE 이벤트가 누락되었습니다")
+	}
+	if doneChunk.Text != "교체된 본문!" || doneChunk.Thoughts != "생각1 -> 생각2" || doneChunk.ConversationID != "c_sse_1" || !doneChunk.TreeCompleted {
+		t.Fatalf("done 전체본 불일치: %+v", doneChunk)
+	}
+}
+
+type fakeRemoteController struct {
+	mu           sync.Mutex
+	status       RemoteStatusSnapshot
+	ch           chan robin.ToolExecEvent
+	unsubscribed atomic.Bool
+}
+
+func (f *fakeRemoteController) RemoteStatus() RemoteStatusSnapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status
+}
+
+func (f *fakeRemoteController) SubscribeRemoteEvents() (<-chan robin.ToolExecEvent, func()) {
+	return f.ch, func() {
+		f.unsubscribed.Store(true)
+	}
+}
+
+func (f *fakeRemoteController) SetRemoteEnabled(ctx context.Context, enabled bool) error { return nil }
+func (f *fakeRemoteController) SyncRegistration(ctx context.Context) error              { return nil }
+func (f *fakeRemoteController) AddConnectedFolder(ctx context.Context, dir string) error {
+	return nil
+}
+func (f *fakeRemoteController) RemoveConnectedFolder(ctx context.Context, dir string) error {
+	return nil
+}
+
+func TestHandleRemoteEventsSSEInitialStatusAndLiveTool(t *testing.T) {
+	srv := NewServer(&config.Config{DeviceID: "DEV-REMOTE"}, nil, filepath.Join(t.TempDir(), "s.sock"))
+	ctrl := &fakeRemoteController{
+		status: RemoteStatusSnapshot{
+			DeviceID:          "DEV-REMOTE",
+			DeviceName:        "LinuxBox",
+			RemoteEnabled:     true,
+			PunctualConnected: true,
+			ActiveSessions:    []string{},
+			ConnectedFolders:  []string{"/tmp"},
+			MCPServers:        []RemoteMCPServerStatus{},
+			RecentEvents:      []robin.ToolExecEvent{},
+		},
+		ch: make(chan robin.ToolExecEvent, 4),
+	}
+	srv.SetRemoteController(ctrl)
+
+	ts := httptest.NewServer(srv.httpSrv.Handler)
+	defer ts.Close()
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/v1/remote/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("/v1/remote/events 연결 실패: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("예상치 못한 SSE 응답 헤더: code=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	br := bufio.NewReader(resp.Body)
+
+	// 1) 연결 직후 초기 status 스냅샷 이벤트 수신
+	firstEv, err := readNextSSEEvent(br)
+	if err != nil {
+		t.Fatalf("초기 status SSE 수신 실패: %v", err)
+	}
+	if firstEv.Event != "status" {
+		t.Fatalf("첫 이벤트는 status여야 함: got=%q", firstEv.Event)
+	}
+	var snap1 RemoteStatusSnapshot
+	if err := json.Unmarshal([]byte(firstEv.Data), &snap1); err != nil {
+		t.Fatalf("초기 status JSON 파싱 실패: %v", err)
+	}
+	if snap1.DeviceID != "DEV-REMOTE" || !snap1.RemoteEnabled || !snap1.PunctualConnected {
+		t.Fatalf("초기 status 스냅샷 불일치: %+v", snap1)
+	}
+
+	// 2) 실시간 tool 이벤트 발행 -> tool 이벤트 + 갱신된 status 이벤트 수신
+	ctrl.mu.Lock()
+	ctrl.status.CurrentTool = "run_shell_command"
+	ctrl.mu.Unlock()
+	ctrl.ch <- robin.ToolExecEvent{
+		SessionID: "sess_live_1",
+		ToolName:  "run_shell_command",
+		Phase:     "started",
+		ArgsBrief: "ls -la",
+	}
+
+	toolEv, err := readNextSSEEvent(br)
+	if err != nil {
+		t.Fatalf("실시간 tool SSE 수신 실패: %v", err)
+	}
+	if toolEv.Event != "tool" {
+		t.Fatalf("두 번째 이벤트는 tool이어야 함: got=%q", toolEv.Event)
+	}
+	var gotTool robin.ToolExecEvent
+	if err := json.Unmarshal([]byte(toolEv.Data), &gotTool); err != nil {
+		t.Fatalf("tool 이벤트 JSON 파싱 실패: %v", err)
+	}
+	if gotTool.SessionID != "sess_live_1" || gotTool.ToolName != "run_shell_command" || gotTool.Phase != "started" {
+		t.Fatalf("tool 이벤트 내용 불일치: %+v", gotTool)
+	}
+
+	statusEv2, err := readNextSSEEvent(br)
+	if err != nil {
+		t.Fatalf("후속 status SSE 수신 실패: %v", err)
+	}
+	if statusEv2.Event != "status" {
+		t.Fatalf("세 번째 이벤트는 status여야 함: got=%q", statusEv2.Event)
+	}
+	var snap2 RemoteStatusSnapshot
+	if err := json.Unmarshal([]byte(statusEv2.Data), &snap2); err != nil {
+		t.Fatalf("후속 status JSON 파싱 실패: %v", err)
+	}
+	if snap2.CurrentTool != "run_shell_command" {
+		t.Fatalf("갱신된 status CurrentTool 불일치: %+v", snap2)
+	}
+
+	// 3) 스트림 종료 시 구독 해제 콜백 실행 확인
+	cancel()
+	_ = resp.Body.Close()
+	deadline := time.Now().Add(time.Second)
+	for !ctrl.unsubscribed.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ctrl.unsubscribed.Load() {
+		t.Fatal("클라이언트 연결 종료 후 SubscribeRemoteEvents 구독 해제가 호출되지 않았습니다")
+	}
+}
+
+func TestHandleProxyLibraryImageCacheHitAndNonImageDefense(t *testing.T) {
+	var remoteCalls atomic.Int32
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	htmlBytes := []byte("<html><script>alert(1)</script></html>")
+
+	cli := newTestRobinClient(t, nil, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		remoteCalls.Add(1)
+		switch req.URL.Path {
+		case "/ok.png":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/png; charset=binary"}},
+				Body:       io.NopCloser(bytes.NewReader(pngBytes)),
+			}, nil
+		case "/not-image":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+				Body:       io.NopCloser(bytes.NewReader(htmlBytes)),
+			}, nil
+		case "/evil.svg":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/svg+xml"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte("<svg/>"))),
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader("not found")),
+			}, nil
+		}
+	}))
+
+	srv := NewServer(&config.Config{DeviceID: "DEV-IMG"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+
+	// 1) 정상 PNG: 첫 호출(미스 -> 원격 1회) + 두 번째 호출(캐시 히트 -> 원격 1회 유지)
+	okURL := "https://lh3.googleusercontent.com/ok.png"
+	for attempt := 1; attempt <= 2; attempt++ {
+		req := httptest.NewRequest(http.MethodGet, "/v1/library/image?url="+okURL, nil)
+		rec := httptest.NewRecorder()
+		srv.handleProxyLibraryImage(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt=%d 200 기대, got=%d", attempt, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "image/png" {
+			t.Fatalf("attempt=%d Content-Type 불일치: got=%q", attempt, got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("attempt=%d nosniff 헤더 누락: got=%q", attempt, got)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), pngBytes) {
+			t.Fatalf("attempt=%d PNG 바이트 불일치", attempt)
+		}
+	}
+	if got := remoteCalls.Load(); got != 1 {
+		t.Fatalf("캐시 히트 시 원격 호출이 1회로 유지되어야 함: got=%d", got)
+	}
+
+	// 2) 원격 비-이미지(text/html, image/svg+xml) Content-Type 방어 및 캐시 히트 검증
+	for _, u := range []string{
+		"https://lh3.googleusercontent.com/not-image",
+		"https://lh3.googleusercontent.com/evil.svg",
+	} {
+		before := remoteCalls.Load()
+		for attempt := 1; attempt <= 2; attempt++ {
+			req := httptest.NewRequest(http.MethodGet, "/v1/library/image?url="+u, nil)
+			rec := httptest.NewRecorder()
+			srv.handleProxyLibraryImage(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s attempt=%d 200 기대, got=%d", u, attempt, rec.Code)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/octet-stream" {
+				t.Fatalf("%s attempt=%d 비-이미지 Content-Type 방어 실패: got=%q", u, attempt, got)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("%s attempt=%d nosniff 누락: got=%q", u, attempt, got)
+			}
+		}
+		if remoteCalls.Load() != before+1 {
+			t.Fatalf("%s 원격 호출은 캐시 히트 포함 1회여야 함: got=%d", u, remoteCalls.Load()-before)
+		}
+	}
+
+	// 3) 비허용 호스트는 원격 호출 없이 502로 차단
+	callsBeforeBlocked := remoteCalls.Load()
+	reqBlocked := httptest.NewRequest(http.MethodGet, "/v1/library/image?url=https://evil.example.com/x.png", nil)
+	recBlocked := httptest.NewRecorder()
+	srv.handleProxyLibraryImage(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusBadGateway {
+		t.Fatalf("비허용 호스트는 502여야 함: got=%d", recBlocked.Code)
+	}
+	if remoteCalls.Load() != callsBeforeBlocked {
+		t.Fatalf("비허용 호스트에서 원격 HTTP 호출이 발생했습니다")
 	}
 }

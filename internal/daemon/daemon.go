@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/auth"
@@ -24,12 +26,22 @@ import (
 type Daemon struct {
 	cfg           *config.Config
 	authMgr       *auth.Manager
+	executor      *tools.Executor
+	mcpReg        *mcp.Registry
 	robinCli      *robin.Client
 	watcher       *punctual.Watcher
 	sessionRunner func(ctx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error
+	closeOnce     sync.Once
+
+	// 테스트 주입용 원격 RPC/재시도 훅 (nil이면 기본 robinCli·백오프 사용)
+	registerDeviceFn   func(ctx context.Context) (*proto.RegisterDeviceResult, error)
+	unregisterDeviceFn func(ctx context.Context) error
+	reportPresenceFn   func(ctx context.Context) error
+	initialRetryDelays []time.Duration
 
 	cfgMu          sync.RWMutex
 	sessionMu      sync.Mutex
+	sessionSeq     atomic.Uint64
 	activeSessions map[string]*sessionEntry
 	lastHintProbe  map[string]time.Time
 
@@ -53,8 +65,6 @@ type sessionEntry struct {
 	pendingToken  string
 }
 
-var nextSessionSeq uint64
-
 func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 	uploader := scotty.NewUploader()
 	mcpReg := mcp.NewRegistry(cfg)
@@ -64,6 +74,8 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 	d := &Daemon{
 		cfg:            cfg,
 		authMgr:        authMgr,
+		executor:       executor,
+		mcpReg:         mcpReg,
 		robinCli:       robinCli,
 		watcher:        watcher,
 		sessionRunner:  robinCli.ExecuteRemoteToolsSessionWithHooks,
@@ -92,6 +104,21 @@ func (d *Daemon) RobinClient() *robin.Client {
 	return d.robinCli
 }
 
+// Close는 데몬이 소유한 도구 실행기와 MCP 레지스트리 리소스를 멱등하게 정리한다.
+func (d *Daemon) Close() {
+	if d == nil {
+		return
+	}
+	d.closeOnce.Do(func() {
+		if d.executor != nil {
+			d.executor.Close()
+		}
+		if d.mcpReg != nil {
+			d.mcpReg.Close()
+		}
+	})
+}
+
 func (d *Daemon) runSession(ctx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error {
 	if d.sessionRunner != nil {
 		return d.sessionRunner(ctx, routingKey, routingToken, hooks)
@@ -99,23 +126,81 @@ func (d *Daemon) runSession(ctx context.Context, routingKey, routingToken string
 	return d.robinCli.ExecuteRemoteToolsSessionWithHooks(ctx, routingKey, routingToken, hooks)
 }
 
+func (d *Daemon) doRegisterDevice(ctx context.Context) (*proto.RegisterDeviceResult, error) {
+	if d.registerDeviceFn != nil {
+		return d.registerDeviceFn(ctx)
+	}
+	return d.robinCli.RegisterDevice(ctx)
+}
+
+func (d *Daemon) doUnregisterDevice(ctx context.Context) error {
+	if d.unregisterDeviceFn != nil {
+		return d.unregisterDeviceFn(ctx)
+	}
+	return d.robinCli.UnregisterDevice(ctx)
+}
+
+func (d *Daemon) doReportPresence(ctx context.Context) error {
+	if d.reportPresenceFn != nil {
+		return d.reportPresenceFn(ctx)
+	}
+	return d.robinCli.ReportClientPresence(ctx)
+}
+
+func (d *Daemon) registerWithBackoff(ctx context.Context) {
+	delays := d.initialRetryDelays
+	if len(delays) == 0 {
+		delays = []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 60 * time.Second}
+	}
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		d.cfgMu.RLock()
+		enabled := d.cfg.IsRemoteEnabled()
+		d.cfgMu.RUnlock()
+		if !enabled {
+			return
+		}
+
+		res, err := d.doRegisterDevice(ctx)
+		if err == nil {
+			d.markSynced()
+			surface := int32(0)
+			if res != nil {
+				surface = res.TargetSurface
+			}
+			fmt.Printf("[daemon] 기기 등록 완료 (surface=%d)\n", surface)
+			_ = d.doReportPresence(ctx)
+			d.notifyStatusChanged("register_sync")
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+
+		delayIdx := attempt
+		if delayIdx >= len(delays) {
+			delayIdx = len(delays) - 1
+		}
+		delay := delays[delayIdx]
+		attempt++
+		fmt.Printf("[daemon] 초기 RegisterDevice 실패 (%v), %v 후 재시도...\n", err, delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+}
+
 // Serve는 데몬 메인 루프를 실행한다.
 func (d *Daemon) Serve(ctx context.Context) error {
-	fmt.Printf("[daemon] 리눅스 원격 제어 데몬 시작 (name=%s)\n", d.cfg.DeviceName)
+	defer d.Close()
+	fmt.Printf("[daemon] 리눅스 원격 제어 데몬 시작\n")
 
-	if d.cfg.IsRemoteEnabled() {
-		res, err := d.robinCli.RegisterDevice(ctx)
-		if err != nil {
-			return fmt.Errorf("초기 RegisterDevice 실패: %w", err)
-		}
-		d.markSynced()
-		fmt.Printf("[daemon] 기기 등록 완료 (surface=%d, delivery_address=%s)\n", res.TargetSurface, res.DeliveryAddress)
-		_ = d.robinCli.ReportClientPresence(ctx)
-	} else {
-		fmt.Printf("[daemon] 원격 제어 비활성화 상태로 시작 (기기 등록 대기)\n")
-	}
-
-	// 로컬 IPC 소켓 HTTP/SSE 서버 기동 (네이티브 UI 및 CLI 연동용)
+	// 오프라인·초기 네트워크 장애 시에도 로컬 UI 연결이 유지되도록 로컬 IPC 소켓 서버를 먼저 기동한다.
 	if sockPath, err := config.SocketPath(); err == nil {
 		apiSrv := localapi.NewServer(d.cfg, d.robinCli, sockPath)
 		apiSrv.SetRemoteController(d)
@@ -126,6 +211,12 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		}()
 	} else {
 		fmt.Printf("[daemon] 로컬 소켓 경로 확인 실패: %v\n", err)
+	}
+
+	if d.cfg.IsRemoteEnabled() {
+		go d.registerWithBackoff(ctx)
+	} else {
+		fmt.Printf("[daemon] 원격 제어 비활성화 상태로 시작 (기기 등록 대기)\n")
 	}
 
 	// 주기적 Presence 보고 및 재등록 루프
@@ -146,7 +237,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 				if !enabled {
 					continue
 				}
-				if err := d.robinCli.ReportClientPresence(ctx); err != nil {
+				if err := d.doReportPresence(ctx); err != nil {
 					fmt.Printf("[daemon] ReportClientPresence 경고: %v\n", err)
 				}
 			case <-registerTicker.C:
@@ -156,7 +247,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 				if !enabled {
 					continue
 				}
-				if _, err := d.robinCli.RegisterDevice(ctx); err != nil {
+				if _, err := d.doRegisterDevice(ctx); err != nil {
 					fmt.Printf("[daemon] 주기적 RegisterDevice 경고: %v\n", err)
 				} else {
 					d.markSynced()
@@ -327,8 +418,7 @@ func (d *Daemon) tryStartSessionFromHint(parent context.Context, routingKey stri
 		return nil, nil, false
 	}
 	d.lastHintProbe[routingKey] = now
-	nextSessionSeq++
-	seq := nextSessionSeq
+	seq := d.sessionSeq.Add(1)
 	sessionCtx, cancel := context.WithCancel(parent)
 	entry := &sessionEntry{
 		id:        seq,
@@ -357,8 +447,7 @@ func (d *Daemon) acquireWakeUpSession(parent context.Context, routingKey, routin
 		fmt.Printf("[daemon] 유휴 대기 스트림 교체 -> 새 WakeUp 세션 시작 (routing_key=%s, prev_seq=%d)\n", routingKey, prev.id)
 		prev.cancel()
 	}
-	nextSessionSeq++
-	seq := nextSessionSeq
+	seq := d.sessionSeq.Add(1)
 	sessionCtx, cancel := context.WithCancel(parent)
 	entry := &sessionEntry{
 		id:           seq,
@@ -389,6 +478,46 @@ func (d *Daemon) releaseSession(routingKey string, seq uint64) {
 	}
 }
 
+// escapeSystemdQuotedValue는 systemd 유닛의 큰따옴표("...") 값 내부에서
+// 백슬래시(\), 큰따옴표("), 지정자(%), 개행 문자를 안전하게 이스케이프한다.
+func escapeSystemdQuotedValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '%':
+			b.WriteString(`%%`)
+		case '\r', '\n':
+			// 유닛 파일 줄바꿈 인젝션 방지
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func renderSystemdUserServiceUnit(exePath, pathEnv string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Gemini Remote Control Daemon for Linux (macOS Gemini.app compatible)
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart="%s" serve
+Restart=always
+RestartSec=5
+Environment="PATH=%s"
+
+[Install]
+WantedBy=default.target
+`, escapeSystemdQuotedValue(exePath), escapeSystemdQuotedValue(pathEnv))
+}
+
 // InstallSystemdUserService는 ~/.config/systemd/user/gemini-remote.service 유닛을 생성하고 활성화한다.
 func InstallSystemdUserService() (string, error) {
 	exePath, err := os.Executable()
@@ -410,21 +539,7 @@ func InstallSystemdUserService() (string, error) {
 	}
 	unitPath := filepath.Join(unitDir, "gemini-remote.service")
 
-	unitContent := fmt.Sprintf(`[Unit]
-Description=Gemini Remote Control Daemon for Linux (macOS Gemini.app compatible)
-After=network-online.target graphical-session.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=%s serve
-Restart=always
-RestartSec=5
-Environment=PATH=%s
-
-[Install]
-WantedBy=default.target
-`, exePath, os.Getenv("PATH"))
+	unitContent := renderSystemdUserServiceUnit(exePath, os.Getenv("PATH"))
 
 	if err := os.WriteFile(unitPath, []byte(unitContent), 0o644); err != nil {
 		return "", err

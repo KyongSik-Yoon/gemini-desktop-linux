@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDiagnoseErrorHint(t *testing.T) {
@@ -45,5 +47,26 @@ func TestDiagnoseErrorHint(t *testing.T) {
 				t.Fatalf("힌트에 %q가 포함되어야 함: got=%q", tc.wantSub, got)
 			}
 		})
+	}
+}
+
+func TestRunDoctorCheckPropagatesParentContext(t *testing.T) {
+	parentCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	chk := runDoctorCheck(parentCtx, "cancel_test", func(c context.Context) (doctorStatus, string, string) {
+		<-c.Done()
+		return doctorFail, c.Err().Error(), ""
+	})
+	elapsed := time.Since(start)
+	if elapsed > 1*time.Second {
+		t.Fatalf("부모 컨텍스트 취소가 runDoctorCheck에 즉시 전파되어야 합니다: elapsed=%v", elapsed)
+	}
+	if chk.Status != doctorFail || !strings.Contains(chk.Detail, "context canceled") {
+		t.Fatalf("취소 결과 불일치: %+v", chk)
 	}
 }

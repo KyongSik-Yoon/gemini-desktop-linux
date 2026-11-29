@@ -49,6 +49,10 @@ func (d *Daemon) RemoteStatus() localapi.RemoteStatusSnapshot {
 	if d.watcher != nil {
 		punctualConnected = d.watcher.IsConnected()
 	}
+	toolCount := 0
+	if d.robinCli != nil {
+		toolCount = d.robinCli.ToolCount()
+	}
 
 	return localapi.RemoteStatusSnapshot{
 		DeviceID:          d.cfg.DeviceID,
@@ -58,7 +62,7 @@ func (d *Daemon) RemoteStatus() localapi.RemoteStatusSnapshot {
 		ActiveSessions:    sessions,
 		CurrentTool:       curTool,
 		CurrentToolArgs:   curArgs,
-		ToolCount:         d.robinCli.ToolCount(),
+		ToolCount:         toolCount,
 		ConnectedFolders:  folders,
 		MCPServers:        mcps,
 		RecentEvents:      events,
@@ -157,26 +161,42 @@ func (d *Daemon) cancelAllSessions() {
 
 // SetRemoteEnabled는 이 PC의 원격 제어 수신 활성화 상태를 전환하고 서버에 즉시 반영한다.
 func (d *Daemon) SetRemoteEnabled(ctx context.Context, enabled bool) error {
-	d.cfgMu.Lock()
-	d.cfg.SetRemoteEnabled(enabled)
-	saveErr := d.cfg.Save()
-	d.cfgMu.Unlock()
-	if saveErr != nil {
-		return fmt.Errorf("설정 저장 실패: %w", saveErr)
-	}
+	d.cfgMu.RLock()
+	prevEnabled := d.cfg.IsRemoteEnabled()
+	d.cfgMu.RUnlock()
 
 	if enabled {
-		if _, err := d.robinCli.RegisterDevice(ctx); err != nil {
+		if _, err := d.doRegisterDevice(ctx); err != nil {
 			return fmt.Errorf("기기 등록 실패: %w", err)
 		}
-		_ = d.robinCli.ReportClientPresence(ctx)
+		d.cfgMu.Lock()
+		d.cfg.SetRemoteEnabled(true)
+		saveErr := d.cfg.Save()
+		if saveErr != nil {
+			d.cfg.SetRemoteEnabled(prevEnabled)
+			d.cfgMu.Unlock()
+			return fmt.Errorf("설정 저장 실패: %w", saveErr)
+		}
+		d.cfgMu.Unlock()
+
+		_ = d.doReportPresence(ctx)
 		d.markSynced()
 		fmt.Printf("[daemon] 원격 제어 활성화 및 서버 등록 완료\n")
 	} else {
-		d.cancelAllSessions()
-		if err := d.robinCli.UnregisterDevice(ctx); err != nil {
+		if err := d.doUnregisterDevice(ctx); err != nil {
 			return fmt.Errorf("기기 등록 해제 실패: %w", err)
 		}
+		d.cfgMu.Lock()
+		d.cfg.SetRemoteEnabled(false)
+		saveErr := d.cfg.Save()
+		if saveErr != nil {
+			d.cfg.SetRemoteEnabled(prevEnabled)
+			d.cfgMu.Unlock()
+			return fmt.Errorf("설정 저장 실패: %w", saveErr)
+		}
+		d.cfgMu.Unlock()
+
+		d.cancelAllSessions()
 		d.markSynced()
 		fmt.Printf("[daemon] 원격 제어 비활성화 및 서버 등록 해제 완료\n")
 	}
@@ -192,10 +212,10 @@ func (d *Daemon) SyncRegistration(ctx context.Context) error {
 	if !enabled {
 		return fmt.Errorf("원격 제어가 꺼져 있습니다. 먼저 원격 연결을 켜세요")
 	}
-	if _, err := d.robinCli.RegisterDevice(ctx); err != nil {
+	if _, err := d.doRegisterDevice(ctx); err != nil {
 		return fmt.Errorf("RegisterDevice 실패: %w", err)
 	}
-	_ = d.robinCli.ReportClientPresence(ctx)
+	_ = d.doReportPresence(ctx)
 	d.markSynced()
 	d.notifyStatusChanged("register_sync")
 	return nil

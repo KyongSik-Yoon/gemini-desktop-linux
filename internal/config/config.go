@@ -3,11 +3,14 @@ package config
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -323,25 +326,31 @@ func SocketPath() (string, error) {
 	return filepath.Join(dir, "daemon.sock"), nil
 }
 
-// LoadOrInit은 설정 파일을 읽거나 기본값으로 초기화해 저장한다.
+// LoadOrInit은 설정 파일을 읽거나 파일이 없을 때만 기본값으로 초기화해 저장한다.
+// 권한/I/O 오류나 JSON 파싱 오류가 발생하면 기존 config.json을 덮어쓰지 않고 에러를 반환한다.
 func LoadOrInit() (*Config, error) {
 	p, err := ConfigPath()
 	if err != nil {
 		return nil, err
 	}
-	if data, err := os.ReadFile(p); err == nil {
-		var cfg Config
-		if err := json.Unmarshal(data, &cfg); err == nil {
-			cfg.applyDefaults()
-			return &cfg, nil
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("설정 파일(%s) 읽기 실패: %w", p, err)
 		}
+		cfg := &Config{}
+		cfg.applyDefaults()
+		if err := cfg.Save(); err != nil {
+			return nil, err
+		}
+		return cfg, nil
 	}
-	cfg := &Config{}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("설정 파일(%s) JSON 파싱 실패: %w", p, err)
+	}
 	cfg.applyDefaults()
-	if err := cfg.Save(); err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	return &cfg, nil
 }
 
 func (c *Config) applyDefaults() {
@@ -475,16 +484,9 @@ func (c *Config) CollectBootstrapFiles() map[string][]byte {
 	}
 
 	for _, cand := range candidates {
-		fi, err := os.Lstat(cand.path)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		data, ok := readBootstrapFile(cand.path)
+		if !ok {
 			continue
-		}
-		data, err := os.ReadFile(cand.path)
-		if err != nil || len(data) == 0 {
-			continue
-		}
-		if len(data) > MaxBootstrapFileSize {
-			data = data[:MaxBootstrapFileSize]
 		}
 		out[cand.key] = data
 	}
@@ -495,6 +497,53 @@ func (c *Config) CollectBootstrapFiles() map[string][]byte {
 		}
 	}
 	return out
+}
+
+// readBootstrapFile은 심볼릭 링크를 거부하고 최대 MaxBootstrapFileSize(32KB)까지만 안전하게 읽는다.
+func readBootstrapFile(path string) ([]byte, bool) {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+
+	// Lstat과 Open 사이 파일 교체(TOCTOU) 여부를 열린 파일 디스크립터로 재검증한다.
+	stat, err := f.Stat()
+	if err != nil || !stat.Mode().IsRegular() || !os.SameFile(fi, stat) {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, MaxBootstrapFileSize))
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	if len(data) == MaxBootstrapFileSize {
+		data = trimIncompleteUTF8Tail(data)
+		if len(data) == 0 {
+			return nil, false
+		}
+	}
+	return data, true
+}
+
+// trimIncompleteUTF8Tail은 바이트 상한으로 잘린 끝부분의 불완전한 멀티바이트 UTF-8 시퀀스를 제거한다.
+func trimIncompleteUTF8Tail(b []byte) []byte {
+	for i := 1; i <= 3 && i <= len(b); i++ {
+		lead := b[len(b)-i]
+		if lead&0x80 == 0 {
+			return b
+		}
+		if lead&0xC0 == 0xC0 {
+			if utf8.FullRune(b[len(b)-i:]) {
+				return b
+			}
+			return b[:len(b)-i]
+		}
+	}
+	return b
 }
 
 func detectTimeZone() string {

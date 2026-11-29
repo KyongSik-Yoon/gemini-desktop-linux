@@ -13,8 +13,63 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
+
+const maxCUAOutputBytes = 256 * 1024
+
+type cappedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	maxBytes  int
+	truncated bool
+}
+
+func newCappedBuffer(maxBytes int) *cappedBuffer {
+	return &cappedBuffer{maxBytes: maxBytes}
+}
+
+func (cb *cappedBuffer) Write(p []byte) (int, error) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.maxBytes <= 0 {
+		return cb.buf.Write(p)
+	}
+	rem := cb.maxBytes - cb.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = cb.buf.Write(p)
+		} else {
+			_, _ = cb.buf.Write(p[:rem])
+			cb.truncated = true
+		}
+	} else if len(p) > 0 {
+		cb.truncated = true
+	}
+	return len(p), nil
+}
+
+func (cb *cappedBuffer) String() string {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	s := cb.buf.String()
+	if cb.truncated {
+		return s + "\n...[output capped]"
+	}
+	return s
+}
+
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	_ = cmd.Process.Kill()
+}
 
 // ExecutionResult는 ui_control 실행 결과와 캡처된 스크린샷, UI 트리 상태를 담는다.
 type ExecutionResult struct {
@@ -22,6 +77,7 @@ type ExecutionResult struct {
 	Stderr         string
 	ExitCode       int
 	ScreenshotJPEG []byte
+	ScreenshotMime string
 	UIState        string
 }
 
@@ -47,9 +103,16 @@ func RunUIControl(ctx context.Context, code string, captureScreenshot bool) (*Ex
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, "python3", scriptFile)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+	stdout := newCappedBuffer(maxCUAOutputBytes)
+	stderr := newCappedBuffer(maxCUAOutputBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	err = cmd.Run()
 	exitCode := 0
@@ -61,23 +124,23 @@ func RunUIControl(ctx context.Context, code string, captureScreenshot bool) (*Ex
 		}
 	}
 
+	uiState := ""
+	if ctx.Err() == nil {
+		uiState = CollectUIState(ctx)
+	}
 	res := &ExecutionResult{
 		Stdout:   stdout.String(),
 		Stderr:   stderr.String(),
 		ExitCode: exitCode,
-		UIState:  CollectUIState(ctx),
+		UIState:  uiState,
 	}
 
-	if captureScreenshot {
+	if captureScreenshot && ctx.Err() == nil {
 		if _, err := os.Stat(shotPath); err != nil {
 			_ = takeScreenshotPNG(ctx, shotPath)
 		}
 		if pngBytes, err := os.ReadFile(shotPath); err == nil && len(pngBytes) > 0 {
-			if jpgBytes, err := pngToJPEG(pngBytes); err == nil {
-				res.ScreenshotJPEG = jpgBytes
-			} else {
-				res.ScreenshotJPEG = pngBytes
-			}
+			res.ScreenshotJPEG, res.ScreenshotMime = encodeScreenshot(pngBytes)
 		}
 	}
 
@@ -207,6 +270,35 @@ print("\n".join(lines))
 	return strings.TrimSpace(string(out))
 }
 
+// CaptureScreenshotBytes는 현재 화면 스크린샷을 촬영해 JPEG(폴백 PNG) 바이트와 MIME 타입을 반환한다.
+// savePath가 비어 있지 않으면 해당 경로에 원본 PNG를 저장한다.
+func CaptureScreenshotBytes(ctx context.Context, savePath string) ([]byte, string, error) {
+	tmpDir, err := os.MkdirTemp("", "gemini-cua-shot-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	shotPath := filepath.Join(tmpDir, "screenshot.png")
+	if err := takeScreenshotPNG(ctx, shotPath); err != nil {
+		return nil, "", err
+	}
+	pngBytes, err := os.ReadFile(shotPath)
+	if err != nil {
+		return nil, "", err
+	}
+	if strings.TrimSpace(savePath) != "" {
+		if err := os.MkdirAll(filepath.Dir(savePath), 0o755); err != nil {
+			return nil, "", err
+		}
+		if err := os.WriteFile(savePath, pngBytes, 0o600); err != nil {
+			return nil, "", err
+		}
+	}
+	encoded, mime := encodeScreenshot(pngBytes)
+	return encoded, mime, nil
+}
+
 func takeScreenshotPNG(ctx context.Context, outPath string) error {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -217,6 +309,13 @@ func takeScreenshotPNG(ctx context.Context, outPath string) error {
 		return exec.CommandContext(cctx, "import", "-window", "root", outPath).Run()
 	}
 	return fmt.Errorf("스크린샷 도구를 찾을 수 없습니다 (grim 또는 imagemagick 필요)")
+}
+
+func encodeScreenshot(pngBytes []byte) ([]byte, string) {
+	if jpgBytes, err := pngToJPEG(pngBytes); err == nil {
+		return jpgBytes, "image/jpeg"
+	}
+	return pngBytes, "image/png"
 }
 
 func pngToJPEG(pngData []byte) ([]byte, error) {
@@ -297,9 +396,13 @@ class _WlrVirtualPointer:
             if not chunk:
                 break
             buf += chunk
+            malformed = False
             while len(buf) >= 8:
                 oid, sz_op = struct.unpack("<II", buf[:8])
                 sz, op = sz_op >> 16, sz_op & 0xFFFF
+                if sz < 8:
+                    malformed = True
+                    break
                 if len(buf) < sz:
                     break
                 payload = buf[8:sz]
@@ -312,6 +415,8 @@ class _WlrVirtualPointer:
                     self.globals[iface] = (name, ver)
                 elif oid == cb_id and op == 0:
                     return
+            if malformed:
+                break
 
     def sync(self):
         cb_id = self._alloc_id()
@@ -327,10 +432,16 @@ class _WlrVirtualPointer:
             if r.returncode == 0 and r.stdout.strip():
                 mons = json.loads(r.stdout)
                 if mons:
+                    def _safe_scale(m):
+                        try:
+                            sc = float(m.get("scale", 1.0))
+                        except (TypeError, ValueError):
+                            return 1.0
+                        return sc if sc > 0 else 1.0
                     min_x = min(m["x"] for m in mons)
                     min_y = min(m["y"] for m in mons)
-                    max_x = max(m["x"] + int(round(m["width"] / m.get("scale", 1.0))) for m in mons)
-                    max_y = max(m["y"] + int(round(m["height"] / m.get("scale", 1.0))) for m in mons)
+                    max_x = max(m["x"] + int(round(m["width"] / _safe_scale(m))) for m in mons)
+                    max_y = max(m["y"] + int(round(m["height"] / _safe_scale(m))) for m in mons)
                     return min_x, min_y, max(1, max_x - min_x), max(1, max_y - min_y)
         return 0, 0, 1920, 1080
 
@@ -404,6 +515,45 @@ def _norm_key(k):
     s = str(k).strip()
     return _KEY_ALIAS.get(s.lower(), s)
 
+def _screen_bounds():
+    vp = _get_wlr_ptr()
+    if vp is not None:
+        return vp._bounds()
+    if shutil.which("hyprctl"):
+        r = _run(["hyprctl", "monitors", "-j"])
+        if r.returncode == 0 and r.stdout.strip():
+            try:
+                mons = json.loads(r.stdout)
+                if mons:
+                    def _sc(m):
+                        try:
+                            sc = float(m.get("scale", 1.0))
+                            return sc if sc > 0 else 1.0
+                        except (TypeError, ValueError):
+                            return 1.0
+                    min_x = min(m["x"] for m in mons)
+                    min_y = min(m["y"] for m in mons)
+                    max_x = max(m["x"] + int(round(m["width"] / _sc(m))) for m in mons)
+                    max_y = max(m["y"] + int(round(m["height"] / _sc(m))) for m in mons)
+                    return min_x, min_y, max(1, max_x - min_x), max(1, max_y - min_y)
+            except Exception:
+                pass
+    if shutil.which("xdotool"):
+        r = _run(["xdotool", "getdisplaygeometry"])
+        if r.returncode == 0 and r.stdout.strip():
+            parts = r.stdout.strip().split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                return 0, 0, max(1, int(parts[0])), max(1, int(parts[1]))
+    return 0, 0, 1920, 1080
+
+def norm_to_abs(nx, ny):
+    min_x, min_y, w, h = _screen_bounds()
+    cx = max(0.0, min(999.0, float(nx)))
+    cy = max(0.0, min(999.0, float(ny)))
+    ax = min_x + int(round((cx / 999.0) * max(1, w - 1)))
+    ay = min_y + int(round((cy / 999.0) * max(1, h - 1)))
+    return ax, ay
+
 def move_to(x, y):
     vp = _get_wlr_ptr()
     if vp is not None:
@@ -442,8 +592,58 @@ def double_click(x=None, y=None):
     time.sleep(0.08)
     click(None, None, "left")
 
+def triple_click(x=None, y=None):
+    click(x, y, "left")
+    time.sleep(0.07)
+    click(None, None, "left")
+    time.sleep(0.07)
+    click(None, None, "left")
+
 def right_click(x=None, y=None):
     click(x, y, "right")
+
+def middle_click(x=None, y=None):
+    click(x, y, "middle")
+
+def mouse_down(x=None, y=None, button="left"):
+    b_name = str(button).lower()
+    vp = _get_wlr_ptr()
+    if vp is not None:
+        if x is not None and y is not None:
+            vp.move_abs(x, y)
+            time.sleep(0.04)
+        vp.button(_BTN_LINUX.get(b_name, 272), True)
+        return
+    if x is not None and y is not None:
+        move_to(x, y)
+        time.sleep(0.04)
+    btn_map = {"left": "1", "middle": "2", "right": "3"}
+    b = btn_map.get(b_name, "1")
+    if shutil.which("ydotool"):
+        down_map = {"1": "0x40", "2": "0x42", "3": "0x41"}
+        _run(["ydotool", "click", down_map.get(b, "0x40")])
+    elif shutil.which("xdotool"):
+        _run(["xdotool", "mousedown", b])
+
+def mouse_up(x=None, y=None, button="left"):
+    b_name = str(button).lower()
+    vp = _get_wlr_ptr()
+    if vp is not None:
+        if x is not None and y is not None:
+            vp.move_abs(x, y)
+            time.sleep(0.04)
+        vp.button(_BTN_LINUX.get(b_name, 272), False)
+        return
+    if x is not None and y is not None:
+        move_to(x, y)
+        time.sleep(0.04)
+    btn_map = {"left": "1", "middle": "2", "right": "3"}
+    b = btn_map.get(b_name, "1")
+    if shutil.which("ydotool"):
+        up_map = {"1": "0x80", "2": "0x82", "3": "0x81"}
+        _run(["ydotool", "click", up_map.get(b, "0x80")])
+    elif shutil.which("xdotool"):
+        _run(["xdotool", "mouseup", b])
 
 def drag_to(x, y, button="left", start_x=None, start_y=None):
     b_name = str(button).lower()
@@ -488,18 +688,46 @@ def type_text(text):
     elif shutil.which("xdotool"):
         _run(["xdotool", "type", "--clearmodifiers", "--", str(text)])
 
+def _validate_key_token(token, label="key"):
+    s = str(token).strip()
+    if not s or s.startswith("-"):
+        raise ValueError(f"invalid {label}: {token!r}")
+    return s
+
 def press_key(key):
-    nk = _norm_key(key)
+    raw = _validate_key_token(key, "key")
+    nk = _validate_key_token(_norm_key(raw), "key")
     if shutil.which("wtype"):
         _run(["wtype", "-k", nk])
     elif shutil.which("xdotool"):
         _run(["xdotool", "key", nk])
 
+def key_down(key):
+    raw = _validate_key_token(key, "key")
+    nk = _validate_key_token(_norm_key(raw), "key")
+    if shutil.which("wtype"):
+        _run(["wtype", "-P", nk])
+    elif shutil.which("xdotool"):
+        _run(["xdotool", "keydown", nk])
+
+def key_up(key):
+    raw = _validate_key_token(key, "key")
+    nk = _validate_key_token(_norm_key(raw), "key")
+    if shutil.which("wtype"):
+        _run(["wtype", "-p", nk])
+    elif shutil.which("xdotool"):
+        _run(["xdotool", "keyup", nk])
+
 def hotkey(*keys):
     if not keys:
         return
-    mods = [_MOD_ALIAS.get(str(k).strip().lower(), str(k).strip().lower()) for k in keys[:-1]]
-    last = _norm_key(keys[-1])
+    mods = []
+    for k in keys[:-1]:
+        raw_m = _validate_key_token(k, "modifier")
+        m = _validate_key_token(_MOD_ALIAS.get(raw_m.lower(), raw_m.lower()), "modifier")
+        mods.append(m)
+    raw_last = _validate_key_token(keys[-1], "key")
+    last = _validate_key_token(_norm_key(raw_last), "key")
     if shutil.which("wtype"):
         args = ["wtype"]
         for m in mods:
@@ -532,14 +760,30 @@ def open_app(name):
     s = str(name).strip()
     if not s:
         return
+    if s.lower() == "default_web_browser":
+        env_browser = os.environ.get("BROWSER", "").strip()
+        if env_browser and shutil.which(env_browser):
+            subprocess.Popen([env_browser], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        if shutil.which("xdg-settings"):
+            r = _run(["xdg-settings", "get", "default-web-browser"])
+            desktop_id = r.stdout.strip()
+            if desktop_id and shutil.which("gtk-launch") and " " not in desktop_id and "/" not in desktop_id and not desktop_id.startswith("-"):
+                if _run(["gtk-launch", desktop_id]).returncode == 0:
+                    return
+        for cand in ("chromium", "google-chrome", "firefox", "brave"):
+            if shutil.which(cand):
+                subprocess.Popen([cand], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+        raise RuntimeError("default_web_browser not found")
     if shutil.which(s):
         subprocess.Popen([s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
-    if shutil.which("gtk-launch") and " " not in s and "/" not in s:
+    if shutil.which("gtk-launch") and " " not in s and "/" not in s and not s.startswith("-"):
         r = _run(["gtk-launch", s])
         if r.returncode == 0:
             return
-    subprocess.Popen(["sh", "-c", s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    raise RuntimeError(f"application not found: {s}")
 
 def open_application(name):
     return open_app(name)

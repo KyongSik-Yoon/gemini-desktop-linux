@@ -1,9 +1,14 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/sam/gemini-remote-linux/internal/config"
+	"github.com/sam/gemini-remote-linux/internal/tools"
 )
 
 func TestApplyMCPSetArgs(t *testing.T) {
@@ -64,5 +69,84 @@ func TestApplyMCPSetArgsValidation(t *testing.T) {
 	}
 	if _, _, err := applyMCPSetArgs(cfg, []string{"--agent-task", "maybe"}); err == nil {
 		t.Fatal("잘못된 bool 값에 오류가 발생해야 합니다")
+	}
+}
+
+func TestReadImportTokenArgAndStdin(t *testing.T) {
+	tok, err := readImportToken([]string{"direct-tok"}, strings.NewReader("ignored"))
+	if err != nil || tok != "direct-tok" {
+		t.Fatalf("인자 토큰 읽기 실패: tok=%q err=%v", tok, err)
+	}
+	tok, err = readImportToken([]string{"-"}, strings.NewReader("  stdin-dash-tok\n"))
+	if err != nil || tok != "stdin-dash-tok" {
+		t.Fatalf("'-' stdin 토큰 읽기 실패: tok=%q err=%v", tok, err)
+	}
+	tok, err = readImportToken(nil, strings.NewReader("stdin-omit-tok\n"))
+	if err != nil || tok != "stdin-omit-tok" {
+		t.Fatalf("인자 생략 stdin 토큰 읽기 실패: tok=%q err=%v", tok, err)
+	}
+	if _, err := readImportToken(nil, strings.NewReader("   \n")); err == nil {
+		t.Fatal("빈 stdin 입력은 오류를 반환해야 합니다")
+	}
+}
+
+func TestConnectedFolderAddValidateAndRemove(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	dir := filepath.Join(fakeHome, "work")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("디렉터리 생성 실패: %v", err)
+	}
+	regularFile := filepath.Join(fakeHome, "file.txt")
+	if err := os.WriteFile(regularFile, []byte("hi"), 0o600); err != nil {
+		t.Fatalf("파일 생성 실패: %v", err)
+	}
+
+	cfg := &config.Config{}
+
+	// 미존재 경로 및 일반 파일 거부
+	if _, _, err := addConnectedFolder(cfg, filepath.Join(fakeHome, "missing")); err == nil {
+		t.Fatal("존재하지 않는 경로는 거부되어야 합니다")
+	}
+	if _, _, err := addConnectedFolder(cfg, regularFile); err == nil {
+		t.Fatal("일반 파일 경로는 거부되어야 합니다")
+	}
+
+	// ~ 확장 추가 및 중복 감지
+	abs, added, err := addConnectedFolder(cfg, "~/work")
+	if err != nil || !added || abs != dir {
+		t.Fatalf("~ 확장 폴더 추가 실패: abs=%q added=%v err=%v", abs, added, err)
+	}
+	if _, addedAgain, err := addConnectedFolder(cfg, dir); err != nil || addedAgain {
+		t.Fatalf("중복 폴더 추가는 added=false여야 합니다: added=%v err=%v", addedAgain, err)
+	}
+
+	// 미존재 항목 제거 시 removed=false 반환
+	if _, removed := removeConnectedFolder(cfg, filepath.Join(fakeHome, "not-added")); removed {
+		t.Fatal("등록되지 않은 폴더 제거는 removed=false여야 합니다")
+	}
+	if len(cfg.ConnectedFolders) != 1 {
+		t.Fatalf("기존 폴더가 유지되어야 합니다: %v", cfg.ConnectedFolders)
+	}
+
+	// 등록된 항목 제거 성공
+	if _, removed := removeConnectedFolder(cfg, "~/work"); !removed || len(cfg.ConnectedFolders) != 0 {
+		t.Fatalf("폴더 제거 실패: removed=%v folders=%v", removed, cfg.ConnectedFolders)
+	}
+}
+
+func TestUsageTextMatchesActualToolsAndCommands(t *testing.T) {
+	txt := usageText()
+	wantCount := strconv.Itoa(len(tools.NewExecutor(nil, nil, nil, nil).Declarations()))
+	for _, want := range []string{
+		wantCount + "개 로컬 도구",
+		"로컬 도구(" + wantCount + "종)",
+		"mcp [show|set|models|usage]",
+		"import-token [<token>|-]",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("usageText에 %q가 포함되어야 합니다:\n%s", want, txt)
+		}
 	}
 }

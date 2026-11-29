@@ -79,13 +79,19 @@ if [[ -f internal/localapi/server.go ]]; then
   fi
 fi
 
-# [GO-04] 와이어 hex 덤프 로그(hex=%x)는 GEMINI_DEBUG_WIRE 환경변수 가드 필수
-while IFS= read -r f; do
-  [[ -z "$f" ]] && continue
-  if ! rg -q 'GEMINI_DEBUG_WIRE|debugWire' "$f"; then
-    report_violation "GO-04" "${f}에 GEMINI_DEBUG_WIRE 가드 없는 hex=%x 와이어 로그가 있습니다."
+# [GO-04] 와이어 hex 덤프 로그(hex=%x)는 직전 문맥(해당 줄 포함 위 6줄)에 GEMINI_DEBUG_WIRE 가드 필수
+go04_hits=""
+while IFS=: read -r f lineno _rest; do
+  [[ -z "$f" || -z "$lineno" ]] && continue
+  start=$((lineno > 5 ? lineno - 5 : 1))
+  ctx="$(sed -n "${start},${lineno}p" "$f")"
+  if ! grep -Eiq 'GEMINI_DEBUG_WIRE|debugWire' <<<"$ctx"; then
+    go04_hits+="${f}:${lineno}: $(sed -n "${lineno}p" "$f")"$'\n'
   fi
-done < <(rg -l 'hex=%x' internal/ --glob '!*_test.go' 2>/dev/null || true)
+done < <(rg -n 'hex=%x' internal/ --glob '!*_test.go' 2>/dev/null || true)
+if [[ -n "$go04_hits" ]]; then
+  report_violation "GO-04" "직전 문맥(6줄 이내)에 GEMINI_DEBUG_WIRE 가드가 없는 hex=%x 와이어 로그가 있습니다." "${go04_hits%$'\n'}"
+fi
 
 if [[ "$violations" -gt 0 ]]; then
   echo "성능 가드 위반 ${violations}건이 감지되었습니다." >&2

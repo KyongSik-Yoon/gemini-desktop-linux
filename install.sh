@@ -71,7 +71,15 @@ install -Dm755 "$ROOT_DIR/ui/target/release/gemini-ui" "$BIN_DIR/gemini-ui"
 install -Dm644 "$ROOT_DIR/assets/gemini-ui.svg" "$ICON_DIR/gemini-ui.svg"
 
 mkdir -p "$APP_DIR"
-sed "s|^Exec=.*|Exec=$BIN_DIR/gemini-ui|" "$ROOT_DIR/assets/gemini-ui.desktop" > "$APP_DIR/gemini-ui.desktop"
+{
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == Exec=* ]]; then
+      printf 'Exec=%s/gemini-ui\n' "$BIN_DIR"
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$ROOT_DIR/assets/gemini-ui.desktop"
+} > "$APP_DIR/gemini-ui.desktop"
 chmod 644 "$APP_DIR/gemini-ui.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -95,8 +103,14 @@ elif [[ "$INSTALL_SERVICE" == "auto" ]]; then
 fi
 
 if [[ "$SHOULD_INSTALL_SERVICE" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+  WAS_ACTIVE=0
+  if systemctl --user is-active --quiet gemini-remote.service; then
+    WAS_ACTIVE=1
+  fi
   "$BIN_DIR/gemini-remote" service install
-  systemctl --user restart gemini-remote.service || true
+  if [[ "$WAS_ACTIVE" -eq 1 ]]; then
+    systemctl --user restart gemini-remote.service || true
+  fi
 else
   echo "  Skipped systemd service auto-start (run 'gemini-remote login' and 'gemini-remote service install' after setup)."
 fi

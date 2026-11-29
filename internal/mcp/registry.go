@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/config"
@@ -29,6 +30,13 @@ type BundledServer struct {
 	ToolDeclarations []proto.FunctionDecl
 }
 
+type stdioSessionFlight struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	sess   *mcpStdioSession
+	err    error
+}
+
 // Registry는 내장(git, obsidian) 및 외부 stdio MCP 서버를 관리하고 호출을 중계한다.
 type Registry struct {
 	mu            sync.RWMutex
@@ -37,6 +45,8 @@ type Registry struct {
 	reqSeq        atomic.Int64
 	stdioMu       sync.Mutex
 	stdioSessions map[string]*mcpStdioSession
+	stdioStarting map[string]*stdioSessionFlight
+	closeGen      uint64
 }
 
 func NewRegistry(cfg *config.Config) *Registry {
@@ -44,17 +54,28 @@ func NewRegistry(cfg *config.Config) *Registry {
 		cfg:           cfg,
 		servers:       make(map[string]*BundledServer),
 		stdioSessions: make(map[string]*mcpStdioSession),
+		stdioStarting: make(map[string]*stdioSessionFlight),
 	}
 	r.reload()
 	return r
 }
 
-// Close는 열린 외부 stdio MCP 세션을 모두 종료한다.
+// Close는 열린 외부 stdio MCP 세션과 진행 중인 세션 초기화를 모두 종료한다.
 func (r *Registry) Close() {
 	r.stdioMu.Lock()
+	r.closeGen++
 	sessions := r.stdioSessions
 	r.stdioSessions = make(map[string]*mcpStdioSession)
+	flights := make([]*stdioSessionFlight, 0, len(r.stdioStarting))
+	for _, fl := range r.stdioStarting {
+		flights = append(flights, fl)
+	}
 	r.stdioMu.Unlock()
+	for _, fl := range flights {
+		if fl.cancel != nil {
+			fl.cancel()
+		}
+	}
 	for _, sess := range sessions {
 		sess.close()
 	}
@@ -136,6 +157,64 @@ func (r *Registry) ListServersJSON() map[string]any {
 	return map[string]any{"mcp_servers": items}
 }
 
+const (
+	maxGitOutputBytes          = 512 * 1024
+	maxGitLogCount             = 200
+	maxObsidianSearchFileBytes = 2 * 1024 * 1024
+)
+
+type cappedOutputBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	maxBytes  int
+	truncated bool
+}
+
+func (b *cappedOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxBytes <= 0 {
+		return b.buf.Write(p)
+	}
+	rem := b.maxBytes - b.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:rem])
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *cappedOutputBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.buf.String()
+	if b.truncated {
+		return s + "\n...[output truncated]"
+	}
+	return s
+}
+
+func expandHomePath(p string) string {
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 // Execute는 내장 또는 외부 MCP 도구를 실행한다.
 func (r *Registry) Execute(ctx context.Context, serverID, toolName string, args map[string]any) (map[string]any, error) {
 	if serverID == "" {
@@ -157,38 +236,88 @@ func (r *Registry) Execute(ctx context.Context, serverID, toolName string, args 
 		return r.execObsidianTool(ctx, toolName, args)
 	default:
 		for _, sc := range r.cfg.CloneMCPServers() {
-			if sc.ServerID == serverID && sc.Command != "" {
-				return r.callExternalMCP(ctx, sc, toolName, args)
+			if sc.ServerID == serverID {
+				if !sc.Enabled {
+					return nil, fmt.Errorf("비활성화된 MCP 서버는 실행할 수 없습니다: %s", serverID)
+				}
+				if sc.Command != "" {
+					return r.callExternalMCP(ctx, sc, toolName, args)
+				}
 			}
 		}
 		return nil, fmt.Errorf("알 수 없는 MCP 서버 또는 도구: server=%q tool=%q", serverID, toolName)
 	}
 }
 
-func (r *Registry) defaultRepoPath(args map[string]any) string {
+func (r *Registry) resolveGitRepoPath(args map[string]any) (string, error) {
+	folders := r.cfg.CloneConnectedFolders()
+	if len(folders) == 0 {
+		return "", fmt.Errorf("연결된 폴더(ConnectedFolders)가 설정되지 않아 git 도구를 실행할 수 없습니다")
+	}
+	repo := ""
 	for _, k := range []string{"repo_path", "repository", "path", "working_directory"} {
 		if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
-			return v
+			repo = strings.TrimSpace(v)
+			break
 		}
 	}
-	if first := r.cfg.FirstConnectedFolder(); first != "" {
-		return first
+	if repo == "" {
+		repo = folders[0]
 	}
-	wd, _ := os.Getwd()
-	return wd
+	if strings.IndexByte(repo, 0) != -1 {
+		return "", fmt.Errorf("유효하지 않은 repo_path입니다")
+	}
+	absRepo, err := filepath.Abs(expandHomePath(repo))
+	if err != nil {
+		return "", fmt.Errorf("repo_path 정규화 실패: %w", err)
+	}
+	allowed := false
+	for _, folder := range folders {
+		if strings.TrimSpace(folder) == "" {
+			continue
+		}
+		if isWithinRoot(expandHomePath(folder), absRepo) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return "", fmt.Errorf("연결된 폴더 밖의 Git 저장소는 접근할 수 없습니다: %s", repo)
+	}
+	if resolved, err := filepath.EvalSymlinks(absRepo); err == nil {
+		return resolved, nil
+	}
+	return absRepo, nil
+}
+
+func validateGitRefArg(name, val string) (string, error) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s 파라미터가 필요합니다", name)
+	}
+	if strings.IndexByte(val, 0) != -1 || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(val, "-") {
+		return "", fmt.Errorf("%s 파라미터에 옵션(-)은 허용되지 않습니다: %q", name, val)
+	}
+	return trimmed, nil
 }
 
 func (r *Registry) execGitTool(ctx context.Context, toolName string, args map[string]any) (map[string]any, error) {
-	repo := r.defaultRepoPath(args)
+	repo, err := r.resolveGitRepoPath(args)
+	if err != nil {
+		return nil, err
+	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
 	runGit := func(gitArgs ...string) (map[string]any, error) {
 		cmd := exec.CommandContext(cctx, "git", append([]string{"-C", repo}, gitArgs...)...)
-		out, err := cmd.CombinedOutput()
+		outBuf := &cappedOutputBuffer{maxBytes: maxGitOutputBytes}
+		cmd.Stdout = outBuf
+		cmd.Stderr = outBuf
+		err := cmd.Run()
 		res := map[string]any{
 			"repository": repo,
-			"output":     string(out),
+			"output":     outBuf.String(),
 		}
 		if err != nil {
 			res["error"] = err.Error()
@@ -204,30 +333,53 @@ func (r *Registry) execGitTool(ctx context.Context, toolName string, args map[st
 		if staged {
 			return runGit("diff", "--staged")
 		}
-		if target, ok := args["target"].(string); ok && target != "" {
-			return runGit("diff", target)
+		if target, ok := args["target"].(string); ok && strings.TrimSpace(target) != "" {
+			cleanTarget, err := validateGitRefArg("target", target)
+			if err != nil {
+				return nil, err
+			}
+			return runGit("diff", cleanTarget)
 		}
 		return runGit("diff")
 	case "git_log":
-		limit := "15"
-		if n, ok := args["max_count"].(float64); ok && n > 0 {
-			limit = fmt.Sprintf("%d", int(n))
+		limit := 15
+		switch n := args["max_count"].(type) {
+		case float64:
+			if n > 0 {
+				limit = int(n)
+			}
+		case int:
+			if n > 0 {
+				limit = n
+			}
+		case int64:
+			if n > 0 {
+				limit = int(n)
+			}
 		}
-		return runGit("log", "-n", limit, "--oneline", "--decorate")
+		if limit > maxGitLogCount {
+			limit = maxGitLogCount
+		}
+		return runGit("log", "-n", fmt.Sprintf("%d", limit), "--oneline", "--decorate")
 	case "git_show":
 		rev := "HEAD"
-		if v, ok := args["revision"].(string); ok && v != "" {
-			rev = v
+		if v, ok := args["revision"].(string); ok && strings.TrimSpace(v) != "" {
+			cleanRev, err := validateGitRefArg("revision", v)
+			if err != nil {
+				return nil, err
+			}
+			rev = cleanRev
 		}
 		return runGit("show", rev)
 	case "git_branch":
 		return runGit("branch", "-a")
 	case "git_checkout":
 		branch, _ := args["branch"].(string)
-		if branch == "" {
-			return nil, fmt.Errorf("branch 파라미터가 필요합니다")
+		cleanBranch, err := validateGitRefArg("branch", branch)
+		if err != nil {
+			return nil, err
 		}
-		return runGit("checkout", branch)
+		return runGit("checkout", cleanBranch)
 	case "git_commit":
 		msg, _ := args["message"].(string)
 		if msg == "" {
@@ -266,20 +418,36 @@ func isWithinRoot(root, candidate string) bool {
 	if resolved, err := filepath.EvalSymlinks(candAbs); err == nil {
 		candAbs = resolved
 	} else {
-		// 아직 존재하지 않는 파일(쓰기 대상)은 가장 가까운 기존 상위 디렉터리를 심볼릭 해석한다.
+		// 아직 존재하지 않는 파일(쓰기 대상)은 가장 가까운 기존 상위 디렉터리를 심볼릭 해석하되,
+		// 거치는 경로에 dangling symlink가 있으면 탈출 방지를 위해 즉시 거부한다.
 		cur := candAbs
 		var tail []string
+		resolvedTail := false
 		for {
+			if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return false
+			}
 			parent := filepath.Dir(cur)
 			if parent == cur {
-				break
+				return false
 			}
 			tail = append([]string{filepath.Base(cur)}, tail...)
 			cur = parent
 			if resolvedParent, rerr := filepath.EvalSymlinks(cur); rerr == nil {
-				candAbs = filepath.Join(append([]string{resolvedParent}, tail...)...)
+				check := resolvedParent
+				for _, seg := range tail {
+					check = filepath.Join(check, seg)
+					if fi, lerr := os.Lstat(check); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+						return false
+					}
+				}
+				candAbs = check
+				resolvedTail = true
 				break
 			}
+		}
+		if !resolvedTail {
+			return false
 		}
 	}
 	rel, err := filepath.Rel(rootAbs, candAbs)
@@ -390,12 +558,24 @@ func (r *Registry) execObsidianTool(_ context.Context, toolName string, args map
 			if err != nil {
 				return nil
 			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
 			if d.IsDir() && (strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules") {
 				return filepath.SkipDir
 			}
 			if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
-				data, err := os.ReadFile(path)
-				if err == nil && strings.Contains(strings.ToLower(string(data)), qLower) {
+				info, ierr := d.Info()
+				if ierr != nil || !info.Mode().IsRegular() || info.Size() > maxObsidianSearchFileBytes {
+					return nil
+				}
+				f, oerr := os.Open(path)
+				if oerr != nil {
+					return nil
+				}
+				data, rerr := io.ReadAll(io.LimitReader(f, maxObsidianSearchFileBytes+1))
+				_ = f.Close()
+				if rerr == nil && len(data) <= maxObsidianSearchFileBytes && strings.Contains(strings.ToLower(string(data)), qLower) {
 					rel, _ := filepath.Rel(vault, path)
 					matches = append(matches, map[string]any{"note_path": rel})
 				}
@@ -412,7 +592,11 @@ func (r *Registry) execObsidianTool(_ context.Context, toolName string, args map
 	}
 }
 
-const mcpStdioIdleTimeout = 2 * time.Minute
+const (
+	mcpStdioIdleTimeout    = 2 * time.Minute
+	maxMCPStdioLineBytes   = 8 << 20 // 8MB
+	mcpStdioCancelWaitTime = 500 * time.Millisecond
+)
 
 // mcpStdioSession은 외부 stdio MCP 서버 프로세스를 유지·재사용해 매 호출마다 프로세스를 재기동하는 비용을 없앤다.
 type mcpStdioSession struct {
@@ -445,6 +629,10 @@ func (s *mcpStdioSession) closeLocked() {
 		_ = s.stdin.Close()
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
+		pid := s.cmd.Process.Pid
+		if pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
 		_ = s.cmd.Process.Kill()
 		_ = s.cmd.Wait()
 	}
@@ -480,6 +668,24 @@ func (s *mcpStdioSession) sendLocked(id int64, method string, params map[string]
 	return err
 }
 
+func readLineLimited(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return nil, fmt.Errorf("외부 MCP 응답 라인이 최대 크기(%d바이트)를 초과했습니다", maxBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, nil
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return nil, err
+	}
+}
+
 func (s *mcpStdioSession) readResponseLocked(ctx context.Context, targetID int64) (map[string]any, map[string]any, error) {
 	type readRes struct {
 		result map[string]any
@@ -489,7 +695,7 @@ func (s *mcpStdioSession) readResponseLocked(ctx context.Context, targetID int64
 	ch := make(chan readRes, 1)
 	go func() {
 		for {
-			line, err := s.reader.ReadBytes('\n')
+			line, err := readLineLimited(s.reader, maxMCPStdioLineBytes)
 			if err != nil {
 				ch <- readRes{err: err}
 				return
@@ -514,9 +720,13 @@ func (s *mcpStdioSession) readResponseLocked(ctx context.Context, targetID int64
 	case res := <-ch:
 		return res.result, res.rpcErr, res.err
 	case <-ctx.Done():
-		// 블로킹된 ReadBytes 고루틴을 해제하기 위해 프로세스를 즉시 종료한다.
+		// 블로킹된 읽기 고루틴을 해제하기 위해 프로세스 그룹을 즉시 종료하되,
+		// 고아 FD를 유지한 외부 자식 때문에 영구 대기하지 않도록 짧은 타임아웃으로 탈출한다.
 		s.closeLocked()
-		<-ch
+		select {
+		case <-ch:
+		case <-time.After(mcpStdioCancelWaitTime):
+		}
 		return nil, nil, ctx.Err()
 	}
 }
@@ -647,23 +857,9 @@ func (r *Registry) evictStdioSession(serverID string, target *mcpStdioSession) {
 	r.stdioMu.Unlock()
 }
 
-func (r *Registry) getOrCreateStdioSession(ctx context.Context, sc config.MCPServerConfig) (*mcpStdioSession, error) {
-	serverKey := sc.ServerID
-	if serverKey == "" {
-		serverKey = sc.Command
-	}
-
-	r.stdioMu.Lock()
-	if r.stdioSessions == nil {
-		r.stdioSessions = make(map[string]*mcpStdioSession)
-	}
-	if existing, ok := r.stdioSessions[serverKey]; ok {
-		r.stdioMu.Unlock()
-		return existing, nil
-	}
-	r.stdioMu.Unlock()
-
+func (r *Registry) startStdioSession(ctx context.Context, serverKey string, sc config.MCPServerConfig) (*mcpStdioSession, error) {
 	cmd := exec.Command(sc.Command, sc.Args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = os.Environ()
 	for k, v := range sc.Env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
@@ -721,16 +917,84 @@ func (r *Registry) getOrCreateStdioSession(ctx context.Context, sc config.MCPSer
 	}
 	sess.resetIdleTimerLocked()
 	sess.mu.Unlock()
-
-	r.stdioMu.Lock()
-	if existing, ok := r.stdioSessions[serverKey]; ok {
-		r.stdioMu.Unlock()
-		sess.close()
-		return existing, nil
-	}
-	r.stdioSessions[serverKey] = sess
-	r.stdioMu.Unlock()
 	return sess, nil
+}
+
+func (r *Registry) getOrCreateStdioSession(ctx context.Context, sc config.MCPServerConfig) (*mcpStdioSession, error) {
+	serverKey := sc.ServerID
+	if serverKey == "" {
+		serverKey = sc.Command
+	}
+
+	for {
+		r.stdioMu.Lock()
+		if r.stdioSessions == nil {
+			r.stdioSessions = make(map[string]*mcpStdioSession)
+		}
+		if existing, ok := r.stdioSessions[serverKey]; ok {
+			r.stdioMu.Unlock()
+			return existing, nil
+		}
+		if fl, ok := r.stdioStarting[serverKey]; ok {
+			r.stdioMu.Unlock()
+			select {
+			case <-fl.done:
+				if fl.err != nil {
+					return nil, fl.err
+				}
+				if fl.sess != nil {
+					return fl.sess, nil
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if r.stdioStarting == nil {
+			r.stdioStarting = make(map[string]*stdioSessionFlight)
+		}
+		initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		startGen := r.closeGen
+		fl := &stdioSessionFlight{
+			done:   make(chan struct{}),
+			cancel: initCancel,
+		}
+		r.stdioStarting[serverKey] = fl
+		r.stdioMu.Unlock()
+
+		// 동시 첫 호출 시 프로세스 중복 기동을 막기 위해 단일 고루틴에서만 초기화한다.
+		go func() {
+			defer initCancel()
+			sess, err := r.startStdioSession(initCtx, serverKey, sc)
+			r.stdioMu.Lock()
+			if err == nil {
+				if r.closeGen != startGen {
+					delete(r.stdioStarting, serverKey)
+					r.stdioMu.Unlock()
+					sess.close()
+					fl.err = fmt.Errorf("MCP 레지스트리가 종료되었습니다")
+					close(fl.done)
+					return
+				}
+				r.stdioSessions[serverKey] = sess
+			}
+			fl.sess = sess
+			fl.err = err
+			delete(r.stdioStarting, serverKey)
+			r.stdioMu.Unlock()
+			close(fl.done)
+		}()
+
+		select {
+		case <-fl.done:
+			if fl.err != nil {
+				return nil, fl.err
+			}
+			return fl.sess, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (r *Registry) runStdioRPC(ctx context.Context, sc config.MCPServerConfig, method string, params map[string]any) (map[string]any, error) {

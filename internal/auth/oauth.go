@@ -316,19 +316,27 @@ func (m *Manager) refreshSingleflight(ctx context.Context, refreshTok string, fo
 	m.refreshing = fl
 	m.refreshMu.Unlock()
 
-	// 첫 호출자의 ctx 취소로 다른 대기 호출자까지 연쇄 실패하지 않도록 분리된 타임아웃 컨텍스트를 사용한다.
-	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-	newTok, err := m.doRefreshHTTP(reqCtx, refreshTok)
-	cancel()
+	// 첫 호출자의 ctx 취소로 다른 대기 호출자까지 연쇄 실패하지 않도록 별도 고루틴과 분리된 타임아웃 컨텍스트를 사용한다.
+	go func() {
+		defer func() {
+			m.refreshMu.Lock()
+			if m.refreshing == fl {
+				m.refreshing = nil
+			}
+			m.refreshMu.Unlock()
+			close(fl.done)
+		}()
+		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer cancel()
+		fl.token, fl.err = m.doRefreshHTTP(reqCtx, refreshTok)
+	}()
 
-	fl.token = newTok
-	fl.err = err
-	m.refreshMu.Lock()
-	m.refreshing = nil
-	m.refreshMu.Unlock()
-	close(fl.done)
-
-	return newTok, err
+	select {
+	case <-fl.done:
+		return fl.token, fl.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 func (m *Manager) doRefreshHTTP(ctx context.Context, refreshTok string) (string, error) {
@@ -367,6 +375,9 @@ func (m *Manager) doRefreshHTTP(ctx context.Context, refreshTok string) (string,
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(raw.AccessToken) == "" {
+		return "", errors.New("OAuth 토큰 갱신 응답에 access_token이 비어 있습니다")
 	}
 	if raw.ExpiresIn <= 0 {
 		raw.ExpiresIn = 3600
@@ -411,17 +422,6 @@ func (m *Manager) loadUnlocked() error {
 	}
 	m.token = &td
 	return nil
-}
-
-func (m *Manager) refreshLocked(ctx context.Context) error {
-	refreshTok := ""
-	if m.token != nil {
-		refreshTok = m.token.RefreshToken
-	}
-	m.mu.Unlock()
-	_, err := m.doRefreshHTTP(ctx, refreshTok)
-	m.mu.Lock()
-	return err
 }
 
 // LoginInteractive는 로컬 루프백 서버(127.0.0.1:<port>)와 PKCE를 사용해 브라우저 OAuth 로그인을 수행한다.
@@ -558,6 +558,9 @@ func (m *Manager) exchangeCode(ctx context.Context, code, verifier, redirectURI 
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return err
 	}
+	if strings.TrimSpace(raw.AccessToken) == "" {
+		return errors.New("OAuth 코드 교환 응답에 access_token이 비어 있습니다")
+	}
 	if raw.ExpiresIn <= 0 {
 		raw.ExpiresIn = 3600
 	}
@@ -576,12 +579,15 @@ func (m *Manager) exchangeCode(ctx context.Context, code, verifier, redirectURI 
 
 // ImportToken은 외부에서 발급받은 Refresh Token(1//...) 또는 Access Token(ya29...)을 등록한다.
 func (m *Manager) ImportToken(ctx context.Context, rawToken string) error {
+	if strings.HasPrefix(rawToken, "1//") {
+		m.mu.Lock()
+		m.token = &TokenData{RefreshToken: rawToken}
+		m.mu.Unlock()
+		_, err := m.refreshSingleflight(ctx, rawToken, true)
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if strings.HasPrefix(rawToken, "1//") {
-		m.token = &TokenData{RefreshToken: rawToken}
-		return m.refreshLocked(ctx)
-	}
 	m.token = &TokenData{
 		AccessToken: rawToken,
 		TokenType:   "Bearer",

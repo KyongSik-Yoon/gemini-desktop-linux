@@ -109,8 +109,11 @@ var (
 		1:  true, // repeated ModelResponse
 		2:  true, // ResponseIdentifiers
 		4:  true, // TitleUpdate
+		6:  true, // status_update_response (StatusUpdateResponse)
 		9:  true, // is_message_tree_completed
+		25: true, // bard_mode_id
 		30: true, // model_attribution_name
+		34: true, // remote_device_target (SavedRemoteDeviceTarget)
 	}
 	knownClientSyncActionFields = map[uint32]bool{
 		1:  true, // RefreshConversation

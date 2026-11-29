@@ -13,7 +13,7 @@ var (
 	elicitationsGroupRe     = regexp.MustCompile(`(?s)<ElicitationsGroup\b([^>]*)>(.*?)</ElicitationsGroup>`)
 	elicitationItemRe       = regexp.MustCompile(`(?s)<Elicitation\b([^>]*?)/>`)
 	xmlAttrRe               = regexp.MustCompile(`([A-Za-z0-9_:-]+)\s*=\s*"([^"]*)"`)
-	incompleteInteractiveRe = regexp.MustCompile(`(?m)(?:^|\n)[ \t]*<ElicitationsGroup(?:\s+[^>]*)?>\s*(?:<[\s\S]*)?$|(?s)<(?:FollowUp|ElicitationsGroup|Elicitation)\b[^>]*$`)
+	incompleteInteractiveRe = regexp.MustCompile(`(?m)(?:^|\n)[ \t]*<ElicitationsGroup(?:\s+[^>]*)?>\s*(?:<[\s\S]*)?$|(?s)<(?:FollowUp|ElicitationsGroup|Elicitation)\b[^<>]*$`)
 )
 
 // RobinService 대화 클라이언트 열거형 상수
@@ -566,112 +566,124 @@ func parseXMLAttrs(raw string) map[string]string {
 }
 
 // markdownCodeRanges는 마크다운 펜스 코드 블록(```/~~~)과 인라인 코드 스팬(`...`)의
-// 바이트 범위 [start, end) 목록을 반환한다.
+// 바이트 범위 [start, end) 목록을 선형 시간 O(N)으로 반환한다.
+// CommonMark 블록 우선 규칙에 따라 펜스 블록을 먼저 확정한 뒤 비-펜스 구간에서 인라인 스팬을 스캔한다.
 func markdownCodeRanges(s string) [][2]int {
-	var ranges [][2]int
 	n := len(s)
-	i := 0
-	lineStart := true
+	if n == 0 {
+		return nil
+	}
 
+	// 1단계: 펜스 코드 블록(```/~~~) 범위 수집 O(N)
+	var fences [][2]int
+	i := 0
 	for i < n {
-		if lineStart {
-			// 들여쓰기 공백(최대 3칸) 뒤 펜스 코드 블록 시작 확인
-			ws := i
-			for ws < n && ws-i < 3 && s[ws] == ' ' {
-				ws++
-			}
-			if ws+2 < n && (s[ws] == '`' || s[ws] == '~') {
-				ch := s[ws]
-				j := ws
-				for j < n && s[j] == ch {
-					j++
-				}
-				fenceLen := j - ws
-				if fenceLen >= 3 {
-					// 여는 펜스 줄 끝까지 이동 (백틱 펜스의 info string에 백틱이 있으면 인라인 코드로 간주)
-					nl := strings.IndexByte(s[j:], '\n')
-					infoEnd := n
-					if nl >= 0 {
-						infoEnd = j + nl
-					}
-					if ch != '`' || !strings.ContainsRune(s[j:infoEnd], '`') {
-						blockStart := i
-						pos := infoEnd
-						if pos < n {
-							pos++
-						}
-						for pos < n {
-							nextNL := strings.IndexByte(s[pos:], '\n')
-							lineEnd := n
-							if nextNL >= 0 {
-								lineEnd = pos + nextNL
-							}
-							cws := pos
-							for cws < lineEnd && cws-pos < 3 && s[cws] == ' ' {
-								cws++
-							}
-							cj := cws
-							for cj < lineEnd && s[cj] == ch {
-								cj++
-							}
-							if cj-cws >= fenceLen && strings.TrimSpace(s[cj:lineEnd]) == "" {
-								pos = lineEnd
-								if pos < n {
-									pos++
-								}
-								break
-							}
-							pos = lineEnd
-							if pos < n {
-								pos++
-							}
-						}
-						ranges = append(ranges, [2]int{blockStart, pos})
-						i = pos
-						lineStart = true
-						continue
-					}
-				}
-			}
+		nl := strings.IndexByte(s[i:], '\n')
+		lineEnd := n
+		nextPos := n
+		if nl >= 0 {
+			lineEnd = i + nl
+			nextPos = lineEnd + 1
 		}
 
-		if s[i] == '`' {
-			j := i
-			for j < n && s[j] == '`' {
+		ws := i
+		for ws < lineEnd && ws-i < 3 && s[ws] == ' ' {
+			ws++
+		}
+		if ws+2 < lineEnd && (s[ws] == '`' || s[ws] == '~') {
+			ch := s[ws]
+			j := ws
+			for j < lineEnd && s[j] == ch {
 				j++
 			}
-			tickLen := j - i
-			k := j
-			found := -1
-			for k < n {
-				if s[k] == '`' {
-					m := k
-					for m < n && s[m] == '`' {
-						m++
+			fenceLen := j - ws
+			if fenceLen >= 3 && (ch != '`' || !strings.ContainsRune(s[j:lineEnd], '`')) {
+				blockStart := i
+				pos := nextPos
+				for pos < n {
+					cnl := strings.IndexByte(s[pos:], '\n')
+					cLineEnd := n
+					cNextPos := n
+					if cnl >= 0 {
+						cLineEnd = pos + cnl
+						cNextPos = cLineEnd + 1
 					}
-					if m-k == tickLen {
-						found = m
+					cws := pos
+					for cws < cLineEnd && cws-pos < 3 && s[cws] == ' ' {
+						cws++
+					}
+					cj := cws
+					for cj < cLineEnd && s[cj] == ch {
+						cj++
+					}
+					if cj-cws >= fenceLen && strings.TrimSpace(s[cj:cLineEnd]) == "" {
+						pos = cNextPos
 						break
 					}
-					k = m
-					continue
+					pos = cNextPos
 				}
-				k++
-			}
-			if found > 0 {
-				ranges = append(ranges, [2]int{i, found})
-				i = found
-				lineStart = false
+				fences = append(fences, [2]int{blockStart, pos})
+				i = pos
 				continue
 			}
-			i = j
-			lineStart = false
-			continue
 		}
-
-		lineStart = s[i] == '\n'
-		i++
+		i = nextPos
 	}
+
+	// 2단계: 비-펜스 구간별 인라인 코드 스팬(`...`)을 길이별 백틱 런 인덱스로 O(N) 수집
+	var ranges [][2]int
+	scanInlineSegment := func(segStart, segEnd int) {
+		if segStart >= segEnd || !strings.ContainsRune(s[segStart:segEnd], '`') {
+			return
+		}
+		runsByLen := make(map[int][][2]int)
+		runCursor := make(map[int]int)
+		for p := segStart; p < segEnd; {
+			if s[p] != '`' {
+				p++
+				continue
+			}
+			q := p
+			for q < segEnd && s[q] == '`' {
+				q++
+			}
+			runsByLen[q-p] = append(runsByLen[q-p], [2]int{p, q})
+			p = q
+		}
+		for p := segStart; p < segEnd; {
+			if s[p] != '`' {
+				p++
+				continue
+			}
+			q := p
+			for q < segEnd && s[q] == '`' {
+				q++
+			}
+			tickLen := q - p
+			runs := runsByLen[tickLen]
+			cur := runCursor[tickLen]
+			for cur < len(runs) && runs[cur][0] < q {
+				cur++
+			}
+			if cur < len(runs) {
+				found := runs[cur][1]
+				runCursor[tickLen] = cur + 1
+				ranges = append(ranges, [2]int{p, found})
+				p = found
+				continue
+			}
+			runCursor[tickLen] = cur
+			p = q
+		}
+	}
+
+	cursor := 0
+	for _, f := range fences {
+		scanInlineSegment(cursor, f[0])
+		ranges = append(ranges, f)
+		cursor = f[1]
+	}
+	scanInlineSegment(cursor, n)
 	return ranges
 }
 
@@ -687,13 +699,25 @@ func overlapsAnyRange(start, end int, ranges [][2]int) bool {
 	return false
 }
 
-func replaceOutsideCode(s string, re *regexp.Regexp, fn func(match string, submatches []string) string) string {
+// replaceOutsideCodeWithRanges는 미리 계산된 codeRanges 바깥의 정규식 매치만 치환하고,
+// 치환된 길이 변화에 맞게 오프셋을 이동한 새 codeRanges를 함께 반환한다.
+func replaceOutsideCodeWithRanges(
+	s string,
+	codeRanges [][2]int,
+	re *regexp.Regexp,
+	fn func(match string, submatches []string) string,
+) (string, [][2]int) {
 	idxs := re.FindAllStringSubmatchIndex(s, -1)
 	if len(idxs) == 0 {
-		return s
+		return s, codeRanges
 	}
-	codeRanges := markdownCodeRanges(s)
 	var out strings.Builder
+	var nextRanges [][2]int
+	if len(codeRanges) > 0 {
+		nextRanges = make([][2]int, 0, len(codeRanges))
+	}
+	rangeIdx := 0
+	offsetDelta := 0
 	last := 0
 	replaced := false
 	for _, idx := range idxs {
@@ -701,22 +725,34 @@ func replaceOutsideCode(s string, re *regexp.Regexp, fn func(match string, subma
 		if overlapsAnyRange(start, end, codeRanges) {
 			continue
 		}
+		for rangeIdx < len(codeRanges) && codeRanges[rangeIdx][1] <= start {
+			r := codeRanges[rangeIdx]
+			nextRanges = append(nextRanges, [2]int{r[0] + offsetDelta, r[1] + offsetDelta})
+			rangeIdx++
+		}
 		subs := make([]string, len(idx)/2)
 		for g := 0; g < len(idx); g += 2 {
 			if idx[g] >= 0 && idx[g+1] >= 0 {
 				subs[g/2] = s[idx[g]:idx[g+1]]
 			}
 		}
+		rep := fn(s[start:end], subs)
 		out.WriteString(s[last:start])
-		out.WriteString(fn(s[start:end], subs))
+		out.WriteString(rep)
+		offsetDelta += len(rep) - (end - start)
 		last = end
 		replaced = true
 	}
 	if !replaced {
-		return s
+		return s, codeRanges
+	}
+	for rangeIdx < len(codeRanges) {
+		r := codeRanges[rangeIdx]
+		nextRanges = append(nextRanges, [2]int{r[0] + offsetDelta, r[1] + offsetDelta})
+		rangeIdx++
 	}
 	out.WriteString(s[last:])
-	return out.String()
+	return out.String(), nextRanges
 }
 
 // extractInteractiveSuggestions는 DisplayText(f2)에 포함된 <FollowUp> 및 <ElicitationsGroup>
@@ -736,7 +772,9 @@ func extractInteractiveSuggestionsWithMode(raw string, allowIncompleteTail bool)
 	var elicitations *ElicitationsGroup
 	hadTag := false
 
-	cleaned := replaceOutsideCode(raw, followUpTagRe, func(_ string, sub []string) string {
+	codeRanges := markdownCodeRanges(raw)
+
+	cleaned, codeRanges := replaceOutsideCodeWithRanges(raw, codeRanges, followUpTagRe, func(_ string, sub []string) string {
 		hadTag = true
 		if len(sub) >= 2 && followUp == nil {
 			attrs := parseXMLAttrs(sub[1])
@@ -752,7 +790,7 @@ func extractInteractiveSuggestionsWithMode(raw string, allowIncompleteTail bool)
 		return ""
 	})
 
-	cleaned = replaceOutsideCode(cleaned, elicitationsGroupRe, func(_ string, sub []string) string {
+	cleaned, codeRanges = replaceOutsideCodeWithRanges(cleaned, codeRanges, elicitationsGroupRe, func(_ string, sub []string) string {
 		hadTag = true
 		if len(sub) >= 3 {
 			attrs := parseXMLAttrs(sub[1])
@@ -779,13 +817,19 @@ func extractInteractiveSuggestionsWithMode(raw string, allowIncompleteTail bool)
 		return ""
 	})
 
-	// 스트리밍 도중(미완성 응답) 코드 영역 바깥 꼬리에 닫히지 않은 XML 태그가 노출되지 않도록 마스킹한다.
+	// 스트리밍 도중(미완성 응답) 마지막 코드 영역 바깥 꼬리에 닫히지 않은 XML 태그가 노출되지 않도록 마스킹한다.
 	if allowIncompleteTail {
-		if loc := incompleteInteractiveRe.FindStringIndex(cleaned); loc != nil {
-			codeRanges := markdownCodeRanges(cleaned)
-			if !overlapsAnyRange(loc[0], loc[1], codeRanges) {
-				hadTag = true
-				cleaned = cleaned[:loc[0]]
+		tailStart := 0
+		if len(codeRanges) > 0 {
+			tailStart = codeRanges[len(codeRanges)-1][1]
+		}
+		if tailStart < len(cleaned) {
+			if loc := incompleteInteractiveRe.FindStringIndex(cleaned[tailStart:]); loc != nil {
+				cut := tailStart + loc[0]
+				if !overlapsAnyRange(cut, tailStart+loc[1], codeRanges) {
+					hadTag = true
+					cleaned = cleaned[:cut]
+				}
 			}
 		}
 	}

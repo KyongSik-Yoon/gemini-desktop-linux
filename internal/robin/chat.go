@@ -214,7 +214,7 @@ func (c *Client) ListAllConversations(ctx context.Context, pageSize int32) (*pro
 	}()
 	wg.Wait()
 
-	if normalRes == nil && pinnedRes == nil && agentRes == nil {
+	if normalErr != nil {
 		return nil, normalErr
 	}
 
@@ -345,7 +345,7 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 		return nil, fmt.Errorf("질문 내용이 비어 있습니다")
 	}
 	if params.Locale == "" {
-		params.Locale = c.cfg.Locale
+		params.Locale = c.locale()
 	}
 
 	token, err := c.authMgr.AccessToken(ctx)
@@ -426,6 +426,9 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 			wg.Wait()
 			if firstUpErr != nil {
 				return nil, firstUpErr
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			params.Attachments = append(params.Attachments, uploaded...)
 		}

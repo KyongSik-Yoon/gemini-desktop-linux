@@ -3,6 +3,7 @@ package localapi
 import (
 	"container/list"
 	"context"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -61,8 +62,10 @@ func (g *singleflightGroup[T]) Do(ctx context.Context, key string, fn func(conte
 }
 
 // ttlCache는 단일 원격 조회 결과에 짧은 TTL과 singleflight 병합(취소 비전염)을 제공한다.
+// 세대 카운터(gen)로 Invalidate() 이후 구세대 in-flight 응답의 캐시 재오염을 차단한다.
 type ttlCache[T any] struct {
 	mu       sync.Mutex
+	gen      uint64
 	val      T
 	hasVal   bool
 	cachedAt time.Time
@@ -76,15 +79,18 @@ func (tc *ttlCache[T]) GetOrDo(ctx context.Context, ttl time.Duration, fn func(c
 		tc.mu.Unlock()
 		return v, nil
 	}
+	startGen := tc.gen
 	tc.mu.Unlock()
 
-	return tc.sf.Do(ctx, "singleton", func(runCtx context.Context) (T, error) {
+	return tc.sf.Do(ctx, strconv.FormatUint(startGen, 10), func(runCtx context.Context) (T, error) {
 		v, err := fn(runCtx)
 		if err == nil {
 			tc.mu.Lock()
-			tc.val = v
-			tc.hasVal = true
-			tc.cachedAt = time.Now()
+			if tc.gen == startGen {
+				tc.val = v
+				tc.hasVal = true
+				tc.cachedAt = time.Now()
+			}
 			tc.mu.Unlock()
 		}
 		return v, err
@@ -93,6 +99,7 @@ func (tc *ttlCache[T]) GetOrDo(ctx context.Context, ttl time.Duration, fn func(c
 
 func (tc *ttlCache[T]) Invalidate() {
 	tc.mu.Lock()
+	tc.gen++
 	tc.hasVal = false
 	tc.cachedAt = time.Time{}
 	tc.mu.Unlock()

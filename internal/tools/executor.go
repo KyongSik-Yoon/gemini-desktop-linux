@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -45,9 +46,13 @@ type CallResponse struct {
 }
 
 const (
-	maxBgOutputBytes = 256 * 1024
-	maxTrackedProcs  = 64
-	procRetainTTL    = 10 * time.Minute
+	maxBgOutputBytes   = 256 * 1024
+	maxRunningProcs    = 16
+	maxTrackedProcs    = 64
+	procRetainTTL      = 10 * time.Minute
+	maxReadFileBytes   = 10 * 1024 * 1024 // 10MB (read_file, view_file, replace, grep)
+	maxUploadFileBytes = 50 * 1024 * 1024 // 50MB (upload_to_drive)
+	maxDriveBodyBytes  = 50 * 1024 * 1024 // 50MB (download_from_drive, export_from_drive)
 )
 
 // cappedBuffer는 자식 프로세스 stdout/stderr 쓰기와 동시 읽기를 보호하고 최대 바이트를 제한한다.
@@ -114,8 +119,56 @@ type Executor struct {
 	httpClient       *http.Client
 	onFoldersChanged func()
 
-	procMu sync.Mutex
-	procs  map[string]*bgProcess
+	procMu        sync.Mutex
+	procs         map[string]*bgProcess
+	startingProcs int
+}
+
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	_ = cmd.Process.Kill()
+}
+
+// Close는 실행 중인 모든 백그라운드 프로세스 그룹을 종료하고 정리한다.
+func (e *Executor) Close() {
+	e.procMu.Lock()
+	procs := make([]*bgProcess, 0, len(e.procs))
+	for _, p := range e.procs {
+		procs = append(procs, p)
+	}
+	e.procs = make(map[string]*bgProcess)
+	e.procMu.Unlock()
+
+	for _, p := range procs {
+		p.mu.Lock()
+		if !p.exited {
+			killProcessGroup(p.cmd)
+		}
+		if p.stdin != nil {
+			_ = p.stdin.Close()
+			p.stdin = nil
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (e *Executor) runningProcsLocked() int {
+	n := 0
+	for _, p := range e.procs {
+		p.mu.Lock()
+		running := !p.exited
+		p.mu.Unlock()
+		if running {
+			n++
+		}
+	}
+	return n
 }
 
 func NewExecutor(cfg *config.Config, authMgr *auth.Manager, uploader *scotty.Uploader, mcpReg *mcp.Registry) *Executor {
@@ -435,36 +488,39 @@ func (e *Executor) Declarations() []proto.FunctionDecl {
 				Properties: map[string]*proto.SchemaDef{
 					"FilePath":                  {Type: proto.TypeString, Description: "Absolute path to the local file to upload"},
 					"path":                      {Type: proto.TypeString, Description: "Absolute path to the local file to upload"},
+					"ParentFolderId":            {Type: proto.TypeString, Description: "Optional Google Drive destination folder ID"},
 					"FolderId":                  {Type: proto.TypeString, Description: "Optional Google Drive destination folder ID"},
 					"FileName":                  {Type: proto.TypeString, Description: "Optional file name in Google Drive"},
-					"ConvertToWorkspaceFormat":  {Type: proto.TypeBoolean, Description: "Whether to convert to Google Docs/Sheets/Slides format"},
+					"ConvertToWorkspaceFormat":  {Type: proto.TypeBoolean, Description: "Whether to convert Office/tabular files to native Google Docs/Sheets/Slides format"},
 					"IgnoreSharedFolderWarning": {Type: proto.TypeBoolean, Description: "Whether to ignore shared folder warnings"},
 				},
 			},
 		},
 		{
 			Name:        "download_from_drive",
-			Description: "Download a file from Google Drive to the local filesystem.",
+			Description: "Download a file from Google Drive to the local filesystem (defaults to a temporary directory if DestinationPath is omitted).",
 			Parameters: &proto.SchemaDef{
 				Type:     proto.TypeObject,
-				Required: []string{"FileId", "AbsolutePath"},
+				Required: []string{"FileId"},
 				Properties: map[string]*proto.SchemaDef{
 					"FileId":              {Type: proto.TypeString, Description: "Google Drive file ID"},
-					"AbsolutePath":        {Type: proto.TypeString, Description: "Destination local file path"},
+					"DestinationPath":     {Type: proto.TypeString, Description: "Optional destination local file path (defaults to temp dir)"},
+					"AbsolutePath":        {Type: proto.TypeString, Description: "Optional destination local file path"},
 					"IgnoreBackupFailure": {Type: proto.TypeBoolean, Description: "Ignore backup failure"},
 				},
 			},
 		},
 		{
 			Name:        "export_from_drive",
-			Description: "Export a Google Workspace document from Google Drive to a local file.",
+			Description: "Export a Google Workspace document from Google Drive to a local file (defaults to application/pdf and a temporary directory if omitted).",
 			Parameters: &proto.SchemaDef{
 				Type:     proto.TypeObject,
-				Required: []string{"FileId", "AbsolutePath", "MimeType"},
+				Required: []string{"FileId"},
 				Properties: map[string]*proto.SchemaDef{
-					"FileId":       {Type: proto.TypeString, Description: "Google Drive file ID"},
-					"AbsolutePath": {Type: proto.TypeString, Description: "Destination local file path"},
-					"MimeType":     {Type: proto.TypeString, Description: "Target export MIME type (e.g. application/pdf)"},
+					"FileId":          {Type: proto.TypeString, Description: "Google Drive file ID"},
+					"DestinationPath": {Type: proto.TypeString, Description: "Optional destination local file path (defaults to temp dir)"},
+					"AbsolutePath":    {Type: proto.TypeString, Description: "Optional destination local file path"},
+					"MimeType":        {Type: proto.TypeString, Description: "Target export MIME type (default application/pdf)"},
 				},
 			},
 		},
@@ -563,6 +619,9 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 		r, err := e.toolExportFromDrive(ctx, args)
 		return r, nil, "", err
 	default:
+		if cua.IsGranularTool(name) {
+			return e.toolGranularCUA(ctx, name, args, skipPostScreenshot)
+		}
 		// MCP 도구 직접 호출 라우팅 (git_*, obsidian_*, <server>__<tool>)
 		r, err := e.mcpReg.Execute(ctx, "", name, args)
 		return r, nil, "", err
@@ -595,10 +654,23 @@ func (e *Executor) toolRunCommand(ctx context.Context, args map[string]any) (map
 		timeoutMs = 300000
 	}
 
+	e.procMu.Lock()
+	e.pruneExitedProcsLocked()
+	if e.runningProcsLocked()+e.startingProcs >= maxRunningProcs {
+		e.procMu.Unlock()
+		return nil, fmt.Errorf("동시 실행 중인 백그라운드 명령이 최대 상한(%d개)에 도달했습니다", maxRunningProcs)
+	}
+	e.startingProcs++
+	e.procMu.Unlock()
+
 	cmd := exec.Command("bash", "-c", cmdStr)
 	cmd.Dir = wd
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		e.procMu.Lock()
+		e.startingProcs--
+		e.procMu.Unlock()
 		return nil, err
 	}
 
@@ -614,11 +686,15 @@ func (e *Executor) toolRunCommand(ctx context.Context, args map[string]any) (map
 	cmd.Stderr = proc.stderr
 
 	if err := cmd.Start(); err != nil {
+		e.procMu.Lock()
+		e.startingProcs--
+		e.procMu.Unlock()
 		_ = stdin.Close()
 		return nil, err
 	}
 
 	e.procMu.Lock()
+	e.startingProcs--
 	e.pruneExitedProcsLocked()
 	e.procs[proc.id] = proc
 	e.procMu.Unlock()
@@ -659,8 +735,8 @@ func (e *Executor) toolRunCommand(ctx context.Context, args map[string]any) (map
 		}, nil
 	case <-ctx.Done():
 		proc.mu.Lock()
-		if !proc.exited && proc.cmd.Process != nil {
-			_ = proc.cmd.Process.Kill()
+		if !proc.exited {
+			killProcessGroup(proc.cmd)
 		}
 		proc.mu.Unlock()
 		return nil, ctx.Err()
@@ -733,15 +809,21 @@ func (e *Executor) toolSendCommandInput(ctx context.Context, args map[string]any
 		return nil, fmt.Errorf("command_id=%q를 찾을 수 없습니다", id)
 	}
 
+	var stdin io.WriteCloser
 	proc.mu.Lock()
 	if terminate {
-		if !proc.exited && proc.cmd.Process != nil {
-			_ = proc.cmd.Process.Kill()
+		if !proc.exited {
+			killProcessGroup(proc.cmd)
 		}
-	} else if input != "" && !proc.exited && proc.stdin != nil {
-		_, _ = io.WriteString(proc.stdin, input)
+	} else if input != "" && !proc.exited {
+		stdin = proc.stdin
 	}
 	proc.mu.Unlock()
+
+	if stdin != nil {
+		// 파이프 버퍼 포화 시 proc.mu를 점유한 채 데드락되지 않도록 락 밖에서 stdin에 기록한다.
+		_, _ = io.WriteString(stdin, input)
+	}
 
 	if waitMs > 0 {
 		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
@@ -765,9 +847,16 @@ func (e *Executor) toolRunPython(ctx context.Context, args map[string]any) (map[
 
 	cmd := exec.CommandContext(cctx, "python3", "-c", code)
 	cmd.Dir = wd
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+	stdout := newCappedBuffer(maxBgOutputBytes)
+	stderr := newCappedBuffer(maxBgOutputBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	exitCode := 0
 	if err != nil {
@@ -784,9 +873,200 @@ func (e *Executor) toolRunPython(ctx context.Context, args map[string]any) (map[
 	}, nil
 }
 
+func isPathWithin(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+// resolvePathSafely는 경로를 절대경로화하고 EvalSymlinks로 정규화한다.
+// 대상이 아직 존재하지 않으면 가장 가까운 기존 상위 디렉터리를 해석하되,
+// 거치는 경로 중 심볼릭 링크(dangling symlink 포함)가 있으면 거부한다.
+func resolvePathSafely(rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.IndexByte(trimmed, 0) != -1 {
+		return "", fmt.Errorf("유효하지 않은 경로입니다")
+	}
+	absPath, err := filepath.Abs(expandHome(trimmed))
+	if err != nil {
+		return "", fmt.Errorf("경로 정규화 실패: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved, nil
+	}
+
+	cur := absPath
+	var tail []string
+	for {
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("존재하지 않는 대상을 가리키는 심볼릭 링크는 허용되지 않습니다: %s", rawPath)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("상위 경로를 해석할 수 없습니다: %s", rawPath)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolvedParent, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+			check := resolvedParent
+			for _, seg := range tail {
+				check = filepath.Join(check, seg)
+				if fi, lerr := os.Lstat(check); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+					return "", fmt.Errorf("심볼릭 링크를 통한 경로 접근은 허용되지 않습니다: %s", rawPath)
+				}
+			}
+			return check, nil
+		}
+	}
+}
+
+func resolvePathBestEffort(p string) string {
+	abs, err := filepath.Abs(expandHome(p))
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolvedParent, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(append([]string{resolvedParent}, tail...)...)
+		}
+	}
+}
+
+func sensitivePathDenylist() []string {
+	var list []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		list = append(list,
+			filepath.Join(home, ".ssh"),
+			filepath.Join(home, ".gnupg"),
+			filepath.Join(home, ".aws"),
+			filepath.Join(home, ".config", "gemini-remote"),
+		)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		list = append(list, filepath.Join(xdg, "gemini-remote"))
+	}
+	return list
+}
+
+func isSensitivePath(rawAbs, resolved string) bool {
+	for _, rawDeny := range sensitivePathDenylist() {
+		denyAbs, err := filepath.Abs(rawDeny)
+		if err == nil {
+			if isPathWithin(denyAbs, rawAbs) || isPathWithin(denyAbs, resolved) {
+				return true
+			}
+		}
+		denyResolved := resolvePathBestEffort(rawDeny)
+		if isPathWithin(denyResolved, rawAbs) || isPathWithin(denyResolved, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func isForbiddenSystemFolder(p string) bool {
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return true
+	}
+	for _, sysRoot := range []string{"/etc", "/usr", "/var", "/bin", "/sbin", "/proc", "/sys", "/dev"} {
+		if isPathWithin(sysRoot, clean) {
+			return true
+		}
+	}
+	return false
+}
+
+// validatePathInWorkspace는 요청 경로가 민감 경로가 아니며 ConnectedFolders 중 하나 내부인지 검증한다.
+func (e *Executor) validatePathInWorkspace(rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.IndexByte(trimmed, 0) != -1 {
+		return "", fmt.Errorf("유효하지 않은 경로입니다")
+	}
+	rawAbs, err := filepath.Abs(expandHome(trimmed))
+	if err != nil {
+		return "", fmt.Errorf("경로 정규화 실패: %w", err)
+	}
+	resolved, err := resolvePathSafely(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if isSensitivePath(rawAbs, resolved) {
+		return "", fmt.Errorf("보안상 민감한 경로에는 접근할 수 없습니다: %s", rawPath)
+	}
+	folders := e.cfg.CloneConnectedFolders()
+	if len(folders) == 0 {
+		return "", fmt.Errorf("연결된 폴더(ConnectedFolders)가 설정되지 않아 파일에 접근할 수 없습니다")
+	}
+	for _, folder := range folders {
+		if strings.TrimSpace(folder) == "" {
+			continue
+		}
+		rootResolved := resolvePathBestEffort(folder)
+		if isPathWithin(rootResolved, resolved) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("연결된 폴더 밖의 경로는 접근할 수 없습니다: %s", rawPath)
+}
+
+func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("일반 파일만 읽을 수 있습니다: %s", path)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("파일 크기가 허용 상한(%d바이트)을 초과했습니다: %d바이트", maxBytes, fi.Size())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("파일 크기가 허용 상한(%d바이트)을 초과했습니다", maxBytes)
+	}
+	return data, nil
+}
+
+func readLimitedBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("응답 본문 크기가 허용 상한(%d바이트)을 초과했습니다", maxBytes)
+	}
+	return data, nil
+}
+
 func (e *Executor) toolReadFile(args map[string]any) (map[string]any, error) {
-	p := expandHome(strArg(args, "path", "AbsolutePath"))
-	data, err := os.ReadFile(p)
+	p, err := e.validatePathInWorkspace(strArg(args, "path", "AbsolutePath"))
+	if err != nil {
+		return nil, err
+	}
+	data, err := readRegularFileLimited(p, maxReadFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -842,8 +1122,11 @@ func isMultimodalBinary(mimeType, fileName string, data []byte) bool {
 }
 
 func (e *Executor) toolViewFile(ctx context.Context, args map[string]any) (map[string]any, []scotty.BlobAttachment, string, error) {
-	p := expandHome(strArg(args, "path", "AbsolutePath"))
-	data, err := os.ReadFile(p)
+	p, err := e.validatePathInWorkspace(strArg(args, "path", "AbsolutePath"))
+	if err != nil {
+		return nil, nil, "", err
+	}
+	data, err := readRegularFileLimited(p, maxReadFileBytes)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -873,7 +1156,10 @@ func (e *Executor) toolViewFile(ctx context.Context, args map[string]any) (map[s
 }
 
 func (e *Executor) toolWriteFile(args map[string]any) (map[string]any, error) {
-	p := expandHome(strArg(args, "path", "TargetFile", "AbsolutePath"))
+	p, err := e.validatePathInWorkspace(strArg(args, "path", "TargetFile", "AbsolutePath"))
+	if err != nil {
+		return nil, err
+	}
 	content := strArg(args, "content", "Content")
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
@@ -898,13 +1184,16 @@ func existingFilePerm(p string) os.FileMode {
 }
 
 func (e *Executor) toolReplaceFileContent(args map[string]any) (map[string]any, error) {
-	p := expandHome(strArg(args, "path", "TargetFile"))
+	p, err := e.validatePathInWorkspace(strArg(args, "path", "TargetFile"))
+	if err != nil {
+		return nil, err
+	}
 	oldStr := strArg(args, "old_str", "TargetContent")
 	newStr := strArg(args, "new_str", "ReplacementContent")
 	if oldStr == "" {
 		return nil, fmt.Errorf("old_str가 비어 있어 치환할 수 없습니다")
 	}
-	data, err := os.ReadFile(p)
+	data, err := readRegularFileLimited(p, maxReadFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -920,12 +1209,15 @@ func (e *Executor) toolReplaceFileContent(args map[string]any) (map[string]any, 
 }
 
 func (e *Executor) toolMultiReplaceFileContent(args map[string]any) (map[string]any, error) {
-	p := expandHome(strArg(args, "path", "TargetFile"))
+	p, err := e.validatePathInWorkspace(strArg(args, "path", "TargetFile"))
+	if err != nil {
+		return nil, err
+	}
 	chunks, _ := args["replacement_chunks"].([]any)
 	if len(chunks) == 0 {
 		chunks, _ = args["ReplacementChunks"].([]any)
 	}
-	data, err := os.ReadFile(p)
+	data, err := readRegularFileLimited(p, maxReadFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -950,32 +1242,103 @@ func (e *Executor) toolMultiReplaceFileContent(args map[string]any) (map[string]
 }
 
 func (e *Executor) toolListDirectory(args map[string]any) (map[string]any, error) {
-	p := expandHome(strArg(args, "path", "DirectoryPath"))
-	entries, err := os.ReadDir(p)
+	p, err := e.validatePathInWorkspace(strArg(args, "path", "DirectoryPath"))
 	if err != nil {
 		return nil, err
 	}
+	recursive := boolArg(args, "recursive", "Recursive")
+	maxDepth := intArg(args, 0, "max_depth", "MaxDepth")
+	if !recursive {
+		entries, err := os.ReadDir(p)
+		if err != nil {
+			return nil, err
+		}
+		var out []map[string]any
+		for _, ent := range entries {
+			info, _ := ent.Info()
+			size := int64(0)
+			if info != nil {
+				size = info.Size()
+			}
+			out = append(out, map[string]any{
+				"name":         ent.Name(),
+				"path":         filepath.Join(p, ent.Name()),
+				"is_directory": ent.IsDir(),
+				"size":         size,
+			})
+		}
+		return map[string]any{"entries": out}, nil
+	}
+
+	if maxDepth <= 0 {
+		maxDepth = 5
+	}
 	var out []map[string]any
-	for _, ent := range entries {
-		info, _ := ent.Info()
+	truncated := false
+	const maxListEntries = 500
+	walkErr := filepath.WalkDir(p, func(path string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			if path == p {
+				return werr
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(p, path)
+		if rel == "." {
+			return nil
+		}
+		depth := strings.Count(rel, string(os.PathSeparator)) + 1
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+			return filepath.SkipDir
+		}
+		if depth > maxDepth {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, _ := d.Info()
 		size := int64(0)
 		if info != nil {
 			size = info.Size()
 		}
 		out = append(out, map[string]any{
-			"name":         ent.Name(),
-			"path":         filepath.Join(p, ent.Name()),
-			"is_directory": ent.IsDir(),
+			"name":         d.Name(),
+			"rel_path":     rel,
+			"path":         path,
+			"is_directory": d.IsDir(),
 			"size":         size,
 		})
+		if len(out) >= maxListEntries {
+			truncated = true
+			return io.EOF
+		}
+		if d.IsDir() && depth >= maxDepth {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	if walkErr != nil && walkErr != io.EOF {
+		return nil, walkErr
 	}
-	return map[string]any{"entries": out}, nil
+	res := map[string]any{"entries": out}
+	if truncated {
+		res["truncated"] = true
+	}
+	return res, nil
 }
 
 func (e *Executor) toolFindByName(args map[string]any) (map[string]any, error) {
 	pattern := strings.ToLower(strings.TrimSpace(strArg(args, "pattern", "Pattern")))
-	dir := expandHome(strArg(args, "directory", "SearchDirectory", "path"))
+	dir, err := e.validatePathInWorkspace(strArg(args, "directory", "SearchDirectory", "path"))
+	if err != nil {
+		return nil, err
+	}
 	maxDepth := intArg(args, 6, "max_depth", "MaxDepth")
+	if maxDepth <= 0 {
+		maxDepth = 6
+	}
+	entryType := strings.ToLower(strings.TrimSpace(strArg(args, "type", "Type")))
 	matches := []string{}
 	truncated := false
 
@@ -988,26 +1351,44 @@ func (e *Executor) toolFindByName(args map[string]any) (map[string]any, error) {
 			return nil
 		}
 		depth := strings.Count(rel, string(os.PathSeparator)) + 1
-		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules" || depth > maxDepth) {
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
 			return filepath.SkipDir
 		}
-		nameLower := strings.ToLower(d.Name())
-		matched := false
-		if pattern == "" || pattern == "*" {
-			matched = true
-		} else if strings.ContainsAny(pattern, "*?[") {
-			if ok, _ := filepath.Match(pattern, nameLower); ok {
+		if depth > maxDepth {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		typeMatched := true
+		switch entryType {
+		case "file", "f":
+			typeMatched = !d.IsDir()
+		case "directory", "dir", "d":
+			typeMatched = d.IsDir()
+		}
+		if typeMatched {
+			nameLower := strings.ToLower(d.Name())
+			matched := false
+			if pattern == "" || pattern == "*" {
+				matched = true
+			} else if strings.ContainsAny(pattern, "*?[") {
+				if ok, _ := filepath.Match(pattern, nameLower); ok {
+					matched = true
+				}
+			} else if strings.Contains(nameLower, pattern) {
 				matched = true
 			}
-		} else if strings.Contains(nameLower, pattern) {
-			matched = true
-		}
-		if matched {
-			matches = append(matches, path)
-			if len(matches) >= 200 {
-				truncated = true
-				return io.EOF
+			if matched {
+				matches = append(matches, path)
+				if len(matches) >= 200 {
+					truncated = true
+					return io.EOF
+				}
 			}
+		}
+		if d.IsDir() && depth >= maxDepth {
+			return filepath.SkipDir
 		}
 		return nil
 	})
@@ -1016,15 +1397,25 @@ func (e *Executor) toolFindByName(args map[string]any) (map[string]any, error) {
 
 func (e *Executor) toolGrepSearch(args map[string]any) (map[string]any, error) {
 	query := strArg(args, "query", "Query")
-	searchPath := expandHome(strArg(args, "path", "SearchPath"))
-	caseInsensitive := boolArg(args, "case_insensitive")
+	searchPath, err := e.validatePathInWorkspace(strArg(args, "path", "SearchPath"))
+	if err != nil {
+		return nil, err
+	}
+	isRegex := boolArg(args, "is_regex", "IsRegex")
+	caseInsensitive := boolArg(args, "case_insensitive", "CaseInsensitive")
 	flags := ""
 	if caseInsensitive {
 		flags = "(?i)"
 	}
-	re, err := regexp.Compile(flags + query)
-	if err != nil {
-		re = regexp.MustCompile(regexp.QuoteMeta(query))
+	var re *regexp.Regexp
+	if isRegex {
+		var cerr error
+		re, cerr = regexp.Compile(flags + query)
+		if cerr != nil {
+			re = regexp.MustCompile(flags + regexp.QuoteMeta(query))
+		}
+	} else {
+		re = regexp.MustCompile(flags + regexp.QuoteMeta(query))
 	}
 
 	var matches []map[string]any
@@ -1034,6 +1425,9 @@ func (e *Executor) toolGrepSearch(args map[string]any) (map[string]any, error) {
 		if err != nil {
 			return nil
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() {
 			if d.Name() == ".git" || d.Name() == "node_modules" {
 				return filepath.SkipDir
@@ -1041,10 +1435,10 @@ func (e *Executor) toolGrepSearch(args map[string]any) (map[string]any, error) {
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil || info.Size() > 2*1024*1024 {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxReadFileBytes {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := readRegularFileLimited(path, maxReadFileBytes)
 		if err != nil || bytes.IndexByte(data, 0) != -1 {
 			return nil
 		}
@@ -1114,9 +1508,18 @@ func (e *Executor) toolConnectFolders(args map[string]any) (map[string]any, erro
 		if abs, err := filepath.Abs(clean); err == nil {
 			clean = abs
 		}
-		if st, err := os.Stat(clean); err == nil && st.IsDir() {
-			connected = append(connected, clean)
-			if e.cfg.AddConnectedFolder(clean) {
+		resolved, rerr := filepath.EvalSymlinks(clean)
+		if rerr != nil {
+			rejected = append(rejected, p)
+			continue
+		}
+		if isForbiddenSystemFolder(clean) || isForbiddenSystemFolder(resolved) || isSensitivePath(clean, resolved) {
+			rejected = append(rejected, p)
+			continue
+		}
+		if st, err := os.Stat(resolved); err == nil && st.IsDir() {
+			connected = append(connected, resolved)
+			if e.cfg.AddConnectedFolder(resolved) {
 				addedAny = true
 			}
 		} else {
@@ -1186,20 +1589,169 @@ func (e *Executor) toolReadSkill(args map[string]any) (map[string]any, error) {
 		if err != nil {
 			continue
 		}
+		baseReal, err := filepath.EvalSymlinks(baseAbs)
+		if err != nil {
+			continue
+		}
 		skillMD := filepath.Join(baseAbs, name, "SKILL.md")
 		rel, err := filepath.Rel(baseAbs, skillMD)
 		if err != nil || strings.HasPrefix(rel, "..") {
 			continue
 		}
-		if data, err := os.ReadFile(skillMD); err == nil {
+		skillReal, err := filepath.EvalSymlinks(skillMD)
+		if err != nil {
+			continue
+		}
+		if !isPathWithin(baseReal, skillReal) {
+			return nil, fmt.Errorf("스킬 디렉터리 밖을 가리키는 심볼릭 링크는 허용되지 않습니다: %q", name)
+		}
+		if data, err := readRegularFileLimited(skillReal, maxReadFileBytes); err == nil {
 			return map[string]any{
 				"name":    name,
 				"content": string(data),
-				"path":    skillMD,
+				"path":    skillReal,
 			}, nil
 		}
 	}
 	return nil, fmt.Errorf("스킬 %q를 찾을 수 없습니다", name)
+}
+
+const (
+	maxSkillDeclsCount   = 24
+	maxSkillReadBytes    = 8 * 1024
+	maxSkillDescBytes    = 240
+	maxSkillTotalBytes   = 8 * 1024
+)
+
+// CollectSkillDeclarations는 로컬 스킬 디렉터리의 SKILL.md 메타데이터를 안전하게 수집해
+// RegisterDeviceRequest.desktop_device_info.skill_declarations 형식으로 반환한다.
+// RegisterDevice 페이로드 크기 제한을 지키기 위해 본문 전체는 포함하지 않고(온디맨드 ReadSkill 사용)
+// namespace/name/description만 8KB 이내로 경량 등록한다.
+func (e *Executor) CollectSkillDeclarations() []proto.SkillDeclarationInfo {
+	var (
+		out        []proto.SkillDeclarationInfo
+		seen       = make(map[string]bool)
+		totalBytes int
+	)
+	for idx, base := range e.skillDirs() {
+		namespace := "user"
+		if idx > 0 {
+			namespace = "builtin"
+		}
+		baseAbs, err := filepath.Abs(base)
+		if err != nil {
+			continue
+		}
+		baseReal, err := filepath.EvalSymlinks(baseAbs)
+		if err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(baseAbs)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if len(out) >= maxSkillDeclsCount || totalBytes >= maxSkillTotalBytes {
+				return out
+			}
+			if !ent.IsDir() || !isSafeSkillName(ent.Name()) || seen[ent.Name()] {
+				continue
+			}
+			skillMD := filepath.Join(baseAbs, ent.Name(), "SKILL.md")
+			skillReal, err := filepath.EvalSymlinks(skillMD)
+			if err != nil || !isPathWithin(baseReal, skillReal) {
+				continue
+			}
+			data, err := readRegularFileLimited(skillReal, maxSkillReadBytes)
+			if err != nil || len(data) == 0 {
+				continue
+			}
+			name, desc := parseSkillFrontmatter(string(data))
+			if name == "" {
+				name = ent.Name()
+			}
+			if len(desc) > maxSkillDescBytes {
+				desc = truncateUTF8Bytes(desc, maxSkillDescBytes)
+			}
+			entrySize := len(namespace) + len(name) + len(desc)
+			if totalBytes+entrySize > maxSkillTotalBytes {
+				return out
+			}
+			totalBytes += entrySize
+			seen[ent.Name()] = true
+			out = append(out, proto.SkillDeclarationInfo{
+				SkillNamespace: namespace,
+				Name:           name,
+				Description:    desc,
+			})
+		}
+	}
+	return out
+}
+
+func parseSkillFrontmatter(content string) (name, desc string) {
+	trimmed := strings.TrimPrefix(content, "\xef\xbb\xbf")
+	if !strings.HasPrefix(trimmed, "---") {
+		return "", ""
+	}
+	rest := trimmed[3:]
+	rest = strings.TrimLeft(rest, " \t")
+	if strings.HasPrefix(rest, "\r\n") {
+		rest = rest[2:]
+	} else if strings.HasPrefix(rest, "\n") {
+		rest = rest[1:]
+	} else {
+		return "", ""
+	}
+	endIdx := strings.Index(rest, "\n---")
+	if endIdx < 0 {
+		return "", ""
+	}
+	for _, line := range strings.Split(rest[:endIdx], "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "name:") && name == "" {
+			name = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "name:")), `"'`)
+		} else if strings.HasPrefix(line, "description:") && desc == "" {
+			desc = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "description:")), `"'`)
+		}
+	}
+	return name, desc
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return s
+	}
+	end := maxBytes
+	for end > 0 && (s[end]&0xC0) == 0x80 {
+		end--
+	}
+	return s[:end]
+}
+
+func (e *Executor) uploadCUAScreenshot(ctx context.Context, imgBytes []byte, mimeType string) []scotty.BlobAttachment {
+	if len(imgBytes) == 0 || e.authMgr == nil || e.uploader == nil {
+		return nil
+	}
+	if mimeType == "" {
+		mimeType = "image/jpeg"
+	}
+	fileName := "cua_screenshot.jpg"
+	if mimeType == "image/png" {
+		fileName = "cua_screenshot.png"
+	}
+	token, err := e.authMgr.AccessToken(ctx)
+	if err != nil {
+		return nil
+	}
+	blob, err := e.uploader.Upload(ctx, token, fileName, mimeType, imgBytes, scotty.FileSourceRobinAutomation)
+	if err != nil || blob == nil {
+		return nil
+	}
+	return []scotty.BlobAttachment{*blob}
 }
 
 func (e *Executor) toolUIControl(ctx context.Context, args map[string]any, skipPostScreenshot bool) (map[string]any, []scotty.BlobAttachment, string, error) {
@@ -1208,14 +1760,7 @@ func (e *Executor) toolUIControl(ctx context.Context, args map[string]any, skipP
 	if err != nil {
 		return nil, nil, "", err
 	}
-	var attachments []scotty.BlobAttachment
-	if len(res.ScreenshotJPEG) > 0 {
-		if token, err := e.authMgr.AccessToken(ctx); err == nil {
-			if blob, err := e.uploader.Upload(ctx, token, "cua_screenshot.jpg", "image/jpeg", res.ScreenshotJPEG, scotty.FileSourceRobinAutomation); err == nil {
-				attachments = append(attachments, *blob)
-			}
-		}
-	}
+	attachments := e.uploadCUAScreenshot(ctx, res.ScreenshotJPEG, res.ScreenshotMime)
 	return map[string]any{
 		"stdout":    res.Stdout,
 		"stderr":    res.Stderr,
@@ -1223,12 +1768,95 @@ func (e *Executor) toolUIControl(ctx context.Context, args map[string]any, skipP
 	}, attachments, res.UIState, nil
 }
 
+// toolGranularCUA는 Gemini.app 1.150.3.1601 세분화 Computer Use(25개 도구) 호출을
+// Linux Wayland/X11 CUA 백엔드로 브릿지한다.
+func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[string]any, skipPostScreenshot bool) (map[string]any, []scotty.BlobAttachment, string, error) {
+	switch name {
+	case "get_clipboard":
+		text, err := cua.GetClipboard(ctx)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		return map[string]any{"text": text}, nil, "", nil
+
+	case "set_clipboard":
+		text := strArg(args, "Text", "text")
+		if err := cua.SetClipboard(ctx, text); err != nil {
+			return nil, nil, "", err
+		}
+		return map[string]any{"success": true, "length": len(text)}, nil, "", nil
+
+	case "read_screen":
+		uiState := cua.CollectUIState(ctx)
+		return map[string]any{"ui_state": uiState}, nil, uiState, nil
+
+	case "read_som":
+		elems, uiState := cua.CollectSOMElements(ctx)
+		return map[string]any{
+			"elements": elems,
+			"count":    len(elems),
+		}, nil, uiState, nil
+
+	case "take_screenshot":
+		savePath := ""
+		if raw := strings.TrimSpace(strArg(args, "save_path", "SavePath", "path")); raw != "" {
+			validated, err := e.validatePathInWorkspace(raw)
+			if err != nil {
+				return nil, nil, "", err
+			}
+			savePath = validated
+		}
+		imgBytes, mimeType, err := cua.CaptureScreenshotBytes(ctx, savePath)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		attachments := e.uploadCUAScreenshot(ctx, imgBytes, mimeType)
+		uiState := cua.CollectUIState(ctx)
+		out := map[string]any{
+			"success":   true,
+			"mime_type": mimeType,
+			"bytes":     len(imgBytes),
+		}
+		if savePath != "" {
+			out["saved_path"] = savePath
+		}
+		return out, attachments, uiState, nil
+	}
+
+	code, err := cua.BuildGranularActionScript(name, args)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	res, err := cua.RunUIControl(ctx, code, !skipPostScreenshot)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if res.ExitCode != 0 {
+		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" {
+			msg = fmt.Sprintf("%s exited with code %d", name, res.ExitCode)
+		}
+		return nil, nil, res.UIState, fmt.Errorf("%s failed: %s", name, msg)
+	}
+	attachments := e.uploadCUAScreenshot(ctx, res.ScreenshotJPEG, res.ScreenshotMime)
+	return map[string]any{
+		"success":   true,
+		"action":    name,
+		"stdout":    res.Stdout,
+		"exit_code": res.ExitCode,
+	}, attachments, res.UIState, nil
+}
+
 func (e *Executor) toolUploadToDrive(ctx context.Context, args map[string]any) (map[string]any, error) {
-	filePath := expandHome(strArg(args, "FilePath", "path", "file_path", "AbsolutePath"))
-	if filePath == "" {
+	rawPath := strArg(args, "FilePath", "path", "file_path", "AbsolutePath")
+	if rawPath == "" {
 		return nil, fmt.Errorf("Missing required parameter: FilePath")
 	}
-	data, err := os.ReadFile(filePath)
+	filePath, err := e.validatePathInWorkspace(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readRegularFileLimited(filePath, maxUploadFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1245,7 +1873,7 @@ func (e *Executor) toolUploadToDrive(ctx context.Context, args map[string]any) (
 	if fileName == "" {
 		fileName = filepath.Base(filePath)
 	}
-	folderID := strArg(args, "FolderId", "folder_id", "parent_folder_id")
+	folderID := strArg(args, "ParentFolderId", "FolderId", "folder_id", "parent_folder_id")
 	mimeType := scotty.DetectMimeType(filePath, data)
 
 	meta := map[string]any{
@@ -1255,11 +1883,8 @@ func (e *Executor) toolUploadToDrive(ctx context.Context, args map[string]any) (
 		meta["parents"] = []string{folderID}
 	}
 	if boolArg(args, "ConvertToWorkspaceFormat", "convert_to_workspace_format") {
-		switch mimeType {
-		case "text/csv":
-			meta["mimeType"] = "application/vnd.google-apps.spreadsheet"
-		case "text/plain", "text/markdown":
-			meta["mimeType"] = "application/vnd.google-apps.document"
+		if wsMime := workspaceTargetMimeType(filePath, mimeType); wsMime != "" {
+			meta["mimeType"] = wsMime
 		}
 	}
 	metaJSON, _ := json.Marshal(meta)
@@ -1331,14 +1956,82 @@ func (e *Executor) toolUploadToDrive(ctx context.Context, args map[string]any) (
 	}, nil
 }
 
+func workspaceTargetMimeType(filePath, detectedMime string) string {
+	switch strings.ToLower(filepath.Ext(filePath)) {
+	case ".docx", ".doc", ".odt", ".rtf", ".txt", ".md":
+		return "application/vnd.google-apps.document"
+	case ".xlsx", ".xls", ".ods", ".csv", ".tsv":
+		return "application/vnd.google-apps.spreadsheet"
+	case ".pptx", ".ppt", ".odp":
+		return "application/vnd.google-apps.presentation"
+	}
+	switch detectedMime {
+	case "text/csv", "text/tab-separated-values":
+		return "application/vnd.google-apps.spreadsheet"
+	case "text/plain", "text/markdown", "application/rtf":
+		return "application/vnd.google-apps.document"
+	}
+	return ""
+}
+
+func driveExportExtension(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "application/pdf":
+		return ".pdf"
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+		return ".docx"
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+		return ".xlsx"
+	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+		return ".pptx"
+	case "text/csv":
+		return ".csv"
+	case "text/plain":
+		return ".txt"
+	case "text/html":
+		return ".html"
+	default:
+		return ".bin"
+	}
+}
+
+func sanitizeDriveTempName(fileID, ext string) string {
+	var sb strings.Builder
+	for _, r := range fileID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			sb.WriteRune(r)
+		}
+		if sb.Len() >= 48 {
+			break
+		}
+	}
+	base := sb.String()
+	if base == "" {
+		base = "drive_file"
+	}
+	return base + ext
+}
+
+func (e *Executor) resolveDriveDestPath(rawDest, fileID, defaultExt string) (string, error) {
+	if strings.TrimSpace(rawDest) != "" {
+		return e.validatePathInWorkspace(rawDest)
+	}
+	dir := filepath.Join(os.TempDir(), "gemini-drive-downloads")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, sanitizeDriveTempName(fileID, defaultExt)), nil
+}
+
 func (e *Executor) toolDownloadFromDrive(ctx context.Context, args map[string]any) (map[string]any, error) {
 	fileID := strArg(args, "FileId", "file_id", "drive_file_id")
-	destPath := expandHome(strArg(args, "AbsolutePath", "path", "TargetFile", "destination_path"))
+	rawDest := strArg(args, "DestinationPath", "AbsolutePath", "path", "TargetFile", "destination_path")
 	if fileID == "" {
 		return nil, fmt.Errorf("Missing required parameter: FileId")
 	}
-	if destPath == "" {
-		return nil, fmt.Errorf("Missing required parameter: AbsolutePath")
+	destPath, err := e.resolveDriveDestPath(rawDest, fileID, "")
+	if err != nil {
+		return nil, err
 	}
 	token, err := e.authMgr.AccessToken(ctx)
 	if err != nil {
@@ -1357,7 +2050,7 @@ func (e *Executor) toolDownloadFromDrive(ctx context.Context, args map[string]an
 		return nil, fmt.Errorf("Failed to download file from Drive: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := readLimitedBody(resp.Body, maxDriveBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1367,7 +2060,7 @@ func (e *Executor) toolDownloadFromDrive(ctx context.Context, args map[string]an
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(destPath, data, 0o644); err != nil {
+	if err := os.WriteFile(destPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -1379,16 +2072,17 @@ func (e *Executor) toolDownloadFromDrive(ctx context.Context, args map[string]an
 
 func (e *Executor) toolExportFromDrive(ctx context.Context, args map[string]any) (map[string]any, error) {
 	fileID := strArg(args, "FileId", "file_id", "drive_file_id")
-	destPath := expandHome(strArg(args, "AbsolutePath", "path", "TargetFile", "destination_path"))
+	rawDest := strArg(args, "DestinationPath", "AbsolutePath", "path", "TargetFile", "destination_path")
 	mimeType := strArg(args, "MimeType", "mime_type")
 	if fileID == "" {
 		return nil, fmt.Errorf("Missing required parameter: FileId")
 	}
-	if destPath == "" {
-		return nil, fmt.Errorf("Missing required parameter: AbsolutePath")
-	}
 	if mimeType == "" {
 		mimeType = "application/pdf"
+	}
+	destPath, err := e.resolveDriveDestPath(rawDest, fileID, driveExportExtension(mimeType))
+	if err != nil {
+		return nil, err
 	}
 	token, err := e.authMgr.AccessToken(ctx)
 	if err != nil {
@@ -1408,7 +2102,7 @@ func (e *Executor) toolExportFromDrive(ctx context.Context, args map[string]any)
 		return nil, fmt.Errorf("Failed to export file from Drive: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := readLimitedBody(resp.Body, maxDriveBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1418,7 +2112,7 @@ func (e *Executor) toolExportFromDrive(ctx context.Context, args map[string]any)
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(destPath, data, 0o644); err != nil {
+	if err := os.WriteFile(destPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return map[string]any{

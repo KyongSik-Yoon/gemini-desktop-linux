@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -46,6 +47,7 @@ type Server struct {
 	schedulesCache   ttlCache[[]proto.RemoteSchedule]
 	recommendedCache ttlCache[[]proto.RecommendedSchedule]
 	libraryCache     ttlCache[[]proto.AppArtifact]
+	skillsCache      ttlCache[*proto.ListSkillsResult]
 }
 
 func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Server {
@@ -61,6 +63,9 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 	mux.HandleFunc("GET /v1/profile", s.handleGetProfile)
 	mux.HandleFunc("GET /v1/profile/avatar", s.handleGetAvatar)
 	mux.HandleFunc("GET /v1/usage", s.handleGetUsage)
+	mux.HandleFunc("GET /v1/quota", s.handleCheckGeminiQuota)
+	mux.HandleFunc("GET /v1/skills", s.handleListSkills)
+	mux.HandleFunc("PATCH /v1/skills/{id}", s.handleSetSkillEnabled)
 	mux.HandleFunc("GET /v1/preferences", s.handleGetPreferences)
 	mux.HandleFunc("PATCH /v1/preferences", s.handlePatchPreferences)
 	mux.HandleFunc("GET /v1/models", s.handleGetModels)
@@ -76,6 +81,7 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 	mux.HandleFunc("GET /v1/conversations/search", s.handleSearchConversations)
 	mux.HandleFunc("GET /v1/conversations/{id}/turns", s.handleListTurns)
 	mux.HandleFunc("POST /v1/conversations/{id}/share", s.handleShareConversation)
+	mux.HandleFunc("POST /v1/conversations/{id}/branch", s.handleBranchConversation)
 	mux.HandleFunc("PATCH /v1/conversations/{id}", s.handleRenameConversation)
 	mux.HandleFunc("DELETE /v1/conversations/{id}", s.handleDeleteConversation)
 	mux.HandleFunc("POST /v1/feedback", s.handleFeedback)
@@ -106,13 +112,23 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Dir(s.sockPath), 0o700); err != nil {
 		return fmt.Errorf("소켓 디렉터리 생성 실패: %w", err)
 	}
-	_ = os.Remove(s.sockPath)
+	if conn, dialErr := net.DialTimeout("unix", s.sockPath, 300*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		return fmt.Errorf("로컬 소켓(%s)이 이미 실행 중인 데몬에서 사용 중입니다", s.sockPath)
+	}
+	if err := os.Remove(s.sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("기존 소켓 파일 제거 실패 (%s): %w", s.sockPath, err)
+	}
 
 	ln, err := net.Listen("unix", s.sockPath)
 	if err != nil {
 		return fmt.Errorf("로컬 소켓 바인딩 실패 (%s): %w", s.sockPath, err)
 	}
-	_ = os.Chmod(s.sockPath, 0o600)
+	if err := os.Chmod(s.sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(s.sockPath)
+		return fmt.Errorf("로컬 소켓 권한 설정 실패 (%s): %w", s.sockPath, err)
+	}
 
 	go s.store.RunScheduler(ctx, s.robinCli)
 
@@ -130,6 +146,42 @@ func (s *Server) Serve(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+const maxJSONBodyBytes = 2 << 20 // 2MB
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	return json.NewDecoder(r.Body).Decode(dst)
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("요청 본문이 최대 크기(%d바이트)를 초과했습니다", maxJSONBodyBytes))
+		return
+	}
+	writeError(w, http.StatusBadRequest, err)
+}
+
+func (s *Server) requireRobinClient(w http.ResponseWriter) bool {
+	if s.robinCli == nil {
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("원격 Gemini 클라이언트가 초기화되지 않았습니다"))
+		return false
+	}
+	return true
+}
+
+func sanitizeImageContentType(ct string) string {
+	mediaType := strings.TrimSpace(ct)
+	if idx := strings.Index(mediaType, ";"); idx >= 0 {
+		mediaType = strings.TrimSpace(mediaType[:idx])
+	}
+	lower := strings.ToLower(mediaType)
+	if !strings.HasPrefix(lower, "image/") || lower == "image/svg+xml" {
+		return "application/octet-stream"
+	}
+	return mediaType
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -152,6 +204,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
 	prof, err := s.robinCli.GetUserProfile(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
@@ -167,6 +222,10 @@ func (s *Server) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
 	s.avatarMu.Unlock()
 
 	if len(cached) == 0 {
+		if s.robinCli == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		img, err := s.avatarSF.Do(r.Context(), "avatar", func(ctx context.Context) (cachedImage, error) {
 			prof, err := s.robinCli.GetUserProfile(ctx)
 			if err != nil {
@@ -179,6 +238,7 @@ func (s *Server) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return cachedImage{}, err
 			}
+			contentType = sanitizeImageContentType(contentType)
 			s.avatarMu.Lock()
 			s.avatarBytes = data
 			s.avatarType = contentType
@@ -197,12 +257,16 @@ func (s *Server) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
 		cached = img.data
 		ct = img.contentType
 	}
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", sanitizeImageContentType(ct))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(cached)
 }
 
 func (s *Server) handleGetModels(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
 	res, err := s.robinCli.GetUserStatus(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
@@ -212,6 +276,9 @@ func (s *Server) handleGetModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListBots(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
 	bots, err := s.robinCli.ListBots(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
@@ -221,6 +288,9 @@ func (s *Server) handleListBots(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
 	devices, err := s.robinCli.ListDevices(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
@@ -230,6 +300,9 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
 	pageSize := int32(50)
 	if ps := r.URL.Query().Get("page_size"); ps != "" {
 		if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 100 {
@@ -282,8 +355,8 @@ func (s *Server) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePatchPreferences(w http.ResponseWriter, r *http.Request) {
 	var patch map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &patch); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	updated, err := s.store.PatchPreferences(patch)
@@ -298,6 +371,9 @@ func (s *Server) handleSearchConversations(w http.ResponseWriter, r *http.Reques
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"hits": []proto.SearchConversationHit{}})
+		return
+	}
+	if !s.requireRobinClient(w) {
 		return
 	}
 	hits, err := s.robinCli.SearchConversations(r.Context(), q, 25)
@@ -346,8 +422,8 @@ func (s *Server) handleListNotebooks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpsertNotebook(w http.ResponseWriter, r *http.Request) {
 	var nb Notebook
-	if err := json.NewDecoder(r.Body).Decode(&nb); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &nb); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if nb.ID == "" && s.robinCli != nil && nb.Title != "" {
@@ -372,7 +448,11 @@ func (s *Server) handleAddNotebookConversation(w http.ResponseWriter, r *http.Re
 	var req struct {
 		ConversationID string `json:"conversation_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || id == "" || strings.TrimSpace(req.ConversationID) == "" {
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if id == "" || strings.TrimSpace(req.ConversationID) == "" {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("notebook id와 conversation_id가 필요합니다"))
 		return
 	}
@@ -451,8 +531,8 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	var task ScheduledTask
-	if err := json.NewDecoder(r.Body).Decode(&task); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &task); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if strings.TrimSpace(task.Prompt) == "" {
@@ -474,8 +554,8 @@ func (s *Server) handleAddRecommendedSchedule(w http.ResponseWriter, r *http.Req
 		Description string `json:"description"`
 		Prompt      string `json:"prompt"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if s.robinCli != nil && strings.TrimSpace(req.ID) != "" {
@@ -512,7 +592,11 @@ func (s *Server) handlePatchSchedule(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled *bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req.Enabled == nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("enabled 값이 필요합니다"))
 		return
 	}
@@ -582,6 +666,9 @@ func (s *Server) handleRunScheduleNow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("예약 작업을 찾을 수 없습니다"))
 		return
 	}
+	if !s.requireRobinClient(w) {
+		return
+	}
 	final, err := s.robinCli.StreamQuery(r.Context(), proto.ChatQueryParams{
 		Text: task.Prompt,
 	}, nil)
@@ -626,24 +713,30 @@ func (s *Server) handleListLibrary(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProxyLibraryImage(w http.ResponseWriter, r *http.Request) {
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
-	if rawURL == "" || s.robinCli == nil {
+	if rawURL == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	if s.imgCache != nil {
 		if data, ct, ok := s.imgCache.Get(rawURL); ok {
-			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Content-Type", sanitizeImageContentType(ct))
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Cache-Control", "private, max-age=300")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
 			return
 		}
 	}
+	if s.robinCli == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	img, err := s.imgSF.Do(r.Context(), rawURL, func(ctx context.Context) (cachedImage, error) {
 		data, ct, err := s.robinCli.FetchRemoteImageBytes(ctx, rawURL)
 		if err != nil {
 			return cachedImage{}, err
 		}
+		ct = sanitizeImageContentType(ct)
 		if s.imgCache != nil {
 			s.imgCache.Put(rawURL, data, ct)
 		}
@@ -653,7 +746,8 @@ func (s *Server) handleProxyLibraryImage(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Content-Type", img.contentType)
+	w.Header().Set("Content-Type", sanitizeImageContentType(img.contentType))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(img.data)
@@ -668,7 +762,13 @@ func (s *Server) handleShareConversation(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Title string `json:"title"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeDecodeError(w, err)
+			return
+		}
+	}
 
 	if s.robinCli != nil {
 		if shareURL, err := s.robinCli.CreateSharedConversation(r.Context(), convID, req.Title); err == nil && shareURL != "" {
@@ -693,8 +793,8 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		Positive       bool   `json:"positive"`
 		Comment        string `json:"comment"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if strings.TrimSpace(req.ConversationID) == "" {
@@ -716,6 +816,9 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 	convID := strings.TrimSpace(r.PathValue("id"))
 	if convID == "" {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("conversation_id가 비어 있습니다"))
+		return
+	}
+	if !s.requireRobinClient(w) {
 		return
 	}
 	pageSize := int32(50)
@@ -904,8 +1007,8 @@ func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request
 		Pinned *bool  `json:"pinned"`
 		Unread *bool  `json:"unread"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if convID == "" || (strings.TrimSpace(req.Title) == "" && req.Pinned == nil && req.Unread == nil) {
@@ -913,12 +1016,18 @@ func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.TrimSpace(req.Title) != "" {
+		if !s.requireRobinClient(w) {
+			return
+		}
 		if err := s.robinCli.RenameConversation(r.Context(), convID, req.Title); err != nil {
 			writeError(w, http.StatusBadGateway, err)
 			return
 		}
 	}
 	if req.Pinned != nil {
+		if !s.requireRobinClient(w) {
+			return
+		}
 		if err := s.robinCli.PinConversation(r.Context(), convID, *req.Pinned); err != nil {
 			writeError(w, http.StatusBadGateway, err)
 			return
@@ -939,6 +1048,9 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, fmt.Errorf("conversation_id가 비어 있습니다"))
 		return
 	}
+	if !s.requireRobinClient(w) {
+		return
+	}
 	if err := s.robinCli.DeleteConversation(r.Context(), convID); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
@@ -951,12 +1063,15 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 		ConversationID string `json:"conversation_id"`
 		RequestID      string `json:"request_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.ConversationID == "" || req.RequestID == "" {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("conversation_id와 request_id가 필요합니다"))
+		return
+	}
+	if !s.requireRobinClient(w) {
 		return
 	}
 	if err := s.robinCli.AbortGeneration(r.Context(), req.ConversationID, req.RequestID); err != nil {
@@ -968,12 +1083,15 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	var params proto.ChatQueryParams
-	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &params); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if strings.TrimSpace(params.Text) == "" && len(params.FilePaths) == 0 && len(params.Attachments) == 0 {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("text 또는 첨부 파일이 필요합니다"))
+		return
+	}
+	if !s.requireRobinClient(w) {
 		return
 	}
 
@@ -1078,4 +1196,145 @@ func compactStreamChunk(chunk proto.ChatStreamChunk, prevText, prevThoughts *str
 		*prevThoughts += chunk.ThoughtsDelta
 	}
 	return chunk
+}
+
+// handleBranchConversation은 특정 대화 턴에서 새 대화방으로 분기한다.
+func (s *Server) handleBranchConversation(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
+	convID := strings.TrimSpace(r.PathValue("id"))
+	if convID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("conversation id가 필요합니다"))
+		return
+	}
+	var body struct {
+		RequestID  string `json:"request_id"`
+		ResponseID string `json:"response_id"`
+	}
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("잘못된 JSON 본문: %w", err))
+			return
+		}
+	}
+	reqID := strings.TrimSpace(body.RequestID)
+	respID := strings.TrimSpace(body.ResponseID)
+	if reqID == "" || respID == "" {
+		turns, err := s.robinCli.ListConversationTurns(r.Context(), convID, 1, "")
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err)
+			return
+		}
+		if len(turns.Turns) == 0 {
+			writeError(w, http.StatusBadRequest, errors.New("분기할 대화 턴을 찾을 수 없습니다"))
+			return
+		}
+		if reqID == "" {
+			reqID = turns.Turns[0].RequestID
+		}
+		if respID == "" {
+			respID = turns.Turns[0].ResponseID
+		}
+	}
+	conv, err := s.robinCli.BranchConversation(r.Context(), convID, reqID, respID)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversation": conv})
+}
+
+// handleListSkills는 서버 스킬 목록을 조회한다(기본 목록은 20초 TTL 캐시 + singleflight).
+func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
+	q := r.URL.Query()
+	includeContent := q.Get("include_content") == "1" || strings.EqualFold(q.Get("include_content"), "true")
+	pageToken := strings.TrimSpace(q.Get("page_token"))
+	pageSize := int32(50)
+	if ps := strings.TrimSpace(q.Get("page_size")); ps != "" {
+		if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 100 {
+			pageSize = int32(n)
+		}
+	}
+	forceRefresh := q.Get("refresh") == "1" || strings.EqualFold(q.Get("refresh"), "true")
+	if !includeContent && pageToken == "" && pageSize == 50 && !forceRefresh {
+		res, err := s.skillsCache.GetOrDo(r.Context(), 20*time.Second, func(ctx context.Context) (*proto.ListSkillsResult, error) {
+			return s.robinCli.ListSkills(ctx, false, 50, "")
+		})
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	res, err := s.robinCli.ListSkills(r.Context(), includeContent, pageSize, pageToken)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleSetSkillEnabled는 서버 스킬의 활성/비활성 상태를 변경한다.
+func (s *Server) handleSetSkillEnabled(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
+	skillID := strings.TrimSpace(r.PathValue("id"))
+	if skillID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("skill id가 필요합니다"))
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err := dec.Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("잘못된 JSON 본문: %w", err))
+		return
+	}
+	updated, err := s.robinCli.SetSkillEnabled(r.Context(), skillID, body.Enabled)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	s.skillsCache.Invalidate()
+	writeJSON(w, http.StatusOK, map[string]any{"skill": updated})
+}
+
+// handleCheckGeminiQuota는 CheckGeminiQuota RPC로 실시간 쿼터 정보를 조회한다.
+func (s *Server) handleCheckGeminiQuota(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
+	var contexts []proto.QuotaContext
+	q := r.URL.Query()
+	var qc proto.QuotaContext
+	hasCtx := false
+	if v, err := strconv.Atoi(strings.TrimSpace(q.Get("mode"))); err == nil && v != 0 {
+		qc.Mode = int32(v)
+		hasCtx = true
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(q.Get("action"))); err == nil && v != 0 {
+		qc.Action = int32(v)
+		hasCtx = true
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(q.Get("user_tier"))); err == nil && v != 0 {
+		qc.UserTier = int32(v)
+		hasCtx = true
+	}
+	if hasCtx {
+		contexts = append(contexts, qc)
+	}
+	res, err := s.robinCli.CheckGeminiQuota(r.Context(), contexts)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

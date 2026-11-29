@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/proto"
@@ -42,6 +44,12 @@ const (
 	bridgeProgressThrottle           = 1500 * time.Millisecond
 	bridgeLiveStatusThrottle         = 1 * time.Second
 	bridgeLiveStatusHeartbeat        = 15 * time.Second
+	bridgeLiveStatusStaleTTL         = 2 * time.Minute
+	bridgeDefaultDaemonSubTimeout    = 2 * time.Second
+	bridgeMaxStreamedTextBytes       = 4 * 1024 * 1024
+	bridgeMaxThoughtsBytes           = 256 * 1024
+	bridgeMaxActivities              = 256
+	bridgeMaxDaemonMCPDetails        = 256
 )
 
 // BridgeBackend abstracts the RobinService operations used by the MCP bridge server.
@@ -130,11 +138,90 @@ type bridgeJob struct {
 	progressEmitSeq  int
 	progressSeq      uint64
 	progressSubs     map[uint64]chan progressUpdate
-	onLiveUpdate     func(force bool)
+	pendingLive      bool
+	pendingLiveForce bool
 	finalResult      bridgeToolCallResult
 	errText          string
 	done             chan struct{}
 	cancel           context.CancelFunc
+}
+
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func truncateUTF8Suffix(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func (j *bridgeJob) appendStreamedTextLocked(s string) {
+	if s == "" {
+		return
+	}
+	rem := bridgeMaxStreamedTextBytes - j.streamedText.Len()
+	if rem <= 0 {
+		return
+	}
+	if len(s) > rem {
+		s = truncateUTF8Prefix(s, rem)
+	}
+	j.streamedText.WriteString(s)
+}
+
+func (j *bridgeJob) setStreamedTextLocked(s string) {
+	j.streamedText.Reset()
+	if s == "" {
+		return
+	}
+	if len(s) > bridgeMaxStreamedTextBytes {
+		s = truncateUTF8Prefix(s, bridgeMaxStreamedTextBytes)
+	}
+	j.streamedText.WriteString(s)
+}
+
+func (j *bridgeJob) appendThoughtsLocked(s string) {
+	if s == "" {
+		return
+	}
+	if j.thoughts.Len()+len(s) <= bridgeMaxThoughtsBytes {
+		j.thoughts.WriteString(s)
+		return
+	}
+	combined := j.thoughts.String() + s
+	j.thoughts.Reset()
+	j.thoughts.WriteString(truncateUTF8Suffix(combined, bridgeMaxThoughtsBytes))
+}
+
+func (j *bridgeJob) setThoughtsLocked(s string) {
+	j.thoughts.Reset()
+	if s == "" {
+		return
+	}
+	j.thoughts.WriteString(truncateUTF8Suffix(s, bridgeMaxThoughtsBytes))
+}
+
+func (j *bridgeJob) takePendingLiveSnapshotLocked(now time.Time) (liveStatusSnapshot, bool, bool) {
+	if !j.pendingLive {
+		return liveStatusSnapshot{}, false, false
+	}
+	force := j.pendingLiveForce
+	j.pendingLive = false
+	j.pendingLiveForce = false
+	return j.liveStatusSnapshotLocked(now), force, true
 }
 
 func formatActivity(a proto.RemoteToolActivity) string {
@@ -207,8 +294,9 @@ func (j *bridgeJob) emitProgressLocked(msg string) {
 			}
 		}
 	}
-	if j.onLiveUpdate != nil {
-		j.onLiveUpdate(j.progressEmitSeq == 1)
+	j.pendingLive = true
+	if j.progressEmitSeq == 1 {
+		j.pendingLiveForce = true
 	}
 }
 
@@ -284,6 +372,9 @@ func (j *bridgeJob) appendActivitiesLocked(acts []proto.RemoteToolActivity) bool
 			}
 			continue
 		}
+		if len(j.activities) >= bridgeMaxActivities {
+			continue
+		}
 		j.seenTools[key] = len(j.activities)
 		j.activities = append(j.activities, a)
 		changed = true
@@ -331,7 +422,7 @@ func (j *bridgeJob) recordDaemonEventLocked(ev daemonToolEvent) {
 		}
 		j.liveTool = label
 		j.lastTool = label
-		if ev.ToolName == "execute_mcp" && ev.ArgsBrief != "" {
+		if ev.ToolName == "execute_mcp" && ev.ArgsBrief != "" && len(j.daemonMCPDetails) < bridgeMaxDaemonMCPDetails {
 			j.daemonMCPDetails = append(j.daemonMCPDetails, ev.ArgsBrief)
 			j.enrichMCPActivitiesLocked()
 		}
@@ -452,6 +543,7 @@ type BridgeServer struct {
 	recoveryMaxWait      time.Duration
 	recoverySettleDelay  time.Duration
 	daemonSocketPath     string
+	daemonConnectTimeout time.Duration
 	daemonHTTPMu         sync.Mutex
 	daemonHTTPPath       string
 	daemonHTTP           *http.Client
@@ -468,6 +560,18 @@ type BridgeServer struct {
 	jobSeq   atomic.Uint64
 }
 
+// Close는 실행 중인 백그라운드 작업을 모두 취소하고 데몬 HTTP 커넥션 풀을 정리한다.
+func (s *BridgeServer) Close() {
+	s.cancelAllJobs()
+	s.daemonHTTPMu.Lock()
+	if s.daemonHTTP != nil {
+		s.daemonHTTP.CloseIdleConnections()
+		s.daemonHTTP = nil
+		s.daemonHTTPPath = ""
+	}
+	s.daemonHTTPMu.Unlock()
+}
+
 // DefaultLiveStatusDir는 상태줄·외부 도구가 읽는 실시간 원격 작업 상태 파일 디렉터리를 반환한다.
 func DefaultLiveStatusDir() string {
 	if base := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); base != "" {
@@ -482,11 +586,41 @@ func DefaultLiveStatusDir() string {
 	return ""
 }
 
-// SetLiveStatusDir는 실시간 상태 파일 기록 디렉터리를 설정한다(빈 문자열이면 비활성).
+// SetLiveStatusDir는 실시간 상태 파일 기록 디렉터리를 설정하고 잔여 stale 파일을 정리한다(빈 문자열이면 비활성).
 func (s *BridgeServer) SetLiveStatusDir(dir string) {
+	clean := strings.TrimSpace(dir)
 	s.liveStatusMu.Lock()
-	s.liveStatusDir = strings.TrimSpace(dir)
+	s.liveStatusDir = clean
+	if clean != "" {
+		s.cleanupStaleLiveStatusFilesLocked(time.Now())
+	}
 	s.liveStatusMu.Unlock()
+}
+
+func (s *BridgeServer) cleanupStaleLiveStatusFilesLocked(now time.Time) {
+	if s.liveStatusDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(s.liveStatusDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		full := filepath.Join(s.liveStatusDir, name)
+		if strings.HasSuffix(name, ".tmp") && strings.Contains(name, "mcp-live-status") {
+			_ = os.Remove(full)
+			continue
+		}
+		if strings.HasPrefix(name, "mcp-live-status") && strings.HasSuffix(name, ".txt") {
+			if info, ierr := ent.Info(); ierr == nil && now.Sub(info.ModTime()) > bridgeLiveStatusStaleTTL {
+				_ = os.Remove(full)
+			}
+		}
+	}
 }
 
 // NewBridgeServer creates an MCP BridgeServer backed by the given BridgeBackend and config loader.
@@ -564,11 +698,31 @@ type bridgeToolCallResult struct {
 	IsError bool                `json:"isError,omitempty"`
 }
 
+func canonicalRPCID(raw json.RawMessage) string {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || string(b) == "null" {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal(b, &v); err == nil {
+		if cb, err := json.Marshal(v); err == nil {
+			return string(cb)
+		}
+	}
+	return string(b)
+}
+
+type cancelledNotificationParams struct {
+	RequestID json.RawMessage `json:"requestId"`
+	Reason    string          `json:"reason,omitempty"`
+}
+
 // ServeStdio reads newline-delimited JSON-RPC 2.0 requests from r and writes responses to w.
 func (s *BridgeServer) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 8<<20)
 
+	serveCtx, serveCancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	var writeErrMu sync.Mutex
 	var firstWriteErr error
@@ -581,27 +735,53 @@ func (s *BridgeServer) ServeStdio(ctx context.Context, r io.Reader, w io.Writer)
 			firstWriteErr = err
 		}
 		writeErrMu.Unlock()
+		serveCancel()
+		s.cancelAllJobs()
+	}
+
+	var (
+		inflightMu sync.Mutex
+		inflight   = make(map[string]context.CancelFunc)
+	)
+	cancelInflight := func(rawID json.RawMessage) {
+		key := canonicalRPCID(rawID)
+		if key == "" {
+			return
+		}
+		inflightMu.Lock()
+		cancel := inflight[key]
+		inflightMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 	}
 
 	// 서버 컨텍스트가 종료되면 남아 있는 백그라운드 작업을 모두 정리한다.
 	stopWatch := make(chan struct{})
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-serveCtx.Done():
 			s.cancelAllJobs()
 		case <-stopWatch:
 		}
 	}()
-	defer close(stopWatch)
+	defer func() {
+		serveCancel()
+		s.cancelAllJobs()
+		wg.Wait()
+		close(stopWatch)
+	}()
 
 	emitNotify := func(method string, params any) {
 		recordWriteErr(s.writeNotification(w, method, params))
 	}
 
 	for sc.Scan() {
-		if ctx.Err() != nil {
+		if serveCtx.Err() != nil {
+			serveCancel()
+			s.cancelAllJobs()
 			wg.Wait()
-			return ctx.Err()
+			return serveCtx.Err()
 		}
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -612,37 +792,65 @@ func (s *BridgeServer) ServeStdio(ctx context.Context, r io.Reader, w io.Writer)
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
 			if werr := s.writeResponse(w, bridgeRPCResponse{
 				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
 				Error:   &bridgeRPCError{Code: -32700, Message: fmt.Sprintf("JSON 파싱 오류: %v", err)},
 			}); werr != nil {
+				recordWriteErr(werr)
 				wg.Wait()
 				return werr
 			}
 			continue
 		}
 
+		if req.Method == "notifications/cancelled" {
+			var cp cancelledNotificationParams
+			if len(req.Params) > 0 && json.Unmarshal(req.Params, &cp) == nil {
+				cancelInflight(cp.RequestID)
+			}
+			continue
+		}
+
 		// tools/call은 동시 처리해 장기 대기 중에도 ping·wait·cancel·status 호출이 막히지 않게 한다.
 		if req.Method == "tools/call" {
+			reqCtx, reqCancel := context.WithCancel(serveCtx)
+			reqKey := canonicalRPCID(req.ID)
+			if reqKey != "" {
+				inflightMu.Lock()
+				inflight[reqKey] = reqCancel
+				inflightMu.Unlock()
+			}
 			wg.Add(1)
-			go func(req bridgeRPCRequest) {
-				defer wg.Done()
-				resp, send := s.handleRequest(ctx, req, emitNotify)
+			go func(req bridgeRPCRequest, rctx context.Context, rcancel context.CancelFunc, rkey string) {
+				defer func() {
+					if rkey != "" {
+						inflightMu.Lock()
+						delete(inflight, rkey)
+						inflightMu.Unlock()
+					}
+					rcancel()
+					wg.Done()
+				}()
+				resp, send := s.handleRequest(rctx, req, emitNotify)
 				if !send {
 					return
 				}
 				recordWriteErr(s.writeResponse(w, resp))
-			}(req)
+			}(req, reqCtx, reqCancel, reqKey)
 			continue
 		}
 
-		resp, send := s.handleRequest(ctx, req, emitNotify)
+		resp, send := s.handleRequest(serveCtx, req, emitNotify)
 		if !send {
 			continue
 		}
 		if err := s.writeResponse(w, resp); err != nil {
+			recordWriteErr(err)
 			wg.Wait()
 			return err
 		}
 	}
+	serveCancel()
+	s.cancelAllJobs()
 	wg.Wait()
 	if err := sc.Err(); err != nil {
 		return err
@@ -770,6 +978,9 @@ func (s *BridgeServer) handleRequest(ctx context.Context, req bridgeRPCRequest, 
 	case "tools/call":
 		var params bridgeToolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
+			if isNotification {
+				return bridgeRPCResponse{}, false
+			}
 			return bridgeRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -777,6 +988,9 @@ func (s *BridgeServer) handleRequest(ctx context.Context, req bridgeRPCRequest, 
 			}, true
 		}
 		res := s.callTool(ctx, params, notify)
+		if isNotification {
+			return bridgeRPCResponse{}, false
+		}
 		return bridgeRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -1107,12 +1321,36 @@ func (s *BridgeServer) liveStatusFilePathLocked(clientConvID string) string {
 	return filepath.Join(s.liveStatusDir, "mcp-live-status.txt")
 }
 
+func (s *BridgeServer) isJobRunning(jobID string) bool {
+	if jobID == "" {
+		return false
+	}
+	s.jobsMu.Lock()
+	j := s.jobs[jobID]
+	s.jobsMu.Unlock()
+	if j == nil {
+		return false
+	}
+	j.mu.Lock()
+	running := j.status == bridgeJobRunning
+	j.mu.Unlock()
+	return running
+}
+
 func (s *BridgeServer) writeLiveStatusSnapshot(snap liveStatusSnapshot, force bool) {
 	s.liveStatusMu.Lock()
 	defer s.liveStatusMu.Unlock()
 	if s.liveStatusDir == "" {
 		return
 	}
+	// 종료·취소된 작업의 지연 스냅샷/하트비트가 삭제된 상태 파일을 되살리지 않도록 락 하에서 활성 여부를 재확인한다.
+	if !s.isJobRunning(snap.JobID) {
+		return
+	}
+	s.writeLiveStatusSnapshotLocked(snap, force)
+}
+
+func (s *BridgeServer) writeLiveStatusSnapshotLocked(snap liveStatusSnapshot, force bool) {
 	path := s.liveStatusFilePathLocked(snap.ClientConvID)
 	if path == "" {
 		return
@@ -1141,14 +1379,32 @@ func (s *BridgeServer) writeLiveStatusSnapshot(snap liveStatusSnapshot, force bo
 	if err := os.MkdirAll(s.liveStatusDir, 0o700); err != nil {
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.%d.tmp", path, os.Getpid(), now.UnixNano())
-	if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(s.liveStatusDir, ".mcp-live-status-*.tmp")
+	if err != nil {
 		return
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
 		return
 	}
+	if _, err := tmpFile.WriteString(body); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return
+	}
+	committed = true
 	if s.liveStatusLastSent == nil {
 		s.liveStatusLastSent = make(map[string]time.Time)
 	}
@@ -1159,9 +1415,7 @@ func (s *BridgeServer) writeLiveStatusSnapshot(snap liveStatusSnapshot, force bo
 	s.liveStatusLastBody[path] = body
 }
 
-func (s *BridgeServer) removeLiveStatusPath(clientConvID string) {
-	s.liveStatusMu.Lock()
-	defer s.liveStatusMu.Unlock()
+func (s *BridgeServer) removeLiveStatusPathLocked(clientConvID string) {
 	path := s.liveStatusFilePathLocked(clientConvID)
 	if path == "" {
 		return
@@ -1172,6 +1426,11 @@ func (s *BridgeServer) removeLiveStatusPath(clientConvID string) {
 }
 
 func (s *BridgeServer) syncLiveStatusAfterDone(clientConvID string) {
+	s.liveStatusMu.Lock()
+	defer s.liveStatusMu.Unlock()
+	if s.liveStatusDir == "" {
+		return
+	}
 	var replacement *liveStatusSnapshot
 	s.jobsMu.Lock()
 	for i := len(s.jobOrder) - 1; i >= 0; i-- {
@@ -1191,10 +1450,10 @@ func (s *BridgeServer) syncLiveStatusAfterDone(clientConvID string) {
 	s.jobsMu.Unlock()
 
 	if replacement != nil {
-		s.writeLiveStatusSnapshot(*replacement, true)
+		s.writeLiveStatusSnapshotLocked(*replacement, true)
 		return
 	}
-	s.removeLiveStatusPath(clientConvID)
+	s.removeLiveStatusPathLocked(clientConvID)
 }
 
 func (j *bridgeJob) liveStatusSnapshotLocked(now time.Time) liveStatusSnapshot {
@@ -1223,7 +1482,7 @@ func (s *BridgeServer) cancelAllJobs() {
 	}
 	s.jobsMu.Unlock()
 	for _, cid := range convIDs {
-		s.removeLiveStatusPath(cid)
+		s.syncLiveStatusAfterDone(cid)
 	}
 }
 
@@ -1286,10 +1545,6 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 		done:           make(chan struct{}),
 		cancel:         cancel,
 	}
-	job.onLiveUpdate = func(force bool) {
-		snap := job.liveStatusSnapshotLocked(time.Now())
-		s.writeLiveStatusSnapshot(snap, force)
-	}
 
 	s.jobsMu.Lock()
 	if s.jobs == nil {
@@ -1341,64 +1596,68 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 			sseAlive  atomic.Bool
 		)
 		if agentTask && s.subscribeHints == nil && strings.TrimSpace(s.daemonSocketPath) != "" {
-			if evCh, unsub := s.subscribeDaemonEvents(jobCtx); evCh != nil {
+			hints := make(chan struct{}, 1)
+			liveHints = hints
+			// 데몬 소켓 지연/장애가 StreamQuery 시작을 블로킹하지 않도록 비동기로 SSE 구독을 연결한다.
+			go func() {
+				defer func() {
+					sseAlive.Store(false)
+					close(hints)
+				}()
+				evCh, unsub := s.subscribeDaemonEvents(jobCtx)
+				if evCh == nil {
+					return
+				}
 				defer unsub()
-				hints := make(chan struct{}, 1)
-				liveHints = hints
 				sseAlive.Store(true)
-				go func() {
-					defer func() {
-						sseAlive.Store(false)
-						close(hints)
-					}()
-					for ev := range evCh {
-						job.mu.Lock()
-						wantConv := job.conversationID
-						matchConv := wantConv != "" && ev.SessionID == wantConv
-						isHint := ev.ToolName == "conversations_updated" && (ev.SessionID == "" || matchConv)
-						isTurnDone := matchConv && (ev.Phase == "turn_completed" || ev.Phase == "session_ended")
-						if matchConv {
-							job.recordDaemonEventLocked(ev)
-						} else if isHint {
-							job.lastActivityAt = time.Now()
-						}
-						job.mu.Unlock()
+				for ev := range evCh {
+					job.mu.Lock()
+					wantConv := job.conversationID
+					matchConv := wantConv != "" && ev.SessionID == wantConv
+					isHint := ev.ToolName == "conversations_updated" && (ev.SessionID == "" || matchConv)
+					isTurnDone := matchConv && (ev.Phase == "turn_completed" || ev.Phase == "session_ended")
+					if matchConv {
+						job.recordDaemonEventLocked(ev)
+					} else if isHint {
+						job.lastActivityAt = time.Now()
+					}
+					snap, forceSnap, hasSnap := job.takePendingLiveSnapshotLocked(time.Now())
+					job.mu.Unlock()
 
-						if isTurnDone {
-							turnDone.Store(true)
-						}
-						if isHint || isTurnDone {
-							select {
-							case hints <- struct{}{}:
-							default:
-							}
+					if hasSnap {
+						s.writeLiveStatusSnapshot(snap, forceSnap)
+					}
+					if isTurnDone {
+						turnDone.Store(true)
+					}
+					if isHint || isTurnDone {
+						select {
+						case hints <- struct{}{}:
+						default:
 						}
 					}
-				}()
-			}
+				}
+			}()
 		}
 
 		final, err := s.backend.StreamQuery(jobCtx, queryParams, func(ch proto.ChatStreamChunk) error {
-			job.mu.Lock()
-			defer job.mu.Unlock()
 			now := time.Now()
+			job.mu.Lock()
 			if ch.Delta != "" {
-				job.streamedText.WriteString(ch.Delta)
+				job.appendStreamedTextLocked(ch.Delta)
 				job.lastActivityAt = now
 			} else if ch.Text != "" {
-				job.streamedText.Reset()
-				job.streamedText.WriteString(ch.Text)
+				job.setStreamedTextLocked(ch.Text)
 				job.lastActivityAt = now
 			}
 			if ch.ThoughtsDelta != "" {
-				job.thoughts.WriteString(ch.ThoughtsDelta)
+				job.appendThoughtsLocked(ch.ThoughtsDelta)
 				job.lastActivityAt = now
 				if tail := tailRunes(job.thoughts.String(), 120); tail != "" {
 					job.emitProgressLocked("사고 중: " + tail)
 				}
 			} else if ch.Thoughts != "" {
-				job.thoughts.Reset()
-				job.thoughts.WriteString(ch.Thoughts)
+				job.setThoughtsLocked(ch.Thoughts)
 				job.lastActivityAt = now
 				if tail := tailRunes(ch.Thoughts, 120); tail != "" {
 					job.emitProgressLocked("사고 중: " + tail)
@@ -1419,6 +1678,11 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 				job.targetDevice = ch.TargetDeviceName
 			}
 			job.appendActivitiesLocked(ch.ToolActivities)
+			snap, forceSnap, hasSnap := job.takePendingLiveSnapshotLocked(now)
+			job.mu.Unlock()
+			if hasSnap {
+				s.writeLiveStatusSnapshot(snap, forceSnap)
+			}
 			return nil
 		})
 
@@ -1439,7 +1703,7 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 				job.statusText = st
 			}
 			if final.Thoughts != "" && job.thoughts.Len() == 0 {
-				job.thoughts.WriteString(final.Thoughts)
+				job.setThoughtsLocked(final.Thoughts)
 			}
 			job.appendActivitiesLocked(final.ToolActivities)
 		}
@@ -1452,18 +1716,22 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 		}
 		convID := job.conversationID
 		isCancelled := job.status == bridgeJobCancelled
+		postSnap, postForce, hasPostSnap := job.takePendingLiveSnapshotLocked(time.Now())
 		job.mu.Unlock()
+		if hasPostSnap {
+			s.writeLiveStatusSnapshot(postSnap, postForce)
+		}
 
 		shouldRecover := agentTask && convID != "" && !isCancelled && !errors.Is(err, context.Canceled) &&
 			((err == nil && strings.TrimSpace(body) == "") || (err != nil && isStreamEOFError(err)))
 		if shouldRecover {
+			now := time.Now()
 			job.mu.Lock()
 			job.phase = "recovering"
-			job.lastActivityAt = time.Now()
-			if job.onLiveUpdate != nil {
-				job.onLiveUpdate(true)
-			}
+			job.lastActivityAt = now
+			recSnap := job.liveStatusSnapshotLocked(now)
 			job.mu.Unlock()
+			s.writeLiveStatusSnapshot(recSnap, true)
 
 			recBody, recErr := s.recoverAgentTurn(jobCtx, job, convID, queryParams.ParentRequestID, liveHints, &turnDone, &sseAlive)
 			if recErr == nil && strings.TrimSpace(recBody) != "" {
@@ -1491,6 +1759,12 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 			job.status = bridgeJobCompleted
 			job.finalResult = formatRunResult(body, job.conversationID, job.modelAttr, job.targetDevice, job.agentTask, job.activities)
 		}
+		// 완료 후 중간 스트림 버퍼를 해제해 완료 작업 캐시의 메모리 점유를 억제한다.
+		job.streamedText.Reset()
+		job.thoughts.Reset()
+		job.seenTools = nil
+		job.activities = nil
+		job.daemonMCPDetails = nil
 		job.mu.Unlock()
 
 		s.jobsMu.Lock()
@@ -1519,6 +1793,9 @@ func (s *BridgeServer) getDaemonHTTPClient(sock string) *http.Client {
 	if s.daemonHTTP != nil && s.daemonHTTPPath == sock {
 		return s.daemonHTTP
 	}
+	if s.daemonHTTP != nil {
+		s.daemonHTTP.CloseIdleConnections()
+	}
 	s.daemonHTTPPath = sock
 	s.daemonHTTP = newDaemonUnixHTTPClient(sock)
 	return s.daemonHTTP
@@ -1529,6 +1806,10 @@ func (s *BridgeServer) subscribeDaemonEvents(ctx context.Context) (<-chan daemon
 	if sock == "" {
 		return nil, func() {}
 	}
+	connectTimeout := s.daemonConnectTimeout
+	if connectTimeout <= 0 {
+		connectTimeout = bridgeDefaultDaemonSubTimeout
+	}
 	subCtx, cancel := context.WithCancel(ctx)
 	client := s.getDaemonHTTPClient(sock)
 	req, err := http.NewRequestWithContext(subCtx, http.MethodGet, "http://unix/v1/remote/events", nil)
@@ -1536,7 +1817,16 @@ func (s *BridgeServer) subscribeDaemonEvents(ctx context.Context) (<-chan daemon
 		cancel()
 		return nil, func() {}
 	}
+	// 연결/응답 헤더 대기가 길어지면 SSE 구독을 포기하고 본문 스트림은 유지한다.
+	connectTimer := time.AfterFunc(connectTimeout, cancel)
 	resp, err := client.Do(req)
+	if !connectTimer.Stop() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancel()
+		return nil, func() {}
+	}
 	if err != nil {
 		cancel()
 		return nil, func() {}
@@ -1625,98 +1915,112 @@ func (s *BridgeServer) recoverAgentTurn(
 		lastStatus      string
 		lastThoughts    string
 		lastToolCount   int
+		consecutiveErrs int
 	)
 
 	for {
 		now = time.Now()
 		turns, err := s.backend.ListConversationTurns(ctx, convID, 1, "")
-		if err == nil && turns != nil && len(turns.Turns) > 0 {
-			turn := turns.Turns[0]
-			if parentReqID == "" || turn.RequestID != parentReqID {
-				progressed := false
-				job.mu.Lock()
-				if turn.ModelAttribution != "" {
-					job.modelAttr = turn.ModelAttribution
-				}
-				if st := strings.TrimSpace(turn.StatusText); st != "" && st != lastStatus {
-					lastStatus = st
-					job.statusText = st
-					job.lastActivityAt = now
-					job.emitProgressLocked(st)
-					progressed = true
-				}
-				if turn.Thoughts != "" && turn.Thoughts != lastThoughts {
-					lastThoughts = turn.Thoughts
-					job.thoughts.Reset()
-					job.thoughts.WriteString(turn.Thoughts)
-					job.lastActivityAt = now
-					if tail := tailRunes(turn.Thoughts, 120); tail != "" {
-						job.emitProgressLocked("사고 중: " + tail)
-					}
-					progressed = true
-				}
-				if job.appendActivitiesLocked(turn.ToolActivities) {
-					progressed = true
-				}
-				if len(turn.ToolActivities) > lastToolCount {
-					lastToolCount = len(turn.ToolActivities)
-					progressed = true
-				}
-				if turn.ModelText != "" {
-					job.streamedText.Reset()
-					job.streamedText.WriteString(turn.ModelText)
-				}
-				if job.lastActivityAt.After(lastActivity) {
-					lastActivity = job.lastActivityAt
-				}
-				job.mu.Unlock()
-
-				if progressed {
-					lastActivity = now
-				}
-
-				if trimmed := strings.TrimSpace(turn.ModelText); trimmed != "" {
-					switch turn.CompletenessState {
-					case proto.CompletenessComplete:
-						return turn.ModelText, nil
-					case proto.CompletenessPartial:
-						// 서버가 명시적으로 부분 생성(PARTIAL) 상태이므로 완료될 때까지 계속 대기한다.
-						if turn.ModelText != lastText {
-							lastText = turn.ModelText
-							lastActivity = now
-						}
-						textStableSince = time.Time{}
-					default:
-						// CompletenessState가 생략된 저장 턴은 첫 감지 직후 잘린 스냅샷일 수 있으므로
-						// 텍스트가 더 이상 변하지 않고 settleDelay 동안 안정화된 뒤 확정 반환한다.
-						if turn.ModelText != lastText {
-							lastText = turn.ModelText
-							textStableSince = now
-							lastActivity = now
-							if settleDelay == 0 {
-								return turn.ModelText, nil
-							}
-						} else {
-							need := settleDelay
-							if turnDone != nil && turnDone.Load() && need > 2*time.Second {
-								need = 2 * time.Second
-							}
-							if need <= 0 || now.Sub(textStableSince) >= need {
-								return turn.ModelText, nil
-							}
-						}
-					}
-				}
-				if turn.Aborted {
-					return "", fmt.Errorf("원격 작업이 중단되었습니다 (conversation_id=%s)", convID)
-				}
-			}
-		} else {
+		if err != nil {
+			consecutiveErrs++
 			job.mu.Lock()
 			if job.lastActivityAt.After(lastActivity) {
 				lastActivity = job.lastActivityAt
 			}
 			job.mu.Unlock()
+		} else {
+			consecutiveErrs = 0
+			if turns != nil && len(turns.Turns) > 0 {
+				turn := turns.Turns[0]
+				if parentReqID == "" || turn.RequestID != parentReqID {
+					progressed := false
+					job.mu.Lock()
+					if turn.ModelAttribution != "" {
+						job.modelAttr = turn.ModelAttribution
+					}
+					if st := strings.TrimSpace(turn.StatusText); st != "" && st != lastStatus {
+						lastStatus = st
+						job.statusText = st
+						job.lastActivityAt = now
+						job.emitProgressLocked(st)
+						progressed = true
+					}
+					if turn.Thoughts != "" && turn.Thoughts != lastThoughts {
+						lastThoughts = turn.Thoughts
+						job.setThoughtsLocked(turn.Thoughts)
+						job.lastActivityAt = now
+						if tail := tailRunes(turn.Thoughts, 120); tail != "" {
+							job.emitProgressLocked("사고 중: " + tail)
+						}
+						progressed = true
+					}
+					if job.appendActivitiesLocked(turn.ToolActivities) {
+						progressed = true
+					}
+					if len(turn.ToolActivities) > lastToolCount {
+						lastToolCount = len(turn.ToolActivities)
+						progressed = true
+					}
+					if turn.ModelText != "" {
+						job.setStreamedTextLocked(turn.ModelText)
+					}
+					if job.lastActivityAt.After(lastActivity) {
+						lastActivity = job.lastActivityAt
+					}
+					snap, forceSnap, hasSnap := job.takePendingLiveSnapshotLocked(now)
+					job.mu.Unlock()
+					if hasSnap {
+						s.writeLiveStatusSnapshot(snap, forceSnap)
+					}
+
+					if progressed {
+						lastActivity = now
+					}
+
+					// 중단된 턴은 부분 텍스트가 남아 있더라도 완료로 오판하지 않고 즉시 중단 오류를 반환한다.
+					if turn.Aborted {
+						return "", fmt.Errorf("원격 작업이 중단되었습니다 (conversation_id=%s)", convID)
+					}
+					if trimmed := strings.TrimSpace(turn.ModelText); trimmed != "" {
+						switch turn.CompletenessState {
+						case proto.CompletenessComplete:
+							return turn.ModelText, nil
+						case proto.CompletenessPartial:
+							// 서버가 명시적으로 부분 생성(PARTIAL) 상태이므로 완료될 때까지 계속 대기한다.
+							if turn.ModelText != lastText {
+								lastText = turn.ModelText
+								lastActivity = now
+							}
+							textStableSince = time.Time{}
+						default:
+							// CompletenessState가 생략된 저장 턴은 첫 감지 직후 잘린 스냅샷일 수 있으므로
+							// 텍스트가 더 이상 변하지 않고 settleDelay 동안 안정화된 뒤 확정 반환한다.
+							if turn.ModelText != lastText {
+								lastText = turn.ModelText
+								textStableSince = now
+								lastActivity = now
+								if settleDelay == 0 {
+									return turn.ModelText, nil
+								}
+							} else {
+								need := settleDelay
+								if turnDone != nil && turnDone.Load() && need > 2*time.Second {
+									need = 2 * time.Second
+								}
+								if need <= 0 || now.Sub(textStableSince) >= need {
+									return turn.ModelText, nil
+								}
+							}
+						}
+					}
+				}
+			} else {
+				job.mu.Lock()
+				if job.lastActivityAt.After(lastActivity) {
+					lastActivity = job.lastActivityAt
+				}
+				job.mu.Unlock()
+			}
 		}
 
 		if now.After(absDeadline) || now.Sub(lastActivity) >= idleTimeout {
@@ -1727,7 +2031,19 @@ func (s *BridgeServer) recoverAgentTurn(
 		}
 
 		waitStep := pollInterval
-		if strings.TrimSpace(lastText) != "" {
+		if consecutiveErrs > 0 {
+			shift := consecutiveErrs
+			if shift > 4 {
+				shift = 4
+			}
+			backoff := pollInterval << shift
+			if backoff > bridgeSSEFallbackInterval {
+				backoff = bridgeSSEFallbackInterval
+			}
+			if backoff > waitStep {
+				waitStep = backoff
+			}
+		} else if strings.TrimSpace(lastText) != "" {
 			// 응답 생성 중이거나 안정화 확인 중에는 빠르게 재조회해 완료 직후 지연을 줄인다.
 			fastStep := 2 * time.Second
 			if settleDelay > 0 && settleDelay/2 < fastStep {

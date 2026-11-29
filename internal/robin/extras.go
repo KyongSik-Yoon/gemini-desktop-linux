@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/proto"
 )
@@ -25,6 +26,10 @@ const (
 	PathGetUsageInfo             = "/assistant.mobile.robin.RobinService/GetUsageInfo"
 	PathCreateSharedConversation = "/assistant.mobile.robin.RobinService/CreateSharedConversation"
 	PathWriteFeedback            = "/assistant.mobile.robin.RobinService/WriteFeedback"
+	PathBranchConversation       = "/assistant.mobile.robin.RobinService/BranchConversation"
+	PathListSkills               = "/assistant.mobile.robin.RobinService/ListSkills"
+	PathSetSkillEnabled          = "/assistant.mobile.robin.RobinService/SetSkillEnabled"
+	PathCheckGeminiQuota         = "/assistant.mobile.robin.RobinService/CheckGeminiQuota"
 )
 
 // ListGeminiNotebooks는 서버에 저장된 사용자의 Gemini 노트북 목록을 조회한다.
@@ -236,6 +241,49 @@ func (c *Client) MarkConversationUnread(ctx context.Context, conversationID stri
 	reqBytes := proto.EncodeUpdateConversationUnreadRequest(c.buildChatMetadata(), conversationID, unread)
 	_, err := c.invokeUnary(ctx, PathUpdateConversation, reqBytes)
 	return err
+}
+
+// BranchConversation은 기존 대화의 특정 턴(requestID, responseID)에서 새 대화방으로 분기한다.
+func (c *Client) BranchConversation(ctx context.Context, conversationID, requestID, responseID string) (*proto.ConversationSummary, error) {
+	reqBytes := proto.EncodeBranchConversationRequest(c.buildChatMetadata(), conversationID, requestID, responseID)
+	respBytes, err := c.invokeUnary(ctx, PathBranchConversation, reqBytes)
+	if err != nil {
+		return nil, err
+	}
+	return proto.DecodeBranchConversationResponse(respBytes)
+}
+
+// ListSkills는 서버에 등록된 사용자 스킬 목록을 조회한다.
+func (c *Client) ListSkills(ctx context.Context, includeContent bool, pageSize int32, pageToken string) (*proto.ListSkillsResult, error) {
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	reqBytes := proto.EncodeListSkillsRequest(c.buildChatMetadata(), includeContent, pageSize, pageToken)
+	respBytes, err := c.invokeUnary(ctx, PathListSkills, reqBytes)
+	if err != nil {
+		return nil, err
+	}
+	return proto.DecodeListSkillsResponse(respBytes)
+}
+
+// SetSkillEnabled는 서버 스킬의 활성/비활성 상태를 전환한다.
+func (c *Client) SetSkillEnabled(ctx context.Context, skillID string, enabled bool) (*proto.RemoteSkill, error) {
+	reqBytes := proto.EncodeSetSkillEnabledRequest(c.buildChatMetadata(), skillID, enabled)
+	respBytes, err := c.invokeUnary(ctx, PathSetSkillEnabled, reqBytes)
+	if err != nil {
+		return nil, err
+	}
+	return proto.DecodeSetSkillEnabledResponse(respBytes)
+}
+
+// CheckGeminiQuota는 CheckGeminiQuota RPC로 모델/액션별 실시간 잔여 쿼터를 조회한다.
+func (c *Client) CheckGeminiQuota(ctx context.Context, contexts []proto.QuotaContext) (*proto.GeminiQuotaResult, error) {
+	reqBytes := proto.EncodeCheckGeminiQuotaRequest(c.buildChatMetadata(), contexts, time.Now().UnixMilli())
+	respBytes, err := c.invokeUnary(ctx, PathCheckGeminiQuota, reqBytes)
+	if err != nil {
+		return nil, err
+	}
+	return proto.DecodeCheckGeminiQuotaResponse(respBytes)
 }
 
 func isAllowedGoogleImageHost(host string) bool {

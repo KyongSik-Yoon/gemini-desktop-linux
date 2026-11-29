@@ -105,3 +105,20 @@ func TestGoldenProcessQueryResponseWithFutureExtension(t *testing.T) {
 		t.Fatalf("요약 포맷 오류: %s", FormatUnknownFields(unk))
 	}
 }
+
+func TestKnownClientGenerateRespFieldsIncludesProcessedFields(t *testing.T) {
+	b := NewBuilder()
+	b.AppendMessage(6, []byte{0x0a, 0x02, 'o', 'k'})  // status_update_response
+	b.AppendString(25, "bard_mode_1")                 // bard_mode_id
+	b.AppendMessage(34, []byte{0x12, 0x03, 'p', 'c', '1'}) // remote_device_target
+	b.AppendString(88, "truly-unknown")
+
+	fields, err := ParseFields(b.Bytes())
+	if err != nil {
+		t.Fatalf("ParseFields 실패: %v", err)
+	}
+	unk := CollectUnknownFields(fields, knownClientGenerateRespFields)
+	if len(unk) != 1 || unk[0].Num != 88 {
+		t.Fatalf("필드 6, 25, 34는 known으로 처리되어야 함: got=%+v", unk)
+	}
+}

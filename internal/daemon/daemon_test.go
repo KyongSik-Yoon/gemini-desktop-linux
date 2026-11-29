@@ -2,11 +2,15 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/auth"
+	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
 )
@@ -201,5 +205,124 @@ func TestHandleWakeUpReplacesIdleSession(t *testing.T) {
 	defer mu.Unlock()
 	if len(calls) != 2 || calls[0] != "tok_turn1" || calls[1] != "tok_turn2" {
 		t.Fatalf("실행 순서 불일치: %v", calls)
+	}
+}
+
+func TestRegisterWithBackoffRecoversAndReportsPresence(t *testing.T) {
+	var regAttempts atomic.Int32
+	var presenceCalls atomic.Int32
+
+	d := &Daemon{
+		cfg:                &config.Config{},
+		activeSessions:     make(map[string]*sessionEntry),
+		lastHintProbe:      make(map[string]time.Time),
+		subscribers:        make(map[chan robin.ToolExecEvent]struct{}),
+		initialRetryDelays: []time.Duration{5 * time.Millisecond, 10 * time.Millisecond},
+		registerDeviceFn: func(ctx context.Context) (*proto.RegisterDeviceResult, error) {
+			n := regAttempts.Add(1)
+			if n < 3 {
+				return nil, errors.New("offline")
+			}
+			return &proto.RegisterDeviceResult{TargetSurface: 9, DeliveryAddress: "secret-addr"}, nil
+		},
+		reportPresenceFn: func(ctx context.Context) error {
+			presenceCalls.Add(1)
+			return nil
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	d.registerWithBackoff(ctx)
+
+	if got := regAttempts.Load(); got != 3 {
+		t.Fatalf("RegisterDevice 재시도 횟수 불일치: got=%d want=3", got)
+	}
+	if got := presenceCalls.Load(); got != 1 {
+		t.Fatalf("등록 성공 후 Presence 보고가 1회 호출되어야 함: got=%d", got)
+	}
+	if d.RemoteStatus().LastSyncUnix == 0 {
+		t.Fatal("등록 성공 후 LastSyncUnix가 갱신되어야 함")
+	}
+}
+
+func TestSessionSeqIsolatedPerDaemonInstance(t *testing.T) {
+	d1 := &Daemon{
+		activeSessions: make(map[string]*sessionEntry),
+		lastHintProbe:  make(map[string]time.Time),
+	}
+	d2 := &Daemon{
+		activeSessions: make(map[string]*sessionEntry),
+		lastHintProbe:  make(map[string]time.Time),
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func(k string) {
+			defer wg.Done()
+			_, e, ok := d1.acquireWakeUpSession(context.Background(), k, "t")
+			if ok {
+				d1.releaseSession(k, e.id)
+			}
+		}("rk-a-" + string(rune('0'+i)))
+		go func(k string) {
+			defer wg.Done()
+			_, e, ok := d2.acquireWakeUpSession(context.Background(), k, "t")
+			if ok {
+				d2.releaseSession(k, e.id)
+			}
+		}("rk-b-" + string(rune('0'+i)))
+	}
+	wg.Wait()
+
+	if d1.sessionSeq.Load() != 4 || d2.sessionSeq.Load() != 4 {
+		t.Fatalf("인스턴스별 sessionSeq가 독립적으로 4여야 함: d1=%d d2=%d", d1.sessionSeq.Load(), d2.sessionSeq.Load())
+	}
+}
+
+func TestDaemonCloseIdempotent(t *testing.T) {
+	cfg := &config.Config{
+		DeviceID:   "TEST-DEV-CLOSE",
+		DeviceName: "TestLinux",
+	}
+	d := New(cfg, auth.NewManager())
+	if d.executor == nil || d.mcpReg == nil {
+		t.Fatal("New()는 executor와 mcpReg를 Daemon 필드에 보관해야 합니다")
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.Close()
+		}()
+	}
+	wg.Wait()
+	// 재호출 및 nil 필드 인스턴스에서도 패닉 없이 멱등해야 한다.
+	d.Close()
+	(&Daemon{}).Close()
+	var nilDaemon *Daemon
+	nilDaemon.Close()
+}
+
+func TestRenderSystemdUserServiceUnitEscaping(t *testing.T) {
+	exePath := `/opt/my "quoted"\dir/100%bin/gemini-remote`
+	pathEnv := `/usr/local/bin:/home/user/dir with space:/opt/a"b\c%d` + "\nInjected=1"
+
+	unit := renderSystemdUserServiceUnit(exePath, pathEnv)
+
+	wantExec := `ExecStart="/opt/my \"quoted\"\\dir/100%%bin/gemini-remote" serve`
+	if !strings.Contains(unit, wantExec) {
+		t.Fatalf("ExecStart 이스케이프 불일치:\nwant=%s\ngot:\n%s", wantExec, unit)
+	}
+	wantEnv := `Environment="PATH=/usr/local/bin:/home/user/dir with space:/opt/a\"b\\c%%dInjected=1"`
+	if !strings.Contains(unit, wantEnv) {
+		t.Fatalf("Environment PATH 이스케이프 불일치:\nwant=%s\ngot:\n%s", wantEnv, unit)
+	}
+	if strings.Contains(unit, "\nInjected=1") {
+		t.Fatalf("개행 문자가 유닛 지시문으로 주입되었습니다:\n%s", unit)
 	}
 }

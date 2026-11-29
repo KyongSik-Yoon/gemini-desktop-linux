@@ -73,9 +73,9 @@ const (
 // UIPreferences는 앱의 영속 환경설정(모델, 사고 수준, 테마, 언어, 개인 인텔리전스, 지침, 트레이 최소화, 사이드바 폭 등)이다.
 type UIPreferences struct {
 	SelectedModelID      string              `json:"selected_model_id,omitempty"`
-	ThinkingLevel        int32               `json:"thinking_level,omitempty"` // 0: 자동, 1: 낮음, 4: 보통, 2: 높음
-	ThemeMode            string              `json:"theme_mode,omitempty"`     // system, light, dark
-	Language             string              `json:"language,omitempty"`       // system, ko, en
+	ThinkingLevel        int32               `json:"thinking_level"` // 0: 자동, 1: 낮음, 4: 보통, 2: 높음
+	ThemeMode            string              `json:"theme_mode,omitempty"` // system, light, dark
+	Language             string              `json:"language,omitempty"`   // system, ko, en
 	PersonalIntelligence bool                `json:"personal_intelligence"`
 	CustomInstructions   string              `json:"custom_instructions,omitempty"`
 	CloseToTray          *bool               `json:"close_to_tray,omitempty"`
@@ -127,14 +127,25 @@ func (st *WorkspaceStore) load() {
 	readJSON("notebooks.json", &st.notebooks)
 	readJSON("schedules.json", &st.schedules)
 	readJSON("library.json", &st.library)
-	readJSON("ui_prefs.json", &st.prefs)
+
+	hasThinkingLevel := false
+	if data, err := os.ReadFile(filepath.Join(st.dir, "ui_prefs.json")); err == nil {
+		if err := json.Unmarshal(data, &st.prefs); err == nil {
+			var rawKeys map[string]json.RawMessage
+			if err := json.Unmarshal(data, &rawKeys); err == nil {
+				if rawVal, exists := rawKeys["thinking_level"]; exists && strings.TrimSpace(string(rawVal)) != "null" {
+					hasThinkingLevel = true
+				}
+			}
+		}
+	}
 	if st.prefs.ThemeMode == "" {
 		st.prefs.ThemeMode = "system"
 	}
 	if st.prefs.Language == "" {
 		st.prefs.Language = "system"
 	}
-	if st.prefs.ThinkingLevel == 0 {
+	if !hasThinkingLevel {
 		st.prefs.ThinkingLevel = proto.ThinkingLevelMedium
 	}
 	if st.prefs.CloseToTray == nil {
@@ -151,9 +162,7 @@ func (st *WorkspaceStore) load() {
 
 // --- UI 환경설정 ---
 
-func (st *WorkspaceStore) GetPreferences() UIPreferences {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+func (st *WorkspaceStore) clonePreferencesLocked() UIPreferences {
 	cp := st.prefs
 	if st.prefs.CloseToTray != nil {
 		v := *st.prefs.CloseToTray
@@ -170,6 +179,12 @@ func (st *WorkspaceStore) GetPreferences() UIPreferences {
 		cp.NotebookLinks[k] = list
 	}
 	return cp
+}
+
+func (st *WorkspaceStore) GetPreferences() UIPreferences {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.clonePreferencesLocked()
 }
 
 func (st *WorkspaceStore) PatchPreferences(patch map[string]any) (UIPreferences, error) {
@@ -217,9 +232,9 @@ func (st *WorkspaceStore) PatchPreferences(patch map[string]any) (UIPreferences,
 		}
 	}
 	if err := st.saveFileLocked("ui_prefs.json", st.prefs); err != nil {
-		return st.prefs, err
+		return st.clonePreferencesLocked(), err
 	}
-	return st.prefs, nil
+	return st.clonePreferencesLocked(), nil
 }
 
 func (st *WorkspaceStore) SetUnreadOverride(convID string, unread bool) error {
@@ -294,7 +309,16 @@ func (st *WorkspaceStore) ListNotebooks() []Notebook {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	out := make([]Notebook, len(st.notebooks))
-	copy(out, st.notebooks)
+	for i, nb := range st.notebooks {
+		cp := nb
+		if nb.Sources != nil {
+			cp.Sources = append([]string(nil), nb.Sources...)
+		}
+		if nb.ConversationIDs != nil {
+			cp.ConversationIDs = append([]string(nil), nb.ConversationIDs...)
+		}
+		out[i] = cp
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAtUnix > out[j].UpdatedAtUnix
 	})

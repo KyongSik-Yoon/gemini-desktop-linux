@@ -50,21 +50,29 @@ func (s *Server) SetRemoteController(ctrl RemoteController) {
 }
 
 func (s *Server) fallbackRemoteStatus() RemoteStatusSnapshot {
-	folders := append([]string{}, s.cfg.ConnectedFolders...)
-	mcps := make([]RemoteMCPServerStatus, 0, len(s.cfg.MCPServers))
-	for _, m := range s.cfg.MCPServers {
+	folders := s.cfg.CloneConnectedFolders()
+	if folders == nil {
+		folders = []string{}
+	}
+	cfgMCPs := s.cfg.CloneMCPServers()
+	mcps := make([]RemoteMCPServerStatus, 0, len(cfgMCPs))
+	for _, m := range cfgMCPs {
 		mcps = append(mcps, RemoteMCPServerStatus{
 			ServerID:    m.ServerID,
 			DisplayName: m.DisplayName,
 			Enabled:     m.Enabled,
 		})
 	}
+	toolCount := 0
+	if s.robinCli != nil {
+		toolCount = s.robinCli.ToolCount()
+	}
 	return RemoteStatusSnapshot{
 		DeviceID:         s.cfg.DeviceID,
 		DeviceName:       s.cfg.DeviceName,
 		RemoteEnabled:    s.cfg.IsRemoteEnabled(),
 		ActiveSessions:   []string{},
-		ToolCount:        s.robinCli.ToolCount(),
+		ToolCount:        toolCount,
 		ConnectedFolders: folders,
 		MCPServers:       mcps,
 		RecentEvents:     []robin.ToolExecEvent{},
@@ -90,8 +98,8 @@ func (s *Server) handleToggleRemote(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if err := s.remoteCtrl.SetRemoteEnabled(r.Context(), req.Enabled); err != nil {
@@ -121,8 +129,8 @@ func (s *Server) handleAddRemoteFolder(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if strings.TrimSpace(req.Path) == "" {
@@ -144,8 +152,8 @@ func (s *Server) handleRemoveRemoteFolder(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if strings.TrimSpace(req.Path) == "" {

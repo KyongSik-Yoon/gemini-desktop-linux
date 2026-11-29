@@ -31,7 +31,7 @@ import (
 const (
 	DefaultHost       = "robinfrontend-pa.googleapis.com"
 	BundleID          = "com.google.GeminiMacOS"
-	AppVersion        = "1.138.0.1315"
+	AppVersion        = "1.150.3.1601"
 	PathRegister      = "/assistant.mobile.robin.notify.GeminiNotifyService/RegisterDevice"
 	PathUnregister    = "/assistant.mobile.robin.notify.GeminiNotifyService/UnregisterDevice"
 	PathListDevices   = "/assistant.mobile.robin.notify.GeminiNotifyService/ListDevices"
@@ -40,8 +40,10 @@ const (
 )
 
 // ttlCallCache는 단일 값에 대한 짧은 TTL 캐시와 동시 호출(in-flight) 병합을 제공한다.
+// 세대 카운터(gen)를 통해 Invalidate() 이후 구세대 in-flight 응답이 캐시를 재오염시키는 것을 방지한다.
 type ttlCallCache[T any] struct {
 	mu       sync.Mutex
+	gen      uint64
 	val      T
 	hasVal   bool
 	cachedAt time.Time
@@ -71,6 +73,7 @@ func (tc *ttlCallCache[T]) GetOrDo(ctx context.Context, ttl time.Duration, fn fu
 			return zero, ctx.Err()
 		}
 	}
+	startGen := tc.gen
 	fl := &ttlFlight[T]{done: make(chan struct{})}
 	tc.inFlight = fl
 	tc.mu.Unlock()
@@ -81,14 +84,16 @@ func (tc *ttlCallCache[T]) GetOrDo(ctx context.Context, ttl time.Duration, fn fu
 		val, err := fn(runCtx)
 
 		tc.mu.Lock()
-		if err == nil {
+		if err == nil && tc.gen == startGen {
 			tc.val = val
 			tc.hasVal = true
 			tc.cachedAt = time.Now()
 		}
 		fl.val = val
 		fl.err = err
-		tc.inFlight = nil
+		if tc.inFlight == fl {
+			tc.inFlight = nil
+		}
 		tc.mu.Unlock()
 		close(fl.done)
 	}()
@@ -104,8 +109,10 @@ func (tc *ttlCallCache[T]) GetOrDo(ctx context.Context, ttl time.Duration, fn fu
 
 func (tc *ttlCallCache[T]) Invalidate() {
 	tc.mu.Lock()
+	tc.gen++
 	tc.hasVal = false
 	tc.cachedAt = time.Time{}
+	tc.inFlight = nil
 	tc.mu.Unlock()
 }
 
@@ -134,7 +141,13 @@ func NewClient(cfg *config.Config, authMgr *auth.Manager, executor *tools.Execut
 			MinVersion: tls.VersionTLS12,
 		},
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-			d := &tls.Dialer{Config: cfg}
+			d := &tls.Dialer{
+				NetDialer: &net.Dialer{
+					Timeout:   15 * time.Second,
+					KeepAlive: 30 * time.Second,
+				},
+				Config: cfg,
+			}
 			return d.DialContext(ctx, network, addr)
 		},
 		ReadIdleTimeout: 30 * time.Second,
@@ -230,6 +243,19 @@ func FrameGRPC(payload []byte) []byte {
 	return frame
 }
 
+const maxGRPCFrameSize = 64 * 1024 * 1024
+
+func readLimitedDecompressed(r io.Reader) ([]byte, bool, error) {
+	decomp, err := io.ReadAll(io.LimitReader(r, maxGRPCFrameSize+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(decomp) > maxGRPCFrameSize {
+		return nil, true, fmt.Errorf("압축 해제된 gRPC 프레임이 최대 크기(%d바이트)를 초과했습니다", maxGRPCFrameSize)
+	}
+	return decomp, false, nil
+}
+
 // ReadGRPCFrame은 io.Reader에서 단일 gRPC 프레임을 읽고 압축(flag=1) 시 자동 해제한다.
 func ReadGRPCFrame(r io.Reader) ([]byte, error) {
 	var hdr [5]byte
@@ -237,7 +263,7 @@ func ReadGRPCFrame(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	length := binary.BigEndian.Uint32(hdr[1:5])
-	if length > 64*1024*1024 {
+	if length > maxGRPCFrameSize {
 		return nil, fmt.Errorf("비정상적으로 큰 gRPC 프레임 길이: %d", length)
 	}
 	buf := make([]byte, length)
@@ -247,31 +273,45 @@ func ReadGRPCFrame(r io.Reader) ([]byte, error) {
 	if hdr[0] == 1 {
 		if gr, err := gzip.NewReader(bytes.NewReader(buf)); err == nil {
 			defer gr.Close()
-			if decomp, err := io.ReadAll(gr); err == nil {
+			if decomp, tooLarge, err := readLimitedDecompressed(gr); err == nil {
 				return decomp, nil
+			} else if tooLarge {
+				return nil, err
 			}
 		}
 		if zr, err := zlib.NewReader(bytes.NewReader(buf)); err == nil {
 			defer zr.Close()
-			if decomp, err := io.ReadAll(zr); err == nil {
+			if decomp, tooLarge, err := readLimitedDecompressed(zr); err == nil {
 				return decomp, nil
+			} else if tooLarge {
+				return nil, err
 			}
 		}
 		fr := flate.NewReader(bytes.NewReader(buf))
 		defer fr.Close()
-		if decomp, err := io.ReadAll(fr); err == nil {
+		if decomp, tooLarge, err := readLimitedDecompressed(fr); err == nil {
 			return decomp, nil
+		} else if tooLarge {
+			return nil, err
 		}
-		return nil, fmt.Errorf("압축된 gRPC 프레임 해제 실패 (len=%d, hex=%x)", len(buf), buf)
+		if isDebugWireEnabled() {
+			return nil, fmt.Errorf("압축된 gRPC 프레임 해제 실패 (len=%d, hex=%x)", len(buf), buf)
+		}
+		return nil, fmt.Errorf("압축된 gRPC 프레임 해제 실패 (len=%d)", len(buf))
 	} else if hdr[0] != 0 {
 		return nil, fmt.Errorf("알 수 없는 gRPC 프레임 플래그: %d", hdr[0])
 	}
 	return buf, nil
 }
 
-// invokeUnary는 HTTP/2 gRPC Unary 호출을 수행하고 실패 시 OnePlatform HTTP/Protobuf(/$rpc/...)로 폴백한다.
+// invokeUnary는 HTTP/2 gRPC Unary 호출을 수행하고 gRPC 미지원 응답 시 OnePlatform HTTP/Protobuf(/$rpc/...)로 폴백한다.
 // 서버가 401 또는 gRPC UNAUTHENTICATED(16)를 반환하면 OAuth 토큰을 강제 갱신해 1회 재시도한다.
 func (c *Client) invokeUnary(ctx context.Context, rpcPath string, reqPayload []byte) ([]byte, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	token, err := c.authMgr.AccessToken(ctx)
 	if err != nil {
 		return nil, err
@@ -285,7 +325,21 @@ func (c *Client) invokeUnary(ctx context.Context, rpcPath string, reqPayload []b
 	return body, err
 }
 
+func shouldFallbackToOnePlatform(statusCode int, contentType string) bool {
+	switch statusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnsupportedMediaType, http.StatusNotImplemented:
+		return true
+	case http.StatusOK:
+		return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "application/grpc")
+	default:
+		return false
+	}
+}
+
 func (c *Client) invokeUnaryOnce(ctx context.Context, rpcPath string, reqPayload []byte, token string) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	lang := c.locale()
 
 	// 1차 시도: 표준 HTTP/2 gRPC 프레이밍
@@ -302,36 +356,45 @@ func (c *Client) invokeUnaryOnce(ctx context.Context, rpcPath string, reqPayload
 	req.Header.Set("User-Agent", "grpc-c++/1.62.0 grpc-objc/1.62.0")
 
 	resp, err := c.h2Client.Do(req)
-	if err == nil {
-		ct := resp.Header.Get("Content-Type")
-		if resp.StatusCode == http.StatusUnauthorized {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			return nil, true, fmt.Errorf("gRPC 인증 오류 (HTTP 401)")
+	if err != nil {
+		return nil, false, fmt.Errorf("gRPC 호출 실패 (%s): %w", rpcPath, err)
+	}
+	ct := resp.Header.Get("Content-Type")
+	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, true, fmt.Errorf("gRPC 인증 오류 (HTTP 401)")
+	}
+	if resp.StatusCode == http.StatusOK && strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "application/grpc") {
+		msg, rerr := ReadGRPCFrame(resp.Body)
+		// HTTP/2 트레일러를 확실히 수신하기 위해 EOF까지 잔여 바이트를 소진한다.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		grpcStatus := resp.Trailer.Get("Grpc-Status")
+		if grpcStatus == "" {
+			grpcStatus = resp.Header.Get("Grpc-Status")
 		}
-		if resp.StatusCode == http.StatusOK && strings.HasPrefix(ct, "application/grpc") {
-			msg, rerr := ReadGRPCFrame(resp.Body)
-			// HTTP/2 트레일러를 확실히 수신하기 위해 EOF까지 잔여 바이트를 소진한다.
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			grpcStatus := resp.Trailer.Get("Grpc-Status")
-			if grpcStatus == "" {
-				grpcStatus = resp.Header.Get("Grpc-Status")
-			}
-			grpcMsg := resp.Trailer.Get("Grpc-Message")
-			if grpcMsg == "" {
-				grpcMsg = resp.Header.Get("Grpc-Message")
-			}
-			resp.Body.Close()
-			if rerr == nil && (grpcStatus == "" || grpcStatus == "0") {
-				return msg, false, nil
-			}
-			if grpcStatus != "" && grpcStatus != "0" {
-				return nil, grpcStatus == "16", fmt.Errorf("gRPC 오류 (status=%s, msg=%s)", grpcStatus, grpcMsg)
-			}
-		} else {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
+		grpcMsg := resp.Trailer.Get("Grpc-Message")
+		if grpcMsg == "" {
+			grpcMsg = resp.Header.Get("Grpc-Message")
 		}
+		resp.Body.Close()
+		if rerr == nil && (grpcStatus == "" || grpcStatus == "0") {
+			return msg, false, nil
+		}
+		if grpcStatus != "" && grpcStatus != "0" {
+			return nil, grpcStatus == "16", fmt.Errorf("gRPC 오류 (status=%s, msg=%s)", grpcStatus, grpcMsg)
+		}
+		return nil, false, fmt.Errorf("gRPC 응답 프레임 읽기 실패 (%s): %w", rpcPath, rerr)
+	}
+
+	rawErrBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if !shouldFallbackToOnePlatform(resp.StatusCode, ct) {
+		return nil, false, fmt.Errorf("gRPC 호출 실패 (%s, HTTP %d): %s", rpcPath, resp.StatusCode, string(rawErrBody))
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 
 	// 2차 폴백: Google OnePlatform `/$rpc/...` (application/x-protobuf)
@@ -391,13 +454,21 @@ func (c *Client) RegisterDevice(ctx context.Context) (*proto.RegisterDeviceResul
 		}
 	}
 
+	var toolDecls []proto.FunctionDecl
+	var skillDecls []proto.SkillDeclarationInfo
+	if c.executor != nil {
+		toolDecls = c.executor.Declarations()
+		skillDecls = c.executor.CollectSkillDeclarations()
+	}
+
 	desktopInfo := proto.EncodeDesktopDeviceInfo(proto.DesktopDeviceParams{
-		DeviceID:         strings.ToUpper(c.cfg.DeviceID),
-		DeviceName:       c.cfg.DeviceName,
-		ToolDeclarations: c.executor.Declarations(),
-		ConnectedFolders: c.cfg.CloneConnectedFolders(),
-		BootstrapFiles:   protoBootstrap,
-		BundledMcp:       bundledMcp,
+		DeviceID:          strings.ToUpper(c.cfg.DeviceID),
+		DeviceName:        c.cfg.DeviceName,
+		ToolDeclarations:  toolDecls,
+		ConnectedFolders:  c.cfg.CloneConnectedFolders(),
+		BootstrapFiles:    protoBootstrap,
+		BundledMcp:        bundledMcp,
+		SkillDeclarations: skillDecls,
 	})
 
 	reqBytes := proto.EncodeRegisterDeviceRequest(c.buildMetadata(), c.appVersion(), desktopInfo)
@@ -636,7 +707,13 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 	if err != nil {
 		return streamError, false, "", fmt.Errorf("ExecuteRemoteTools 스트림 연결 실패: %w", err)
 	}
-	defer resp.Body.Close()
+	var closeBodyOnce sync.Once
+	closeRespBody := func() {
+		closeBodyOnce.Do(func() {
+			_ = resp.Body.Close()
+		})
+	}
+	defer closeRespBody()
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -667,7 +744,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		rolloverTriggered = true
 		stateMu.Unlock()
 		fmt.Printf("[robin] 240초 선제적 스트림 롤오버 워치독 작동 -> 스트림 갱신 (routing_key=%s)\n", sessionRoutingKey)
-		_ = resp.Body.Close()
+		closeRespBody()
 	})
 	defer rolloverTimer.Stop()
 
@@ -741,6 +818,14 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		}
 
 		if len(ev.FunctionCalls) > 0 {
+			stateMu.Lock()
+			if rolloverTriggered {
+				stateMu.Unlock()
+				return streamRenewAcrossTurns, hadToolCalls, "0", nil
+			}
+			inToolExecution = true
+			stateMu.Unlock()
+
 			hadHealthyActivity = true
 			hadToolCalls = true
 			if hooks.OnIdle != nil {
@@ -749,15 +834,18 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			if hooks.OnToolCallStart != nil {
 				hooks.OnToolCallStart()
 			}
-			stateMu.Lock()
-			inToolExecution = true
-			stateMu.Unlock()
 
 			var results []proto.FunctionResponseInput
 			for i, fc := range ev.FunctionCalls {
-				fmt.Printf("[robin] 도구 실행 요청: %s (id=%s, args=%v)\n", fc.Name, fc.ID, fc.Args)
 				startedAt := time.Now()
 				argsBrief := summarizeToolArgs(fc.Args)
+				if isDebugWireEnabled() {
+					fmt.Printf("[robin] 도구 실행 요청: %s (id=%s, args=%v)\n", fc.Name, fc.ID, fc.Args)
+				} else if argsBrief != "" {
+					fmt.Printf("[robin] 도구 실행 요청: %s (id=%s, brief=%s)\n", fc.Name, fc.ID, argsBrief)
+				} else {
+					fmt.Printf("[robin] 도구 실행 요청: %s (id=%s)\n", fc.Name, fc.ID)
+				}
 				if hooks.OnToolEvent != nil {
 					hooks.OnToolEvent(ToolExecEvent{
 						SessionID:     sessionRoutingKey,

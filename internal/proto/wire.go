@@ -4,17 +4,22 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strings"
 	"time"
 )
 
-// Protobuf Wire Types
+// Protobuf Wire Types 및 안전 상한
 const (
 	WireVarint  = 0
 	WireFixed64 = 1
 	WireBytes   = 2
 	WireFixed32 = 5
+
+	maxStructDepth   = 64
+	maxProtoFieldNum = 536870911 // (1<<29) - 1, Protobuf 표준 최대 필드 번호
+	maxFieldsPerMsg  = 100000
 )
 
 // Builder는 수동 Protobuf 직렬화를 위한 경량 버퍼다.
@@ -45,12 +50,12 @@ func (b *Builder) AppendInt32(fieldNum uint32, v int32) {
 		return
 	}
 	b.AppendTag(fieldNum, WireVarint)
-	b.AppendVarint(uint64(uint32(v)))
+	b.AppendVarint(uint64(int64(v)))
 }
 
 func (b *Builder) AppendInt32Always(fieldNum uint32, v int32) {
 	b.AppendTag(fieldNum, WireVarint)
-	b.AppendVarint(uint64(uint32(v)))
+	b.AppendVarint(uint64(int64(v)))
 }
 
 func (b *Builder) AppendInt64(fieldNum uint32, v int64) {
@@ -148,12 +153,19 @@ func ParseFields(data []byte) ([]Field, error) {
 	var out []Field
 	i := 0
 	for i < len(data) {
+		if len(out) >= maxFieldsPerMsg {
+			return out, fmt.Errorf("단일 메시지 최대 필드 수(%d) 초과", maxFieldsPerMsg)
+		}
 		tag, n := binary.Uvarint(data[i:])
 		if n <= 0 {
 			return out, fmt.Errorf("잘못된 protobuf tag varint (offset=%d)", i)
 		}
 		i += n
-		fieldNum := uint32(tag >> 3)
+		fieldNum64 := tag >> 3
+		if fieldNum64 == 0 || fieldNum64 > maxProtoFieldNum {
+			return out, fmt.Errorf("유효하지 않은 protobuf 필드 번호=%d (offset=%d)", fieldNum64, i-n)
+		}
+		fieldNum := uint32(fieldNum64)
 		wireType := uint8(tag & 0x07)
 
 		switch wireType {
@@ -269,7 +281,14 @@ func EncodeValue(v any) []byte {
 
 // DecodeStruct는 google.protobuf.Struct 바이트를 map[string]any로 디코딩한다.
 func DecodeStruct(data []byte) map[string]any {
+	return decodeStructDepth(data, 0)
+}
+
+func decodeStructDepth(data []byte, depth int) map[string]any {
 	out := make(map[string]any)
+	if depth >= maxStructDepth {
+		return out
+	}
 	fields, err := ParseFields(data)
 	if err != nil {
 		return out
@@ -286,7 +305,7 @@ func DecodeStruct(data []byte) map[string]any {
 				if ef.Num == 1 && ef.WireType == WireBytes {
 					key = string(ef.Bytes)
 				} else if ef.Num == 2 && ef.WireType == WireBytes {
-					val = DecodeValue(ef.Bytes)
+					val = decodeValueDepth(ef.Bytes, depth)
 				}
 			}
 			if key != "" {
@@ -299,6 +318,13 @@ func DecodeStruct(data []byte) map[string]any {
 
 // DecodeValue는 google.protobuf.Value 바이트를 Go 값으로 디코딩한다.
 func DecodeValue(data []byte) any {
+	return decodeValueDepth(data, 0)
+}
+
+func decodeValueDepth(data []byte, depth int) any {
+	if depth >= maxStructDepth {
+		return nil
+	}
 	fields, err := ParseFields(data)
 	if err != nil {
 		return nil
@@ -314,13 +340,16 @@ func DecodeValue(data []byte) any {
 		case 4: // bool_value
 			return f.Varint != 0
 		case 5: // struct_value
-			return DecodeStruct(f.Bytes)
+			return decodeStructDepth(f.Bytes, depth+1)
 		case 6: // list_value
+			if depth+1 >= maxStructDepth {
+				return nil
+			}
 			var list []any
 			lf, _ := ParseFields(f.Bytes)
 			for _, item := range lf {
 				if item.Num == 1 && item.WireType == WireBytes {
-					list = append(list, DecodeValue(item.Bytes))
+					list = append(list, decodeValueDepth(item.Bytes, depth+1))
 				}
 			}
 			return list
@@ -439,24 +468,40 @@ type BootstrapFileInfo struct {
 // BundledMcpToolInfo는 DesktopDeviceInfo.BundledMcpServer.BundledMcpTool 구조체다.
 type BundledMcpToolInfo struct {
 	Name       string
-	SchemaHash string
+	SchemaHash int32
 }
 
 // BundledMcpServerInfo는 DesktopDeviceInfo.BundledMcpServer 구조체다.
 type BundledMcpServerInfo struct {
-	ServerID string
-	Enabled  bool
-	Tools    []BundledMcpToolInfo
+	ServerID        string
+	Enabled         bool
+	ManifestVersion int64
+	Tools           []BundledMcpToolInfo
 }
 
-// DesktopDeviceParams는 Assistant_Proactive_DesktopDeviceInfo(0xa011900) 생성 파라미터다.
+// SkillDeclarationInfo는 DesktopDeviceInfo.SkillDeclaration(field 11) 구조체다.
+// Gemini.app 1.150.3.1601 ASTPSkillDeclaration 실측 스키마:
+//
+//	1: string skill_namespace
+//	2: string name
+//	3: string description
+//	4: string content
+type SkillDeclarationInfo struct {
+	SkillNamespace string
+	Name           string
+	Description    string
+	Content        string
+}
+
+// DesktopDeviceParams는 Assistant_Proactive_DesktopDeviceInfo 생성 파라미터다.
 type DesktopDeviceParams struct {
-	DeviceID         string
-	DeviceName       string
-	ToolDeclarations []FunctionDecl
-	ConnectedFolders []string
-	BootstrapFiles   []BootstrapFileInfo
-	BundledMcp       []BundledMcpServerInfo
+	DeviceID          string
+	DeviceName        string
+	ToolDeclarations  []FunctionDecl
+	ConnectedFolders  []string
+	BootstrapFiles    []BootstrapFileInfo
+	BundledMcp        []BundledMcpServerInfo
+	SkillDeclarations []SkillDeclarationInfo
 }
 
 // EncodeDesktopDeviceInfo는 Assistant_Proactive_DesktopDeviceInfo 메시지를 인코딩한다.
@@ -495,12 +540,35 @@ func EncodeDesktopDeviceInfo(p DesktopDeviceParams) []byte {
 	consent.AppendInt32(2, 3)
 	b.AppendMessage(9, consent.Bytes())
 
-	// 10: bundled_mcp_servers { 1: server_id, 2: enabled (bool) }
+	// 10: bundled_mcp_servers { 1: server_id, 2: manifest_version(int64)/enabled, 3: repeated tools { 1: name, 2: schema_hash } }
 	for _, srv := range p.BundledMcp {
 		sb := NewBuilder()
 		sb.AppendString(1, srv.ServerID)
-		sb.AppendBool(2, srv.Enabled)
+		if srv.ManifestVersion > 0 {
+			sb.AppendInt64(2, srv.ManifestVersion)
+		} else {
+			sb.AppendBool(2, srv.Enabled)
+		}
+		for _, tool := range srv.Tools {
+			tb := NewBuilder()
+			tb.AppendString(1, tool.Name)
+			tb.AppendInt32(2, tool.SchemaHash)
+			sb.AppendMessage(3, tb.Bytes())
+		}
 		b.AppendMessage(10, sb.Bytes())
+	}
+
+	// 11: skill_declarations { 1: skill_namespace, 2: name, 3: description, 4: content }
+	for _, sk := range p.SkillDeclarations {
+		if strings.TrimSpace(sk.Name) == "" {
+			continue
+		}
+		skb := NewBuilder()
+		skb.AppendString(1, sk.SkillNamespace)
+		skb.AppendString(2, sk.Name)
+		skb.AppendString(3, sk.Description)
+		skb.AppendString(4, sk.Content)
+		b.AppendMessage(11, skb.Bytes())
 	}
 	return b.Bytes()
 }
@@ -1146,7 +1214,9 @@ func DecodeMultiWatchResponseBatchWithActivity(data []byte) ([]PunctualObjectCha
 						switch w.Num {
 						case 1: // WatchStart
 							hasWatchActivity = true
-							fmt.Printf("[punctual] 스트림 시작 확인 (stream=%d)\n", streamID)
+							if debugWireEnabled() {
+								fmt.Fprintf(os.Stderr, "[punctual] 스트림 시작 확인 (stream=%d)\n", streamID)
+							}
 						case 2: // ChangeBatch { 1: repeated ObjectChange }
 							hasWatchActivity = true
 							if w.WireType == WireBytes {
@@ -1181,7 +1251,9 @@ func DecodeMultiWatchResponseBatchWithActivity(data []byte) ([]PunctualObjectCha
 										msg = string(s.Bytes)
 									}
 								}
-								fmt.Printf("[punctual] 스트림 상태 응답 (stream=%d, field=%d, code=%d, msg=%s)\n", streamID, w.Num, code, msg)
+								if debugWireEnabled() {
+									fmt.Fprintf(os.Stderr, "[punctual] 스트림 상태 응답 (stream=%d, field=%d, code=%d, msg=%s)\n", streamID, w.Num, code, msg)
+								}
 								if streamID == 1 || streamID == 2 || streamID == 5 || streamID == 7 {
 									needsReconnect = true
 								}

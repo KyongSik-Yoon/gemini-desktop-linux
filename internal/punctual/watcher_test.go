@@ -1,11 +1,14 @@
 package punctual
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,5 +170,159 @@ func TestConsumeBackChannelPunctualCheckpointKeepsAlive(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("consumeBackChannel이 파이프 종료 후 제때 반환되지 않았습니다")
+	}
+}
+
+type fakeTokenProvider struct {
+	mu           sync.Mutex
+	token        string
+	refreshCount int
+}
+
+func (f *fakeTokenProvider) AccessToken(ctx context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.token, nil
+}
+
+func (f *fakeTokenProvider) ForceRefresh(ctx context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshCount++
+	f.token = fmt.Sprintf("fresh-tok-%d", f.refreshCount)
+	return f.token, nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func makeChooseServerResp(gsid string) []byte {
+	b := proto.NewBuilder()
+	b.AppendString(1, gsid)
+	return b.Bytes()
+}
+
+func TestWatcher401TriggersForceRefreshAcrossChannels(t *testing.T) {
+	tp := &fakeTokenProvider{token: "stale-0"}
+
+	var chooseCalls, fwdCalls, backCalls atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := &Watcher{
+		authMgr:         tp,
+		deviceID:        "DEV-1",
+		baseURL:         "https://signaler.test",
+		sessionMaxAge:   5 * time.Second,
+		readTimeout:     time.Second,
+		punctualTimeout: time.Second,
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				authHdr := req.Header.Get("Authorization")
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/chooseServer"):
+					n := chooseCalls.Add(1)
+					if n == 1 {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("expired")),
+						}, nil
+					}
+					if authHdr != "Bearer fresh-tok-1" {
+						t.Errorf("chooseServer 재시도 토큰 불일치: %q", authHdr)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(string(makeChooseServerResp("GSID-1")))),
+					}, nil
+
+				case req.Method == http.MethodPost:
+					n := fwdCalls.Add(1)
+					if n == 1 {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("expired fwd")),
+						}, nil
+					}
+					if authHdr != "Bearer fresh-tok-2" {
+						t.Errorf("ForwardChannel 재시도 토큰 불일치: %q", authHdr)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`[[0, ["c", "SID-OK", null, 8]]]`)),
+					}, nil
+
+				case req.Method == http.MethodGet:
+					n := backCalls.Add(1)
+					if n == 1 {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("expired back")),
+						}, nil
+					}
+					if authHdr != "Bearer fresh-tok-3" {
+						t.Errorf("BackChannel 재시도 토큰 불일치: %q", authHdr)
+					}
+					cancel()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				default:
+					t.Fatalf("예상치 못한 요청: %s %s", req.Method, req.URL.String())
+					return nil, nil
+				}
+			}),
+		},
+	}
+
+	_ = w.watchOnce(ctx, func(context.Context, *proto.WakeUpEvent) {})
+
+	tp.mu.Lock()
+	refreshes := tp.refreshCount
+	tp.mu.Unlock()
+	if refreshes != 3 {
+		t.Fatalf("chooseServer/ForwardChannel/BackChannel 각 401에서 ForceRefresh가 총 3회 호출되어야 함: got=%d", refreshes)
+	}
+	if chooseCalls.Load() != 2 || fwdCalls.Load() != 2 || backCalls.Load() != 2 {
+		t.Fatalf("각 단계별 401 재시도 횟수 불일치: choose=%d fwd=%d back=%d", chooseCalls.Load(), fwdCalls.Load(), backCalls.Load())
+	}
+}
+
+func TestReadBoundedLineEnforcesLimitAndTransportTimeouts(t *testing.T) {
+	// 1) 라인 길이 상한 초과 차단 검증
+	r := bufio.NewReaderSize(strings.NewReader(strings.Repeat("a", 200)+"\n"), 32)
+	if _, err := readBoundedLine(r, 128); err == nil || !strings.Contains(err.Error(), "라인 크기 초과") {
+		t.Fatalf("라인 길이 상한 초과 시 에러 기대, 실제=%v", err)
+	}
+
+	// 2) 버퍼 크기(32B)보다 크지만 상한(256B) 이하인 정상 라인 통과 검증
+	want := strings.Repeat("b", 100) + "\n"
+	r2 := bufio.NewReaderSize(strings.NewReader(want), 32)
+	got, err := readBoundedLine(r2, 256)
+	if err != nil || got != want {
+		t.Fatalf("정상 멀티-슬라이스 라인 읽기 실패: len=%d err=%v", len(got), err)
+	}
+
+	// 3) NewWatcher Transport 타임아웃 검증
+	w := NewWatcher(nil, "DEV-1")
+	tr, ok := w.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport 타입이 *http.Transport여야 함")
+	}
+	if tr.DialContext == nil {
+		t.Fatal("Transport.DialContext가 설정되어야 함")
+	}
+	if tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("ResponseHeaderTimeout이 30s여야 함: got=%v", tr.ResponseHeaderTimeout)
 	}
 }

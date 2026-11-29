@@ -12,8 +12,8 @@ import (
 
 	"github.com/sam/gemini-remote-linux/internal/auth"
 	"github.com/sam/gemini-remote-linux/internal/config"
-	"github.com/sam/gemini-remote-linux/internal/daemon"
 	"github.com/sam/gemini-remote-linux/internal/punctual"
+	"github.com/sam/gemini-remote-linux/internal/robin"
 )
 
 type doctorStatus string
@@ -67,9 +67,12 @@ func diagnoseErrorHint(checkName string, err error) string {
 	}
 }
 
-func runDoctorCheck(name string, fn func(context.Context) (doctorStatus, string, string)) doctorCheck {
+func runDoctorCheck(ctx context.Context, name string, fn func(context.Context) (doctorStatus, string, string)) doctorCheck {
 	t0 := time.Now()
-	checkCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	status, detail, hint := fn(checkCtx)
 	return doctorCheck{
@@ -90,11 +93,10 @@ func handleDoctor(ctx context.Context, cfg *config.Config, authMgr *auth.Manager
 	}
 
 	checks := make([]doctorCheck, 0, 7)
-	d := daemon.New(cfg, authMgr)
-	robinCli := d.RobinClient()
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
 
 	// 1. 설정 및 OAuth 자격증명 확인
-	checks = append(checks, runDoctorCheck("config_and_credentials", func(_ context.Context) (doctorStatus, string, string) {
+	checks = append(checks, runDoctorCheck(ctx, "config_and_credentials", func(_ context.Context) (doctorStatus, string, string) {
 		hasCreds := strings.TrimSpace(cfg.OAuthClientID) != "" && strings.TrimSpace(cfg.OAuthClientSecret) != ""
 		hasDevice := strings.TrimSpace(cfg.DeviceID) != ""
 		if !hasCreds {
@@ -110,21 +112,23 @@ func handleDoctor(ctx context.Context, cfg *config.Config, authMgr *auth.Manager
 
 	// 2. OAuth 토큰 유효성 및 갱신 점검
 	tokenOK := false
-	checks = append(checks, runDoctorCheck("oauth_token", func(c context.Context) (doctorStatus, string, string) {
-		tok, err := authMgr.AccessToken(c)
-		if err != nil {
-			return doctorFail, fmt.Sprintf("토큰 획득 실패: %v", err), diagnoseErrorHint("oauth_token", err)
-		}
-		if strings.TrimSpace(tok) == "" {
-			return doctorFail, "빈 액세스 토큰 반환됨", "gemini-remote login을 다시 실행해 주세요."
-		}
-		tokenOK = true
-		return doctorPass, "액세스 토큰 유효 (갱신 확인 완료)", ""
-	}))
+	if ctx.Err() == nil {
+		checks = append(checks, runDoctorCheck(ctx, "oauth_token", func(c context.Context) (doctorStatus, string, string) {
+			tok, err := authMgr.AccessToken(c)
+			if err != nil {
+				return doctorFail, fmt.Sprintf("토큰 획득 실패: %v", err), diagnoseErrorHint("oauth_token", err)
+			}
+			if strings.TrimSpace(tok) == "" {
+				return doctorFail, "빈 액세스 토큰 반환됨", "gemini-remote login을 다시 실행해 주세요."
+			}
+			tokenOK = true
+			return doctorPass, "액세스 토큰 유효 (갱신 확인 완료)", ""
+		}))
+	}
 
-	if tokenOK {
+	if tokenOK && ctx.Err() == nil {
 		// 3. Robin GetUserStatus (모델/버전 호환성 확인)
-		checks = append(checks, runDoctorCheck("robin_user_status", func(c context.Context) (doctorStatus, string, string) {
+		checks = append(checks, runDoctorCheck(ctx, "robin_user_status", func(c context.Context) (doctorStatus, string, string) {
 			res, err := robinCli.GetUserStatus(c)
 			if err != nil {
 				return doctorFail, fmt.Sprintf("GetUserStatus 실패: %v", err), diagnoseErrorHint("robin_user_status", err)
@@ -142,83 +146,90 @@ func handleDoctor(ctx context.Context, cfg *config.Config, authMgr *auth.Manager
 		}))
 
 		// 4. Robin ListConversations (읽기 전용 1건 조회)
-		checks = append(checks, runDoctorCheck("robin_conversations", func(c context.Context) (doctorStatus, string, string) {
-			res, err := robinCli.ListConversations(c, 1, "")
-			if err != nil {
-				return doctorFail, fmt.Sprintf("ListConversations 실패: %v", err), diagnoseErrorHint("robin_conversations", err)
-			}
-			return doctorPass, fmt.Sprintf("정상 (샘플 조회 %d건)", len(res.Conversations)), ""
-		}))
+		if ctx.Err() == nil {
+			checks = append(checks, runDoctorCheck(ctx, "robin_conversations", func(c context.Context) (doctorStatus, string, string) {
+				res, err := robinCli.ListConversations(c, 1, "")
+				if err != nil {
+					return doctorFail, fmt.Sprintf("ListConversations 실패: %v", err), diagnoseErrorHint("robin_conversations", err)
+				}
+				return doctorPass, fmt.Sprintf("정상 (샘플 조회 %d건)", len(res.Conversations)), ""
+			}))
+		}
 
 		// 5. GeminiNotifyService ListDevices (원격 기기 등록 상태 확인)
-		checks = append(checks, runDoctorCheck("robin_devices", func(c context.Context) (doctorStatus, string, string) {
-			devs, err := robinCli.ListDevices(c)
-			if err != nil {
-				return doctorFail, fmt.Sprintf("ListDevices 실패: %v", err), diagnoseErrorHint("robin_devices", err)
-			}
-			registeredSelf := false
-			for _, dev := range devs {
-				if strings.EqualFold(dev.DeviceID, cfg.DeviceID) {
-					registeredSelf = true
-					break
+		if ctx.Err() == nil {
+			checks = append(checks, runDoctorCheck(ctx, "robin_devices", func(c context.Context) (doctorStatus, string, string) {
+				devs, err := robinCli.ListDevices(c)
+				if err != nil {
+					return doctorFail, fmt.Sprintf("ListDevices 실패: %v", err), diagnoseErrorHint("robin_devices", err)
 				}
-			}
-			if !registeredSelf {
-				return doctorWarn,
-					fmt.Sprintf("등록 기기 %d대 중 현재 PC 미등록", len(devs)),
-					"폰에서 이 PC를 원격 제어하려면 'gemini-remote register'를 실행하세요."
-			}
-			return doctorPass, fmt.Sprintf("정상 (등록 기기 %d대, 현재 PC 등록 확인됨)", len(devs)), ""
-		}))
+				registeredSelf := false
+				for _, dev := range devs {
+					if strings.EqualFold(dev.DeviceID, cfg.DeviceID) {
+						registeredSelf = true
+						break
+					}
+				}
+				if !registeredSelf {
+					return doctorWarn,
+						fmt.Sprintf("등록 기기 %d대 중 현재 PC 미등록", len(devs)),
+						"폰에서 이 PC를 원격 제어하려면 'gemini-remote register'를 실행하세요."
+				}
+				return doctorPass, fmt.Sprintf("정상 (등록 기기 %d대, 현재 PC 등록 확인됨)", len(devs)), ""
+			}))
+		}
 
 		// 6. Punctual chooseServer 엔드포인트 확인
-		checks = append(checks, runDoctorCheck("punctual_choose_server", func(c context.Context) (doctorStatus, string, string) {
-			w := punctual.NewWatcher(authMgr, cfg.DeviceID)
-			if err := w.ProbeServer(c); err != nil {
-				return doctorFail, fmt.Sprintf("chooseServer 실패: %v", err), diagnoseErrorHint("punctual_choose_server", err)
-			}
-			return doctorPass, "Signaler Punctual 서버 세션 협상 정상", ""
-		}))
+		if ctx.Err() == nil {
+			checks = append(checks, runDoctorCheck(ctx, "punctual_choose_server", func(c context.Context) (doctorStatus, string, string) {
+				w := punctual.NewWatcher(authMgr, cfg.DeviceID)
+				if err := w.ProbeServer(c); err != nil {
+					return doctorFail, fmt.Sprintf("chooseServer 실패: %v", err), diagnoseErrorHint("punctual_choose_server", err)
+				}
+				return doctorPass, "Signaler Punctual 서버 세션 협상 정상", ""
+			}))
+		}
 	}
 
 	// 7. 로컬 데몬 Unix 소켓 헬스체크 (미실행 시 WARN)
-	checks = append(checks, runDoctorCheck("local_daemon_socket", func(c context.Context) (doctorStatus, string, string) {
-		sockPath, err := config.SocketPath()
-		if err != nil || sockPath == "" {
-			return doctorWarn, "소켓 경로를 결정할 수 없습니다.", ""
-		}
-		if _, err := os.Stat(sockPath); err != nil {
-			return doctorWarn, "로컬 데몬 소켓 미감지 (데몬 중지 상태)", "백그라운드 원격 연동·GUI를 쓰려면 'systemctl --user start gemini-remote.service'를 실행하세요."
-		}
-		cli := &http.Client{
-			Timeout: 3 * time.Second,
-			Transport: &http.Transport{
-				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(dctx, "unix", sockPath)
+	if ctx.Err() == nil {
+		checks = append(checks, runDoctorCheck(ctx, "local_daemon_socket", func(c context.Context) (doctorStatus, string, string) {
+			sockPath, err := config.SocketPath()
+			if err != nil || sockPath == "" {
+				return doctorWarn, "소켓 경로를 결정할 수 없습니다.", ""
+			}
+			if _, err := os.Stat(sockPath); err != nil {
+				return doctorWarn, "로컬 데몬 소켓 미감지 (데몬 중지 상태)", "백그라운드 원격 연동·GUI를 쓰려면 'systemctl --user start gemini-remote.service'를 실행하세요."
+			}
+			cli := &http.Client{
+				Timeout: 3 * time.Second,
+				Transport: &http.Transport{
+					DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+						var d net.Dialer
+						return d.DialContext(dctx, "unix", sockPath)
+					},
 				},
-			},
-		}
-		req, err := http.NewRequestWithContext(c, http.MethodGet, "http://unix/health", nil)
-		if err != nil {
-			return doctorFail, fmt.Sprintf("요청 생성 실패: %v", err), ""
-		}
-		resp, err := cli.Do(req)
-		if err != nil {
-			return doctorWarn, fmt.Sprintf("소켓 파일은 있으나 응답 없음: %v", err), "데몬을 재시작해 주세요: systemctl --user restart gemini-remote.service"
-		}
-		defer resp.Body.Close()
-		var payload struct {
-			OK bool `json:"ok"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || !payload.OK {
-			return doctorFail, fmt.Sprintf("/health 비정상 응답 (HTTP %d)", resp.StatusCode), "데몬 로그(journalctl --user -u gemini-remote)를 확인하세요."
-		}
-		return doctorPass, "로컬 IPC 소켓(/health) 응답 정상", ""
-	}))
+			}
+			req, err := http.NewRequestWithContext(c, http.MethodGet, "http://unix/health", nil)
+			if err != nil {
+				return doctorFail, fmt.Sprintf("요청 생성 실패: %v", err), ""
+			}
+			resp, err := cli.Do(req)
+			if err != nil {
+				return doctorWarn, fmt.Sprintf("소켓 파일은 있으나 응답 없음: %v", err), "데몬을 재시작해 주세요: systemctl --user restart gemini-remote.service"
+			}
+			defer resp.Body.Close()
+			var payload struct {
+				OK bool `json:"ok"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || !payload.OK {
+				return doctorFail, fmt.Sprintf("/health 비정상 응답 (HTTP %d)", resp.StatusCode), "데몬 로그(journalctl --user -u gemini-remote)를 확인하세요."
+			}
+			return doctorPass, "로컬 IPC 소켓(/health) 응답 정상", ""
+		}))
+	}
 
-	_ = ctx
-	allOK := true
+	allOK := ctx.Err() == nil
 	for _, ch := range checks {
 		if ch.Status == doctorFail {
 			allOK = false

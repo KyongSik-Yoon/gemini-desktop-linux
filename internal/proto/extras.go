@@ -482,7 +482,7 @@ func cleanArtifactPreview(raw string) string {
 			// 단일 줄 코드펜스 헤더만 있을 경우 펜스 토큰 제거
 			s = strings.TrimSpace(strings.TrimPrefix(s, "```"))
 			if sp := strings.IndexByte(s, ' '); sp > 0 && sp < 16 {
-				head := strings.ToLower(s[:sp])
+				head := asciiLowerString(s[:sp])
 				if head == "html" || head == "markdown" || head == "md" || head == "jsx" || head == "tsx" || head == "javascript" || head == "python" {
 					s = strings.TrimSpace(s[sp+1:])
 				}
@@ -490,28 +490,27 @@ func cleanArtifactPreview(raw string) string {
 		}
 	}
 	s = strings.TrimSpace(strings.TrimSuffix(s, "```"))
-	lower := strings.ToLower(s)
-	isHTML := strings.HasPrefix(lower, "<!doctype html") ||
-		strings.HasPrefix(lower, "<html") ||
-		strings.HasPrefix(lower, "<div") ||
-		strings.HasPrefix(lower, "<section") ||
-		strings.HasPrefix(lower, "<main") ||
-		strings.HasPrefix(lower, "<article") ||
-		strings.HasPrefix(lower, "<body") ||
-		strings.HasPrefix(lower, "<header") ||
-		strings.HasPrefix(lower, "<h1") ||
-		strings.HasPrefix(lower, "<svg")
+	isHTML := hasPrefixFoldASCII(s, "<!doctype html") ||
+		hasPrefixFoldASCII(s, "<html") ||
+		hasPrefixFoldASCII(s, "<div") ||
+		hasPrefixFoldASCII(s, "<section") ||
+		hasPrefixFoldASCII(s, "<main") ||
+		hasPrefixFoldASCII(s, "<article") ||
+		hasPrefixFoldASCII(s, "<body") ||
+		hasPrefixFoldASCII(s, "<header") ||
+		hasPrefixFoldASCII(s, "<h1") ||
+		hasPrefixFoldASCII(s, "<svg")
 	if isHTML {
 		// <title> 우선 추출, 없으면 <style>/<script>를 제외한 가시 텍스트 추출
-		if ti := strings.Index(lower, "<title>"); ti >= 0 {
+		if ti := indexFoldASCII(s, "<title>"); ti >= 0 {
 			rest := s[ti+len("<title>"):]
-			if end := strings.Index(strings.ToLower(rest), "</title>"); end >= 0 {
+			if end := indexFoldASCII(rest, "</title>"); end >= 0 {
 				if title := strings.TrimSpace(rest[:end]); title != "" {
 					return "HTML · " + title
 				}
 			}
 		}
-		if bi := strings.Index(lower, "<body"); bi >= 0 {
+		if bi := indexFoldASCII(s, "<body"); bi >= 0 {
 			if gt := strings.IndexByte(s[bi:], '>'); gt >= 0 {
 				s = s[bi+gt+1:]
 			}
@@ -521,23 +520,128 @@ func cleanArtifactPreview(raw string) string {
 	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
 }
 
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func asciiLowerString(s string) string {
+	b := []byte(s)
+	for i := range b {
+		b[i] = asciiLowerByte(b[i])
+	}
+	return string(b)
+}
+
+// hasPrefixFoldASCII는 비-ASCII 유니코드 바이트 길이를 변형하지 않고 ASCII 대소문자만 무시해 접두사를 비교한다.
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if asciiLowerByte(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldASCII는 소문자 ASCII 부분 문자열을 원본 s의 정확한 바이트 인덱스로 탐색한다.
+func indexFoldASCII(s, lowerSub string) int {
+	n := len(lowerSub)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	limit := len(s) - n
+	first := lowerSub[0]
+	for i := 0; i <= limit; i++ {
+		if asciiLowerByte(s[i]) != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if asciiLowerByte(s[i+j]) != lowerSub[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// findClosingBlockTagEnd는 </tagName ...> 닫는 태그의 끝 직후 바이트 오프셋을 반환한다.
+func findClosingBlockTagEnd(s, lowerTag string) int {
+	needle := "</" + lowerTag
+	pos := 0
+	for pos < len(s) {
+		idx := indexFoldASCII(s[pos:], needle)
+		if idx < 0 {
+			return -1
+		}
+		after := pos + idx + len(needle)
+		if after >= len(s) {
+			return -1
+		}
+		next := s[after]
+		if next == '>' {
+			return after + 1
+		}
+		if next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '/' {
+			if gt := strings.IndexByte(s[after:], '>'); gt >= 0 {
+				return after + gt + 1
+			}
+			return -1
+		}
+		pos = after
+	}
+	return -1
+}
+
 func stripHTMLTagsForPreview(s string) string {
 	var out strings.Builder
-	inTag := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if ch == '<' {
-			inTag = true
-			out.WriteByte(' ')
+	for i := 0; i < len(s); {
+		if s[i] != '<' {
+			out.WriteByte(s[i])
+			i++
 			continue
 		}
-		if ch == '>' {
-			inTag = false
-			continue
+		gt := strings.IndexByte(s[i+1:], '>')
+		if gt < 0 {
+			break
 		}
-		if !inTag {
-			out.WriteByte(ch)
+		tagContent := strings.TrimSpace(s[i+1 : i+1+gt])
+		tagEnd := i + 1 + gt + 1
+		out.WriteByte(' ')
+
+		// self-closing 태그(<script .../>)가 아닌 <style>/<script> 블록 본문은 통째로 건너뛴다.
+		if len(tagContent) > 0 && tagContent[0] != '/' && tagContent[len(tagContent)-1] != '/' {
+			nameEnd := 0
+			for nameEnd < len(tagContent) {
+				c := tagContent[nameEnd]
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' {
+					break
+				}
+				nameEnd++
+			}
+			tagName := asciiLowerString(tagContent[:nameEnd])
+			if tagName == "style" || tagName == "script" {
+				closeEnd := findClosingBlockTagEnd(s[tagEnd:], tagName)
+				if closeEnd < 0 {
+					break
+				}
+				i = tagEnd + closeEnd
+				continue
+			}
 		}
+		i = tagEnd
 	}
 	return out.String()
 }

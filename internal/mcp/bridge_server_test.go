@@ -1,12 +1,18 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,16 +66,87 @@ func (f *fakeBridgeBackend) StreamQuery(ctx context.Context, params proto.ChatQu
 	return f.streamFinal, nil
 }
 
+type bridgeTestSession struct {
+	t      *testing.T
+	inW    *io.PipeWriter
+	outSc  *bufio.Scanner
+	done   chan error
+	closed bool
+}
+
+func startBridgeSession(t *testing.T, srv *BridgeServer) *bridgeTestSession {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := srv.ServeStdio(context.Background(), inR, outW)
+		_ = outW.Close()
+		done <- err
+	}()
+	sc := bufio.NewScanner(outR)
+	sc.Buffer(make([]byte, 64*1024), 8<<20)
+	sess := &bridgeTestSession{
+		t:     t,
+		inW:   inW,
+		outSc: sc,
+		done:  done,
+	}
+	t.Cleanup(func() {
+		sess.close()
+	})
+	return sess
+}
+
+func (s *bridgeTestSession) sendRaw(line string) {
+	s.t.Helper()
+	if _, err := io.WriteString(s.inW, line+"\n"); err != nil {
+		s.t.Fatalf("요청 전송 실패: %v", err)
+	}
+}
+
+func (s *bridgeTestSession) readLine() string {
+	s.t.Helper()
+	if !s.outSc.Scan() {
+		s.t.Fatalf("응답 라인 읽기 실패: err=%v", s.outSc.Err())
+	}
+	return s.outSc.Text()
+}
+
+func (s *bridgeTestSession) call(req string) bridgeRPCResponse {
+	s.t.Helper()
+	s.sendRaw(req)
+	for {
+		line := s.readLine()
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			s.t.Fatalf("응답 JSON 파싱 실패 (%q): %v", line, err)
+		}
+		if _, isNotify := raw["method"]; isNotify {
+			continue
+		}
+		var resp bridgeRPCResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			s.t.Fatalf("응답 구조 파싱 실패 (%q): %v", line, err)
+		}
+		return resp
+	}
+}
+
+func (s *bridgeTestSession) close() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	_ = s.inW.Close()
+	<-s.done
+}
+
 func runBridgeRPC(t *testing.T, srv *BridgeServer, req string) bridgeRPCResponse {
 	t.Helper()
-	var out bytes.Buffer
-	if err := srv.ServeStdio(context.Background(), strings.NewReader(req+"\n"), &out); err != nil {
-		t.Fatalf("ServeStdio 실패: %v", err)
-	}
-	var resp bridgeRPCResponse
-	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
-		t.Fatalf("응답 JSON 파싱 실패 (%q): %v", out.String(), err)
-	}
+	sess := startBridgeSession(t, srv)
+	resp := sess.call(req)
+	sess.close()
 	return resp
 }
 
@@ -241,8 +318,9 @@ func TestBridgeServerAsyncJobDetachesAndCompletesOnWait(t *testing.T) {
 
 	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
 	srv.defaultWait = 20 * time.Millisecond
+	sess := startBridgeSession(t, srv)
 
-	runResp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"오래 걸리는 작업"}}}`)
+	runResp := sess.call(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"오래 걸리는 작업"}}}`)
 	if runResp.Error != nil {
 		t.Fatalf("run 오류: %+v", runResp.Error)
 	}
@@ -267,7 +345,7 @@ func TestBridgeServerAsyncJobDetachesAndCompletesOnWait(t *testing.T) {
 	// 작업을 완료시키고 gemini_remote_wait로 최종 결과를 회수한다.
 	close(release)
 	waitReq := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"gemini_remote_wait","arguments":{"job_id":"` + jobID + `","wait_seconds":5}}}`
-	waitResp := runBridgeRPC(t, srv, waitReq)
+	waitResp := sess.call(waitReq)
 	if waitResp.Error != nil {
 		t.Fatalf("wait 오류: %+v", waitResp.Error)
 	}
@@ -290,8 +368,9 @@ func TestBridgeServerCancelRunningJob(t *testing.T) {
 	}
 
 	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	sess := startBridgeSession(t, srv)
 
-	runResp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"취소 테스트","wait_seconds":0}}}`)
+	runResp := sess.call(`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"취소 테스트","wait_seconds":0}}}`)
 	<-started
 	runText := runResp.Result.(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	var runningPayload map[string]any
@@ -300,7 +379,7 @@ func TestBridgeServerCancelRunningJob(t *testing.T) {
 	}
 	jobID := runningPayload["job_id"].(string)
 
-	cancelResp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"gemini_remote_cancel","arguments":{"job_id":"`+jobID+`"}}}`)
+	cancelResp := sess.call(`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"gemini_remote_cancel","arguments":{"job_id":"` + jobID + `"}}}`)
 	if cancelResp.Error != nil {
 		t.Fatalf("cancel 오류: %+v", cancelResp.Error)
 	}
@@ -310,7 +389,7 @@ func TestBridgeServerCancelRunningJob(t *testing.T) {
 		t.Fatal("취소 신호가 StreamQuery 컨텍스트로 전파되지 않았습니다")
 	}
 
-	waitResp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"gemini_remote_wait","arguments":{"job_id":"`+jobID+`","wait_seconds":2}}}`)
+	waitResp := sess.call(`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"gemini_remote_wait","arguments":{"job_id":"` + jobID + `","wait_seconds":2}}}`)
 	resMap := waitResp.Result.(map[string]any)
 	if resMap["isError"] != true {
 		t.Fatalf("취소된 작업 wait 결과는 isError=true여야 합니다: %#v", resMap)
@@ -538,22 +617,17 @@ func TestBridgeServerProgressPayloadAndNotifications(t *testing.T) {
 	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
 	srv.daemonSocketPath = ""
 	srv.defaultWait = 80 * time.Millisecond
+	sess := startBridgeSession(t, srv)
 
-	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":40,"method":"logging/setLevel","params":{"level":"info"}}`,
-		`{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"진행 중계 테스트"},"_meta":{"progressToken":"tok-41"}}}`,
-	}, "\n") + "\n"
+	_ = sess.call(`{"jsonrpc":"2.0","id":40,"method":"logging/setLevel","params":{"level":"info"}}`)
+	sess.sendRaw(`{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"진행 중계 테스트"},"_meta":{"progressToken":"tok-41"}}}`)
 
-	var out bytes.Buffer
-	if err := srv.ServeStdio(context.Background(), strings.NewReader(reqs), &out); err != nil {
-		t.Fatalf("ServeStdio 실패: %v", err)
-	}
-	close(release)
-
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	var gotProgress, gotLog bool
 	var runResp bridgeRPCResponse
-	for _, line := range lines {
+	var rawLog strings.Builder
+	for {
+		line := sess.readLine()
+		rawLog.WriteString(line + "\n")
 		var raw map[string]any
 		if err := json.Unmarshal([]byte(line), &raw); err != nil {
 			t.Fatalf("라인 JSON 파싱 실패 (%q): %v", line, err)
@@ -577,14 +651,17 @@ func TestBridgeServerProgressPayloadAndNotifications(t *testing.T) {
 		_ = json.Unmarshal([]byte(line), &resp)
 		if string(resp.ID) == "41" {
 			runResp = resp
+			break
 		}
 	}
+	close(release)
+	sess.close()
 
 	if !gotProgress {
-		t.Fatalf("notifications/progress 알림이 전송되지 않았습니다: %s", out.String())
+		t.Fatalf("notifications/progress 알림이 전송되지 않았습니다: %s", rawLog.String())
 	}
 	if !gotLog {
-		t.Fatalf("notifications/message 로그 알림이 전송되지 않았습니다: %s", out.String())
+		t.Fatalf("notifications/message 로그 알림이 전송되지 않았습니다: %s", rawLog.String())
 	}
 	runText := runResp.Result.(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	var payload map[string]any
@@ -770,8 +847,9 @@ func TestBridgeServerAdaptiveWaitExtendsWhenIdleAndWakesOnChange(t *testing.T) {
 	srv.runEarlyMinWait = 0
 	srv.defaultWait = 45 * time.Millisecond
 	srv.waitIdleMax = 400 * time.Millisecond
+	sess := startBridgeSession(t, srv)
 
-	runResp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"적응형 wait 테스트"}}}`)
+	runResp := sess.call(`{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"적응형 wait 테스트"}}}`)
 	runText := runResp.Result.(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	var running map[string]any
 	if err := json.Unmarshal([]byte(runText), &running); err != nil {
@@ -786,7 +864,7 @@ func TestBridgeServerAdaptiveWaitExtendsWhenIdleAndWakesOnChange(t *testing.T) {
 	}()
 
 	start := time.Now()
-	waitResp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"gemini_remote_wait","arguments":{"job_id":"`+jobID+`"}}}`)
+	waitResp := sess.call(`{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"gemini_remote_wait","arguments":{"job_id":"` + jobID + `"}}}`)
 	elapsed := time.Since(start)
 	close(release)
 
@@ -830,9 +908,10 @@ func TestBridgeServerLiveStatusFileLifecycle(t *testing.T) {
 	srv.daemonSocketPath = ""
 	srv.SetLiveStatusDir(statusDir)
 	srv.defaultWait = 40 * time.Millisecond
+	sess := startBridgeSession(t, srv)
 
 	req := `{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"상태 파일 테스트"},"_meta":{"antigravity.google/conversation_id":"conv-abc-123"}}}`
-	runResp := runBridgeRPC(t, srv, req)
+	runResp := sess.call(req)
 	<-chunkSent
 	if runResp.Error != nil {
 		t.Fatalf("run 오류: %+v", runResp.Error)
@@ -856,7 +935,7 @@ func TestBridgeServerLiveStatusFileLifecycle(t *testing.T) {
 	jobID := running["job_id"].(string)
 
 	close(release)
-	_ = runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"gemini_remote_wait","arguments":{"job_id":"`+jobID+`","wait_seconds":2}}}`)
+	_ = sess.call(`{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"gemini_remote_wait","arguments":{"job_id":"` + jobID + `","wait_seconds":2}}}`)
 
 	deadline := time.Now().Add(1 * time.Second)
 	for {
@@ -867,5 +946,304 @@ func TestBridgeServerLiveStatusFileLifecycle(t *testing.T) {
 			t.Fatalf("작업 완료 후 실시간 상태 파일이 삭제되지 않았습니다: %s", livePath)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestBridgeServerServeStdioEOFCancelsJobsAndInFlight(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	fb := &fakeBridgeBackend{
+		streamFn: func(ctx context.Context, _ proto.ChatQueryParams, _ func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			return nil, ctx.Err()
+		},
+	}
+
+	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srv.daemonSocketPath = ""
+
+	inR, inW := io.Pipe()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeStdio(context.Background(), inR, &out)
+	}()
+
+	// wait_seconds=60으로 장기 대기 중인 요청을 보내고 곧바로 stdin EOF를 발생시킨다.
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"EOF 취소 테스트","wait_seconds":60}}}`+"\n")
+	<-started
+	_ = inW.Close()
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stdin EOF 시 백그라운드 작업이 즉시 취소되어야 합니다")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeStdio EOF 반환 오류: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stdin EOF 후 ServeStdio가 즉시 종료되어야 합니다")
+	}
+}
+
+func TestBridgeServerNotificationsCancelledCancelsInFlightRequest(t *testing.T) {
+	started := make(chan struct{})
+	fb := &fakeBridgeBackend{
+		streamFn: func(ctx context.Context, _ proto.ChatQueryParams, _ func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srv.daemonSocketPath = ""
+	sess := startBridgeSession(t, srv)
+
+	// 60초 대기 요청을 시작한 뒤 notifications/cancelled로 해당 requestId를 취소한다.
+	start := time.Now()
+	sess.sendRaw(`{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"요청 취소","wait_seconds":60}}}`)
+	<-started
+	sess.sendRaw(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":91,"reason":"user cancelled"}}`)
+
+	line := sess.readLine()
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("notifications/cancelled로 대기 요청이 즉시 반환되어야 합니다: elapsed=%v", elapsed)
+	}
+	var resp bridgeRPCResponse
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		t.Fatalf("응답 파싱 실패 (%q): %v", line, err)
+	}
+	if string(resp.ID) != "91" {
+		t.Fatalf("응답 ID 불일치: got=%s want=91", string(resp.ID))
+	}
+}
+
+func TestBridgeServerParseErrorNullIDAndToolsCallNotificationSilent(t *testing.T) {
+	srv := NewBridgeServer(&fakeBridgeBackend{}, func() (*config.Config, error) {
+		return &config.Config{DeviceID: "dev-1", DeviceName: "box"}, nil
+	})
+	sess := startBridgeSession(t, srv)
+
+	// 1) JSON 파싱 오류 시 id: null 포함 확인
+	sess.sendRaw(`{invalid-json`)
+	errLine := sess.readLine()
+	if !strings.Contains(errLine, `"id":null`) || !strings.Contains(errLine, `-32700`) {
+		t.Fatalf("JSON-RPC 2.0 파싱 오류 응답에 id:null 및 -32700이 포함되어야 합니다: %s", errLine)
+	}
+
+	// 2) ID가 없는 tools/call notification은 응답을 전송하지 않아야 함
+	sess.sendRaw(`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"gemini_remote_status","arguments":{}}}`)
+	// 뒤이어 ping을 보내 응답이 ping에 대한 것뿐인지 검증
+	pingResp := sess.call(`{"jsonrpc":"2.0","id":102,"method":"ping"}`)
+	if string(pingResp.ID) != "102" || pingResp.Error != nil {
+		t.Fatalf("notification 이후 ping 응답 불일치: %+v", pingResp)
+	}
+}
+
+func TestBridgeServerDaemonSSEHangDoesNotBlockStreamQuery(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "hang.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("테스트 unix 소켓 생성 실패: %v", err)
+	}
+	var accepted sync.WaitGroup
+	stopServer := make(chan struct{})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go func(c net.Conn) {
+				defer accepted.Done()
+				defer c.Close()
+				// 연결만 수락하고 HTTP 응답 헤더를 보내지 않아 hang 시뮬레이션
+				<-stopServer
+			}(conn)
+		}
+	}()
+	defer func() {
+		close(stopServer)
+		_ = ln.Close()
+		accepted.Wait()
+	}()
+
+	fb := &fakeBridgeBackend{
+		streamFinal: &proto.ChatStreamChunk{Type: "done", Text: "즉시 완료", ConversationID: "c_fast"},
+	}
+	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srv.daemonSocketPath = sockPath
+	srv.daemonConnectTimeout = 150 * time.Millisecond
+	defer srv.Close()
+
+	start := time.Now()
+	resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"빠른 응답","wait_seconds":2}}}`)
+	elapsed := time.Since(start)
+	if resp.Error != nil {
+		t.Fatalf("run 오류: %+v", resp.Error)
+	}
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("데몬 SSE hang이 StreamQuery를 블로킹했습니다: elapsed=%v", elapsed)
+	}
+	text := resp.Result.(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "즉시 완료") {
+		t.Fatalf("응답 본문 불일치: %q", text)
+	}
+}
+
+func TestBridgeServerLiveStatusStaleCleanupAndNoResurrection(t *testing.T) {
+	statusDir := t.TempDir()
+	staleTmp := filepath.Join(statusDir, ".mcp-live-status-old.tmp")
+	staleTxt := filepath.Join(statusDir, "mcp-live-status-stale.txt")
+	freshTxt := filepath.Join(statusDir, "mcp-live-status-fresh.txt")
+	for _, p := range []string{staleTmp, staleTxt, freshTxt} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatalf("테스트 파일 생성 실패: %v", err)
+		}
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	_ = os.Chtimes(staleTxt, oldTime, oldTime)
+
+	srv := NewBridgeServer(&fakeBridgeBackend{}, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srv.SetLiveStatusDir(statusDir)
+
+	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+		t.Fatalf("잔여 .tmp 파일이 정리되어야 합니다")
+	}
+	if _, err := os.Stat(staleTxt); !os.IsNotExist(err) {
+		t.Fatalf("오래된 stale 상태 파일이 정리되어야 합니다")
+	}
+	if _, err := os.Stat(freshTxt); err != nil {
+		t.Fatalf("최근 상태 파일은 유지되어야 합니다: %v", err)
+	}
+
+	// 완료된 작업의 지연 하트비트 스냅샷이 상태 파일을 되살리지 않아야 한다.
+	doneJob := &bridgeJob{
+		id:           "job_done",
+		clientConvID: "conv-no-resurrect",
+		status:       bridgeJobCompleted,
+		startedAt:    time.Now(),
+		phase:        "streaming",
+	}
+	srv.jobsMu.Lock()
+	srv.jobs[doneJob.id] = doneJob
+	srv.jobsMu.Unlock()
+
+	srv.writeLiveStatusSnapshot(liveStatusSnapshot{
+		ClientConvID: "conv-no-resurrect",
+		JobID:        doneJob.id,
+		StartedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
+		Phase:        "streaming",
+		Summary:      "부활하면 안 됨",
+	}, true)
+
+	livePath := filepath.Join(statusDir, "mcp-live-status-conv-no-resurrect.txt")
+	if _, err := os.Stat(livePath); !os.IsNotExist(err) {
+		t.Fatalf("완료된 작업의 상태 파일이 부활했습니다: %s", livePath)
+	}
+}
+
+func TestBridgeServerRecoverAbortedTurnAndErrorBackoff(t *testing.T) {
+	// 1) Aborted=true인 턴은 부분 텍스트가 있어도 중단 오류로 처리되어야 한다.
+	fbAbort := &fakeBridgeBackend{
+		streamFn: func(_ context.Context, _ proto.ChatQueryParams, _ func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+			return &proto.ChatStreamChunk{Type: "done", Text: "", ConversationID: "c_abort"}, nil
+		},
+		turnsFn: func(_ context.Context, convID string) (*proto.ListConversationTurnsResult, error) {
+			return &proto.ListConversationTurnsResult{
+				Turns: []proto.ConversationTurn{{
+					ConversationID:    convID,
+					RequestID:         "r_abort",
+					ModelText:         "중단 직전 부분 출력",
+					CompletenessState: proto.CompletenessComplete,
+					Aborted:           true,
+				}},
+			}, nil
+		},
+	}
+	srvAbort := NewBridgeServer(fbAbort, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srvAbort.daemonSocketPath = ""
+	srvAbort.recoveryPollInterval = 10 * time.Millisecond
+	srvAbort.recoverySettleDelay = 0
+
+	resp := runBridgeRPC(t, srvAbort, `{"jsonrpc":"2.0","id":120,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"중단 테스트","wait_seconds":2}}}`)
+	resMap := resp.Result.(map[string]any)
+	if resMap["isError"] != true {
+		t.Fatalf("Aborted 턴은 완료가 아니라 isError=true여야 합니다: %#v", resMap)
+	}
+	text := resMap["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "중단") {
+		t.Fatalf("중단 오류 문구 누락: %q", text)
+	}
+
+	// 2) ListConversationTurns 연속 실패 시 백오프가 적용되어 폴링 횟수가 억제되어야 한다.
+	var errCalls atomic.Int32
+	fbBackoff := &fakeBridgeBackend{
+		streamFn: func(_ context.Context, _ proto.ChatQueryParams, _ func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+			return &proto.ChatStreamChunk{Type: "done", Text: "", ConversationID: "c_backoff"}, nil
+		},
+		turnsFn: func(_ context.Context, _ string) (*proto.ListConversationTurnsResult, error) {
+			errCalls.Add(1)
+			return nil, errors.New("temporary rpc error")
+		},
+	}
+	srvBackoff := NewBridgeServer(fbBackoff, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srvBackoff.daemonSocketPath = ""
+	srvBackoff.recoveryPollInterval = 10 * time.Millisecond
+	srvBackoff.recoveryIdleTimeout = 130 * time.Millisecond
+	srvBackoff.recoveryMaxWait = 1 * time.Second
+
+	_ = runBridgeRPC(t, srvBackoff, `{"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"백오프 테스트","wait_seconds":2}}}`)
+	// 백오프 없이 10ms마다 돌면 130ms 동안 13회 이상 호출되지만, 20ms+40ms+80ms 백오프 적용 시 5회 이하로 억제된다.
+	if got := errCalls.Load(); got > 6 {
+		t.Fatalf("연속 실패 백오프가 적용되지 않았습니다: calls=%d", got)
+	}
+}
+
+func TestBridgeJobBufferCapsAndPostDoneCleanup(t *testing.T) {
+	job := &bridgeJob{
+		id:        "job_cap",
+		status:    bridgeJobRunning,
+		seenTools: make(map[string]int),
+	}
+	job.mu.Lock()
+	job.appendThoughtsLocked(strings.Repeat("생각", bridgeMaxThoughtsBytes))
+	if job.thoughts.Len() > bridgeMaxThoughtsBytes {
+		job.mu.Unlock()
+		t.Fatalf("thoughts 상한 초과: got=%d max=%d", job.thoughts.Len(), bridgeMaxThoughtsBytes)
+	}
+	acts := make([]proto.RemoteToolActivity, bridgeMaxActivities+50)
+	for i := range acts {
+		acts[i] = proto.RemoteToolActivity{ID: string(rune('a'+i%26)) + "_" + strings.Repeat("x", 2) + time.Duration(i).String(), Name: "tool"}
+	}
+	job.appendActivitiesLocked(acts)
+	if len(job.activities) > bridgeMaxActivities {
+		job.mu.Unlock()
+		t.Fatalf("activities 상한 초과: got=%d max=%d", len(job.activities), bridgeMaxActivities)
+	}
+	job.mu.Unlock()
+
+	// 완료 후 중간 스트림 버퍼가 해제되는지 확인한다.
+	fb := &fakeBridgeBackend{
+		streamChunks: []proto.ChatStreamChunk{{Type: "data", Delta: "본문", ThoughtsDelta: "중간 사고"}},
+		streamFinal:  &proto.ChatStreamChunk{Type: "done", Text: "최종 응답", ConversationID: "c_clean"},
+	}
+	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srv.daemonSocketPath = ""
+	j := srv.startJob(proto.ChatQueryParams{Text: "hi"}, false, "", "")
+	<-j.done
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.streamedText.Len() != 0 || j.thoughts.Len() != 0 || j.activities != nil {
+		t.Fatalf("완료 후 중간 스트림 버퍼가 해제되어야 합니다: streamed=%d thoughts=%d acts=%d", j.streamedText.Len(), j.thoughts.Len(), len(j.activities))
 	}
 }

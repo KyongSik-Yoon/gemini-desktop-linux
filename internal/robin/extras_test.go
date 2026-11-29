@@ -1,10 +1,19 @@
 package robin
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/auth"
+	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 )
 
@@ -94,5 +103,221 @@ func TestDedupAppArtifacts(t *testing.T) {
 	got := dedupAppArtifacts(in)
 	if len(got) != 3 {
 		t.Fatalf("아티팩트 중복 제거 실패: 예상 3개, 실제 %d개 (%+v)", len(got), got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newTestAuthManager(t *testing.T) *auth.Manager {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	m := auth.NewManager()
+	if err := m.ImportToken(context.Background(), "ya29.test-token"); err != nil {
+		t.Fatalf("테스트 토큰 초기화 실패: %v", err)
+	}
+	return m
+}
+
+func TestTTLCallCacheGenerationPreventsStalePollution(t *testing.T) {
+	var cache ttlCallCache[string]
+	started := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var calls atomic.Int32
+
+	oldDone := make(chan string, 1)
+	go func() {
+		v, err := cache.GetOrDo(context.Background(), time.Minute, func(ctx context.Context) (string, error) {
+			calls.Add(1)
+			close(started)
+			<-releaseOld
+			return "stale-value", nil
+		})
+		if err != nil {
+			t.Errorf("구세대 호출 실패: %v", err)
+		}
+		oldDone <- v
+	}()
+
+	<-started
+	// in-flight 도중 캐시 무효화
+	cache.Invalidate()
+
+	// 새 세대 요청은 구세대에 합류하지 않고 최신 값을 가져와야 한다.
+	fresh, err := cache.GetOrDo(context.Background(), time.Minute, func(ctx context.Context) (string, error) {
+		calls.Add(1)
+		return "fresh-value", nil
+	})
+	if err != nil || fresh != "fresh-value" {
+		t.Fatalf("새 세대 값 불일치: val=%q err=%v", fresh, err)
+	}
+
+	// 이제 구세대가 늦게 완료되어도 캐시를 덮어쓰지 않아야 한다.
+	close(releaseOld)
+	if gotOld := <-oldDone; gotOld != "stale-value" {
+		t.Fatalf("구세대 반환값 불일치: %q", gotOld)
+	}
+
+	cached, err := cache.GetOrDo(context.Background(), time.Minute, func(ctx context.Context) (string, error) {
+		calls.Add(1)
+		return "unexpected-refetch", nil
+	})
+	if err != nil || cached != "fresh-value" {
+		t.Fatalf("구세대 응답이 캐시를 오염시켰습니다: got=%q err=%v", cached, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("원격 호출은 총 2회여야 함: %d", calls.Load())
+	}
+}
+
+func TestInvokeUnaryOnceFallbackPolicyAndDefaultDeadline(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-1", Locale: "ko-KR"}
+	authMgr := newTestAuthManager(t)
+
+	// 1) 이미 취소된 컨텍스트는 HTTP 호출 없이 즉시 반환
+	var calls atomic.Int32
+	cli := &Client{
+		cfg:     cfg,
+		authMgr: authMgr,
+		h2Client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return nil, errors.New("should not be called")
+			}),
+		},
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := cli.invokeUnaryOnce(canceledCtx, PathListDevices, []byte{1}, "tok"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("취소 컨텍스트 즉시 반환 기대: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("취소 컨텍스트에서 HTTP 호출이 발생함: %d", calls.Load())
+	}
+
+	// 2) HTTP 500 오류 시 2차 /$rpc 폴백 금지 (비멱등 RPC 중복 실행 방지)
+	calls.Store(0)
+	cli.h2Client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte("internal error"))),
+		}, nil
+	})
+	if _, _, err := cli.invokeUnaryOnce(context.Background(), PathDeleteConversation, []byte{1}, "tok"); err == nil {
+		t.Fatal("HTTP 500 시 에러를 반환해야 함")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("HTTP 500에서 /$rpc 폴백이 실행되면 안 됨: calls=%d", calls.Load())
+	}
+
+	// 3) HTTP 404 시 /$rpc 폴백 허용 + invokeUnary가 기본 30초 데드라인을 부여함 검증
+	calls.Store(0)
+	var sawDeadline bool
+	cli.h2Client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if _, ok := req.Context().Deadline(); ok {
+			sawDeadline = true
+		}
+		n := calls.Add(1)
+		if n == 1 {
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte("not found"))),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/x-protobuf"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte("fallback-ok"))),
+		}, nil
+	})
+	got, err := cli.invokeUnary(context.Background(), PathListDevices, []byte{1})
+	if err != nil || string(got) != "fallback-ok" {
+		t.Fatalf("404 폴백 실패: got=%q err=%v", got, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("404 시 2회(gRPC + /$rpc) 호출 기대: %d", calls.Load())
+	}
+	if !sawDeadline {
+		t.Fatal("데드라인 없는 ctx에 기본 30초 타임아웃이 부여되지 않았습니다")
+	}
+}
+
+func TestListAllConversationsFailsWhenNormalQueryFails(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-1", Locale: "ko-KR"}
+	authMgr := newTestAuthManager(t)
+
+	cli := &Client{
+		cfg:     cfg,
+		authMgr: authMgr,
+	}
+	normalReqBytes := proto.EncodeListConversationsRequestWithFilter(cli.buildChatMetadata(), 20, "", proto.ListConversationsFilter{IncludeProjects: true})
+	normalFramed := FrameGRPC(normalReqBytes)
+
+	cli.h2Client = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(req.Body)
+			if bytes.Equal(body, normalFramed) {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Header:     http.Header{"Content-Type": []string{"text/plain"}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("normal list failed"))),
+				}, nil
+			}
+			// pinned/agent 쿼리는 성공(빈 응답)
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/grpc")
+			hdr.Set("Grpc-Status", "0")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewReader(FrameGRPC(nil))),
+			}, nil
+		}),
+	}
+
+	if _, err := cli.ListAllConversations(context.Background(), 20); err == nil {
+		t.Fatal("핵심 일반 대화 목록(normalErr) 실패 시 에러를 반환해야 합니다")
+	}
+}
+
+func TestStreamQueryCanceledContextBlocksEmptyAttachments(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-1", Locale: "ko-KR"}
+	authMgr := newTestAuthManager(t)
+
+	tmpFile := filepath.Join(t.TempDir(), "sample.txt")
+	if err := os.WriteFile(tmpFile, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var processQueryCalled atomic.Bool
+	cli := &Client{
+		cfg:     cfg,
+		authMgr: authMgr,
+		h2Client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				processQueryCalled.Store(true)
+				return nil, errors.New("should not reach ProcessQuery")
+			}),
+		},
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := cli.StreamQuery(canceledCtx, proto.ChatQueryParams{
+		Text:      "첨부 테스트",
+		FilePaths: []string{tmpFile},
+	}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("취소된 컨텍스트에서 context.Canceled 기대, 실제=%v", err)
+	}
+	if processQueryCalled.Load() {
+		t.Fatal("취소된 컨텍스트에서 빈 첨부로 ProcessQuery가 호출되었습니다")
 	}
 }

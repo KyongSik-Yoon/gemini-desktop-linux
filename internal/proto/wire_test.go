@@ -223,3 +223,111 @@ func TestDecodeUsageInfoNaNProtected(t *testing.T) {
 		t.Fatalf("NaN UsedRatio는 0으로 정규화되어야 함: %v", info.Buckets[0].UsedRatio)
 	}
 }
+
+func TestAppendInt32NegativeSignExtension(t *testing.T) {
+	b := NewBuilder()
+	b.AppendInt32(1, -1)
+	b.AppendInt32Always(2, -42)
+	b.AppendInt32Always(3, 0)
+
+	fields, err := ParseFields(b.Bytes())
+	if err != nil {
+		t.Fatalf("ParseFields 실패: %v", err)
+	}
+	if len(fields) != 3 {
+		t.Fatalf("필드 3개 기대, 실제=%d", len(fields))
+	}
+	if fields[0].Varint != ^uint64(0) || int32(fields[0].Varint) != -1 {
+		t.Fatalf("음수 int32(-1)는 64비트 부호 확장(0xffffffffffffffff)되어야 함: got=0x%x (%d)", fields[0].Varint, int32(fields[0].Varint))
+	}
+	neg42 := int64(-42)
+	wantNeg42 := uint64(neg42)
+	if fields[1].Varint != wantNeg42 || int32(fields[1].Varint) != -42 {
+		t.Fatalf("음수 int32(-42) 부호 확장 불일치: got=0x%x want=0x%x", fields[1].Varint, wantNeg42)
+	}
+	if fields[2].Varint != 0 {
+		t.Fatalf("0 값 불일치: %d", fields[2].Varint)
+	}
+}
+
+func TestParseFieldsFieldNumRangeAndMaxCount(t *testing.T) {
+	// 필드 번호 0 (tag=0x00, value=0x01)
+	if _, err := ParseFields([]byte{0x00, 0x01}); err == nil {
+		t.Fatalf("필드 번호 0에서 에러가 반환되어야 함")
+	}
+
+	// 필드 번호 상한(536870911) 초과: 536870912
+	over := NewBuilder()
+	over.AppendVarint((uint64(maxProtoFieldNum+1) << 3) | WireVarint)
+	over.AppendVarint(1)
+	if _, err := ParseFields(over.Bytes()); err == nil {
+		t.Fatalf("필드 번호 범위 초과에서 에러가 반환되어야 함")
+	}
+
+	// 단일 메시지 최대 필드 수 상한 초과
+	many := make([]byte, 0, (maxFieldsPerMsg+1)*2)
+	for i := 0; i <= maxFieldsPerMsg; i++ {
+		many = append(many, 0x08, 0x01) // field 1, varint 1
+	}
+	if _, err := ParseFields(many); err == nil {
+		t.Fatalf("최대 필드 수(%d) 초과 시 에러가 반환되어야 함", maxFieldsPerMsg)
+	}
+}
+
+func TestDecodeStructAndValueDepthLimit(t *testing.T) {
+	// 깊이 80단계 중첩 Struct 생성
+	cur := EncodeStruct(map[string]any{"leaf": "ok"})
+	for i := 0; i < 80; i++ {
+		val := NewBuilder()
+		val.AppendMessage(5, cur) // Value.struct_value
+		entry := NewBuilder()
+		entry.AppendStringAlways(1, "next")
+		entry.AppendMessage(2, val.Bytes())
+		st := NewBuilder()
+		st.AppendMessage(1, entry.Bytes())
+		cur = st.Bytes()
+	}
+
+	decoded := DecodeStruct(cur)
+	depth := 0
+	node := decoded
+	for {
+		next, ok := node["next"].(map[string]any)
+		if !ok || len(next) == 0 {
+			break
+		}
+		depth++
+		node = next
+	}
+	if depth > maxStructDepth {
+		t.Fatalf("재귀 깊이 제한(%d)을 초과함: depth=%d", maxStructDepth, depth)
+	}
+	if _, hasLeaf := node["leaf"]; hasLeaf {
+		t.Fatalf("깊이 제한을 초과한 리프가 디코딩되면 안 됨")
+	}
+
+	// 깊이 80단계 중첩 ListValue 생성
+	curListVal := EncodeValue("leaf")
+	for i := 0; i < 80; i++ {
+		list := NewBuilder()
+		list.AppendMessage(1, curListVal)
+		val := NewBuilder()
+		val.AppendMessage(6, list.Bytes())
+		curListVal = val.Bytes()
+	}
+
+	gotVal := DecodeValue(curListVal)
+	listDepth := 0
+	curAny := gotVal
+	for {
+		items, ok := curAny.([]any)
+		if !ok || len(items) == 0 {
+			break
+		}
+		listDepth++
+		curAny = items[0]
+	}
+	if listDepth > maxStructDepth {
+		t.Fatalf("ListValue 재귀 깊이 제한(%d)을 초과함: depth=%d", maxStructDepth, listDepth)
+	}
+}

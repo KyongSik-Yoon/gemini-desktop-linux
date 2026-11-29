@@ -190,4 +190,27 @@ func TestCleanArtifactPreview(t *testing.T) {
 	if got2 == "" || got2[0] == '`' || got2[0] == '<' {
 		t.Fatalf("HTML 태그 정제 실패: %q", got2)
 	}
+
+	// 터키어 대문자 İ(U+0130, strings.ToLower 시 바이트 길이 증가)가 포함되어도 패닉 없이 정확히 정제되어야 한다.
+	turkishTitle := "<!DOCTYPE html><html><!-- İİİİİİİİİ --><head><TITLE>İSTANBUL 리포트</TITLE></head><body>본문</body></html>"
+	if got3 := cleanArtifactPreview(turkishTitle); got3 != "HTML · İSTANBUL 리포트" {
+		t.Fatalf("터키어 İ 포함 HTML title 정제 불일치: %q", got3)
+	}
+	turkishBody := "<html><!-- İİİİİİİİİ --><BODY><p>İSTANBUL 본문</p></BODY></html>"
+	if got4 := cleanArtifactPreview(turkishBody); got4 != "İSTANBUL 본문" {
+		t.Fatalf("터키어 İ 포함 HTML body 정제 불일치: %q", got4)
+	}
+
+	// <style>/<script> 블록 본문은 태그와 내용 모두 제거되어야 한다.
+	withStyleScript := `<div><STYLE type="text/css">body { color: red; content: "<b>"; }</STYLE><p>가시 텍스트</p><SCRIPT>const x = 1 < 2 && 3 > 1; alert("secret");</SCRIPT><span>끝</span></div>`
+	got5 := cleanArtifactPreview(withStyleScript)
+	if got5 != "가시 텍스트 끝" {
+		t.Fatalf("style/script 본문 제거 실패: got=%q", got5)
+	}
+
+	// 닫히지 않은 <style> 블록도 스타일 본문이 노출되지 않아야 한다.
+	unclosedStyle := `<div>보이는문장<style>.hidden { display: none; }`
+	if got6 := cleanArtifactPreview(unclosedStyle); got6 != "보이는문장" {
+		t.Fatalf("닫히지 않은 style 블록 제거 실패: got=%q", got6)
+	}
 }

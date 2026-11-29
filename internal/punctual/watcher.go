@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,9 +39,14 @@ const (
 // Handler는 WakeUpEvent가 도착했을 때 호출되는 콜백이다.
 type Handler func(ctx context.Context, ev *proto.WakeUpEvent)
 
+type tokenProvider interface {
+	AccessToken(ctx context.Context) (string, error)
+	ForceRefresh(ctx context.Context) (string, error)
+}
+
 // Watcher는 signaler-pa.googleapis.com의 Punctual WebChannel V8 스트림을 구독한다.
 type Watcher struct {
-	authMgr         *auth.Manager
+	authMgr         tokenProvider
 	deviceID        string
 	httpClient      *http.Client
 	baseURL         string
@@ -79,11 +85,16 @@ func (w *Watcher) setConnected(v bool) {
 
 func NewWatcher(authMgr *auth.Manager, deviceID string) *Watcher {
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          10,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	if h2Tr, err := http2.ConfigureTransports(tr); err == nil {
@@ -91,8 +102,12 @@ func NewWatcher(authMgr *auth.Manager, deviceID string) *Watcher {
 		h2Tr.ReadIdleTimeout = 30 * time.Second
 		h2Tr.PingTimeout = 15 * time.Second
 	}
+	var tp tokenProvider
+	if authMgr != nil {
+		tp = authMgr
+	}
 	return &Watcher{
-		authMgr:  authMgr,
+		authMgr:  tp,
 		deviceID: deviceID,
 		httpClient: &http.Client{
 			Transport: tr,
@@ -167,14 +182,14 @@ func (w *Watcher) Run(ctx context.Context, handler Handler) error {
 	}
 }
 
-func (w *Watcher) chooseServer(ctx context.Context, token string) (string, error) {
+func (w *Watcher) chooseServerOnce(ctx context.Context, token string) (string, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	reqBytes := proto.EncodeChooseServerRequest(PunctualProject, "bard-client-sync")
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, w.effectiveBaseURL()+"/punctual/v1/chooseServer", bytes.NewReader(reqBytes))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/x-protobuf")
@@ -183,20 +198,63 @@ func (w *Watcher) chooseServer(ctx context.Context, token string) (string, error
 
 	resp, err := w.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", true, fmt.Errorf("chooseServer HTTP 401: %s", string(body))
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("chooseServer HTTP %d: %s", resp.StatusCode, string(body))
+		return "", false, fmt.Errorf("chooseServer HTTP %d: %s", resp.StatusCode, string(body))
 	}
 	if sid, derr := proto.DecodeChooseServerResponse(body); derr == nil {
-		return sid, nil
+		return sid, false, nil
 	}
 	if decoded, berr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(body))); berr == nil {
-		return proto.DecodeChooseServerResponse(decoded)
+		sid, derr := proto.DecodeChooseServerResponse(decoded)
+		return sid, false, derr
 	}
-	return proto.DecodeChooseServerResponse(body)
+	sid, derr := proto.DecodeChooseServerResponse(body)
+	return sid, false, derr
+}
+
+func (w *Watcher) chooseServer(ctx context.Context, token string) (string, error) {
+	sid, unauth, err := w.chooseServerOnce(ctx, token)
+	if err != nil && unauth && w.authMgr != nil {
+		if refreshed, rerr := w.authMgr.ForceRefresh(ctx); rerr == nil && refreshed != "" {
+			sid, _, err = w.chooseServerOnce(ctx, refreshed)
+		}
+	}
+	return sid, err
+}
+
+func (w *Watcher) forwardChannelOnce(ctx context.Context, fwdURL, formBody, token string) ([]byte, bool, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	fwdReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fwdURL, strings.NewReader(formBody))
+	if err != nil {
+		return nil, false, err
+	}
+	fwdReq.Header.Set("Authorization", "Bearer "+token)
+	fwdReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	fwdReq.Header.Set("X-Client-Protocol", "webchannel")
+	fwdReq.Header.Set("X-WebChannel-Content-Type", "application/x-protobuf")
+
+	fwdResp, err := w.httpClient.Do(fwdReq)
+	if err != nil {
+		return nil, false, fmt.Errorf("ForwardChannel 요청 실패: %w", err)
+	}
+	fwdBody, _ := io.ReadAll(io.LimitReader(fwdResp.Body, 1<<20))
+	fwdResp.Body.Close()
+	if fwdResp.StatusCode == http.StatusUnauthorized {
+		return nil, true, fmt.Errorf("ForwardChannel HTTP 401: %s", string(fwdBody))
+	}
+	if fwdResp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("ForwardChannel HTTP %d: %s", fwdResp.StatusCode, string(fwdBody))
+	}
+	return fwdBody, false, nil
 }
 
 // ProbeServer는 현재 OAuth 토큰으로 Punctual chooseServer 엔드포인트 응답이 정상인지 1회 점검한다.
@@ -229,6 +287,10 @@ func (w *Watcher) watchOnce(parentCtx context.Context, handler Handler) error {
 	if err != nil {
 		return fmt.Errorf("chooseServer 실패: %w", err)
 	}
+	// chooseServer 내부에서 401 갱신이 일어났을 수 있으므로 최신 토큰을 재조회한다.
+	if freshTok, terr := w.authMgr.AccessToken(ctx); terr == nil && freshTok != "" {
+		token = freshTok
+	}
 
 	// Step 1: Forward Channel POST로 SID 발급 + MultiWatchRequestBatch 전송
 	rid := 10000 + rand.Intn(80000)
@@ -240,23 +302,15 @@ func (w *Watcher) watchOnce(parentCtx context.Context, handler Handler) error {
 	fwdURL := fmt.Sprintf("%s/punctual/multi-watch/channel?VER=8&gsessionid=%s&RID=%d&CVER=22&zx=%s&t=1",
 		w.effectiveBaseURL(), url.QueryEscape(gsessionID), rid, zx)
 
-	fwdReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fwdURL, strings.NewReader(formBody))
+	fwdBody, fwdUnauth, err := w.forwardChannelOnce(ctx, fwdURL, formBody, token)
+	if err != nil && fwdUnauth && w.authMgr != nil {
+		if refreshed, rerr := w.authMgr.ForceRefresh(ctx); rerr == nil && refreshed != "" {
+			token = refreshed
+			fwdBody, _, err = w.forwardChannelOnce(ctx, fwdURL, formBody, token)
+		}
+	}
 	if err != nil {
 		return err
-	}
-	fwdReq.Header.Set("Authorization", "Bearer "+token)
-	fwdReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	fwdReq.Header.Set("X-Client-Protocol", "webchannel")
-	fwdReq.Header.Set("X-WebChannel-Content-Type", "application/x-protobuf")
-
-	fwdResp, err := w.httpClient.Do(fwdReq)
-	if err != nil {
-		return fmt.Errorf("ForwardChannel 요청 실패: %w", err)
-	}
-	fwdBody, _ := io.ReadAll(fwdResp.Body)
-	fwdResp.Body.Close()
-	if fwdResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ForwardChannel HTTP %d: %s", fwdResp.StatusCode, string(fwdBody))
 	}
 
 	sid := extractSID(string(fwdBody))
@@ -272,6 +326,7 @@ func (w *Watcher) watchOnce(parentCtx context.Context, handler Handler) error {
 	lastPunctualNano.Store(time.Now().UnixNano())
 
 	aid := 0
+	unauthRetried := false
 	for {
 		if ctx.Err() != nil {
 			if parentCtx.Err() == nil {
@@ -302,11 +357,23 @@ func (w *Watcher) watchOnce(parentCtx context.Context, handler Handler) error {
 			}
 			return fmt.Errorf("BackChannel 연결 오류: %w", err)
 		}
+		if backResp.StatusCode == http.StatusUnauthorized {
+			b, _ := io.ReadAll(io.LimitReader(backResp.Body, 4096))
+			backResp.Body.Close()
+			if !unauthRetried && w.authMgr != nil {
+				if refreshed, rerr := w.authMgr.ForceRefresh(ctx); rerr == nil && refreshed != "" {
+					unauthRetried = true
+					continue
+				}
+			}
+			return fmt.Errorf("BackChannel HTTP 401: %s", string(b))
+		}
 		if backResp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(backResp.Body)
+			b, _ := io.ReadAll(io.LimitReader(backResp.Body, 4096))
 			backResp.Body.Close()
 			return fmt.Errorf("BackChannel HTTP %d: %s", backResp.StatusCode, string(b))
 		}
+		unauthRetried = false
 
 		newAID, streamErr := w.consumeBackChannel(parentCtx, backResp.Body, aid, &lastPunctualNano, handler)
 		backResp.Body.Close()
@@ -410,7 +477,7 @@ func (w *Watcher) consumeBackChannel(handlerCtx context.Context, body io.ReadClo
 
 	for {
 		// WebChannel 청크는 "<길이>\n<JSON 페이로드>" 또는 줄 단위 JSON 배열로 도착한다.
-		line, err := reader.ReadString('\n')
+		line, err := readBoundedLine(reader, maxWebChannelChunkBytes)
 		if err != nil {
 			watchdogMu.Lock()
 			wErr := watchdogErr
@@ -493,6 +560,32 @@ func (w *Watcher) consumeBackChannel(handlerCtx context.Context, body io.ReadClo
 		if reconnectNeeded {
 			return aid, fmt.Errorf("서버 스트림 종료 또는 Resync 요청으로 세션 재구독")
 		}
+	}
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return "", fmt.Errorf("WebChannel 라인 크기 초과: %d bytes", maxBytes)
+		}
+		if err == nil {
+			if len(buf) == 0 {
+				return string(frag), nil
+			}
+			buf = append(buf, frag...)
+			return string(buf), nil
+		}
+		if err == bufio.ErrBufferFull {
+			buf = append(buf, frag...)
+			continue
+		}
+		if len(buf) > 0 || len(frag) > 0 {
+			buf = append(buf, frag...)
+			return string(buf), err
+		}
+		return "", err
 	}
 }
 

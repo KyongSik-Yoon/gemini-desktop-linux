@@ -109,3 +109,51 @@ func TestCompactStreamChunkPrefixAndReplace(t *testing.T) {
 		t.Fatalf("비접두사 교체 청크 처리 실패: %+v", c3)
 	}
 }
+
+func TestTTLCacheGenerationPreventsStalePollution(t *testing.T) {
+	var tc ttlCache[string]
+	started := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var calls atomic.Int32
+
+	oldResCh := make(chan string, 1)
+	go func() {
+		v, err := tc.GetOrDo(context.Background(), time.Minute, func(ctx context.Context) (string, error) {
+			calls.Add(1)
+			close(started)
+			<-releaseOld
+			return "stale-v1", nil
+		})
+		if err != nil {
+			t.Errorf("구세대 호출 오류: %v", err)
+		}
+		oldResCh <- v
+	}()
+
+	<-started
+	tc.Invalidate()
+
+	v2, err := tc.GetOrDo(context.Background(), time.Minute, func(ctx context.Context) (string, error) {
+		calls.Add(1)
+		return "fresh-v2", nil
+	})
+	if err != nil || v2 != "fresh-v2" {
+		t.Fatalf("신세대 결과 불일치: val=%q err=%v", v2, err)
+	}
+
+	close(releaseOld)
+	if gotOld := <-oldResCh; gotOld != "stale-v1" {
+		t.Fatalf("구세대 반환값 불일치: %q", gotOld)
+	}
+
+	cached, err := tc.GetOrDo(context.Background(), time.Minute, func(ctx context.Context) (string, error) {
+		calls.Add(1)
+		return "unexpected-v3", nil
+	})
+	if err != nil || cached != "fresh-v2" {
+		t.Fatalf("구세대 완료 응답이 캐시를 재오염시켰습니다: got=%q err=%v", cached, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("호출 횟수가 2회여야 함: %d", calls.Load())
+	}
+}

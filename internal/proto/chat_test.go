@@ -1,7 +1,9 @@
 package proto
 
 import (
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestEncodeProcessQueryFramesAndDecodeResponse(t *testing.T) {
@@ -334,5 +336,82 @@ func TestDecodeModelResponsePreservesLiteralTagsInCodeAndProse(t *testing.T) {
 	gotPartial := decodeModelResponse(mrPartial.Bytes())
 	if gotPartial.Text != body {
 		t.Fatalf("부분 스트리밍 중 코드/산문 속 리터럴 태그가 잘렸습니다:\ngot =%q\nwant=%q", gotPartial.Text, body)
+	}
+}
+
+func TestMarkdownCodeRangesLinearOnUnclosedBackticks(t *testing.T) {
+	// 1) 닫히지 않은 증가 길이 백틱 런이 대량 반복되는 병적 입력(기존 O(N^2) 유발 케이스)
+	var b strings.Builder
+	for k := 1; k <= 350; k++ {
+		b.WriteString(strings.Repeat("`", k))
+		b.WriteString(" x ")
+	}
+	pathological := b.String()
+
+	start := time.Now()
+	ranges := markdownCodeRanges(pathological)
+	elapsed := time.Since(start)
+	if len(ranges) != 0 {
+		t.Fatalf("짝이 없는 증가 길이 백틱 런에서는 코드 범위가 없어야 함: got=%d", len(ranges))
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("markdownCodeRanges가 선형 시간 내에 완료되지 않았습니다: elapsed=%v", elapsed)
+	}
+
+	// 2) 닫히지 않은 백틱 + 정상 인라인 코드 + 펜스 코드 블록 혼합 정확성 검증
+	mixed := strings.Repeat("` ", 1000) + "``valid `code` span`` trailing `\n```go\nfmt.Println(`hi`)\n```\nend"
+	mixedRanges := markdownCodeRanges(mixed)
+	if len(mixedRanges) != 2 {
+		// 앞의 1000개 단일 백틱은 짝수 개(500쌍)이므로 500쌍 + ``valid...`` 1개 + 펜스 1개 = 502개
+		if len(mixedRanges) != 502 {
+			t.Fatalf("혼합 입력 코드 범위 개수 불일치: got=%d", len(mixedRanges))
+		}
+	}
+	if got := mixed[mixedRanges[500][0]:mixedRanges[500][1]]; got != "``valid `code` span``" {
+		t.Fatalf("인라인 코드 스팬 추출 불일치: got=%q", got)
+	}
+	if got := mixed[mixedRanges[501][0]:mixedRanges[501][1]]; got != "```go\nfmt.Println(`hi`)\n```\n" {
+		t.Fatalf("펜스 코드 블록 추출 불일치: got=%q", got)
+	}
+
+	// 3) 홀수 개 단일 백틱 끝 미완성 백틱이 있어도 정상 동작해야 함
+	unclosedOnly := "prefix " + strings.Repeat("`` a ", 500) + "` unmatched"
+	unclosedRanges := markdownCodeRanges(unclosedOnly)
+	if len(unclosedRanges) != 250 {
+		t.Fatalf("닫힌 이중 백틱 250쌍 기대, got=%d", len(unclosedRanges))
+	}
+}
+
+func TestExtractInteractiveSuggestionsReusesShiftedCodeRanges(t *testing.T) {
+	// 앞선 <FollowUp> 제거로 바이트 오프셋이 크게 줄어든 뒤에도
+	// 후속 코드 블록 안의 <ElicitationsGroup> 및 미완성 태그는 보존되고
+	// 코드 블록 바깥의 실제 <ElicitationsGroup>과 미완성 꼬리만 제거되어야 한다.
+	raw := "본문 시작\n\n" +
+		`<FollowUp label="첫 제안" query="첫 질의"/>` + "\n\n" +
+		"예시 코드: `<ElicitationsGroup message=\"인라인\"><Elicitation label=\"X\" query=\"X\"/></ElicitationsGroup>`\n\n" +
+		`<ElicitationsGroup message="실제 그룹">` + "\n" +
+		`  <Elicitation label="항목1" query="질의1"/>` + "\n" +
+		`</ElicitationsGroup>` + "\n\n" +
+		"```xml\n<Elicitation label=\"코드속미완성\n```\n\n" +
+		"<Elicitation label=\"진짜미완성꼬리"
+
+	cleaned, fu, el, had := extractInteractiveSuggestionsWithMode(raw, true)
+	if !had {
+		t.Fatal("후속 태그 추출 여부가 true여야 함")
+	}
+	if fu == nil || fu.Label != "첫 제안" || fu.Query != "첫 질의" {
+		t.Fatalf("FollowUp 추출 불일치: %+v", fu)
+	}
+	if el == nil || el.Message != "실제 그룹" || len(el.Items) != 1 || el.Items[0].Label != "항목1" {
+		t.Fatalf("ElicitationsGroup 추출 불일치: %+v", el)
+	}
+	if !strings.Contains(cleaned, "`<ElicitationsGroup message=\"인라인\"><Elicitation label=\"X\" query=\"X\"/></ElicitationsGroup>`") {
+		t.Fatalf("인라인 코드 속 예시 태그가 손상되었습니다: %q", cleaned)
+	}
+	if !strings.Contains(cleaned, "```xml\n<Elicitation label=\"코드속미완성\n```") {
+		t.Fatalf("펜스 코드 블록 속 미완성 태그가 손상되었습니다: %q", cleaned)
+	}
+	if strings.Contains(cleaned, "진짜미완성꼬리") {
+		t.Fatalf("코드 바깥 미완성 꼬리가 제거되지 않았습니다: %q", cleaned)
 	}
 }

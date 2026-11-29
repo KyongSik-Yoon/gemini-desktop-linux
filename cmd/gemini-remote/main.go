@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/sam/gemini-remote-linux/internal/daemon"
 	"github.com/sam/gemini-remote-linux/internal/mcp"
 	"github.com/sam/gemini-remote-linux/internal/proto"
+	"github.com/sam/gemini-remote-linux/internal/robin"
 	"github.com/sam/gemini-remote-linux/internal/scotty"
 	"github.com/sam/gemini-remote-linux/internal/tools"
 )
@@ -64,18 +66,20 @@ func main() {
 		fmt.Println("OAuth 로그인 및 토큰 저장이 완료되었습니다.")
 
 	case "import-token":
-		if len(os.Args) < 3 {
-			fatalf("사용법: gemini-remote import-token <refresh_token 또는 access_token>")
+		raw, err := readImportToken(os.Args[2:], os.Stdin)
+		if err != nil {
+			fatalf("사용법: gemini-remote import-token [<token>|-] (생략 또는 '-' 시 stdin 읽기)\n%v", err)
 		}
-		raw := strings.TrimSpace(os.Args[2])
 		if err := authMgr.ImportToken(ctx, raw); err != nil {
 			fatalf("토큰 가져오기 실패: %v", err)
 		}
 		fmt.Println("토큰 저장 및 갱신 검증이 완료되었습니다.")
 
 	case "register":
-		d := daemon.New(cfg, authMgr)
-		res, err := d.RobinClient().RegisterDevice(ctx)
+		// RegisterDevice는 도구 선언 스키마만 필요하며 외부 MCP 프로빙/기동은 불필요하다.
+		exec := tools.NewExecutor(cfg, authMgr, nil, nil)
+		robinCli := robin.NewClient(cfg, authMgr, exec, nil)
+		res, err := robinCli.RegisterDevice(ctx)
 		if err != nil {
 			fatalf("RegisterDevice 실패: %v", err)
 		}
@@ -83,15 +87,15 @@ func main() {
 			cfg.DeviceID, cfg.DeviceName, res.TargetSurface, res.DeliveryAddress)
 
 	case "unregister":
-		d := daemon.New(cfg, authMgr)
-		if err := d.RobinClient().UnregisterDevice(ctx); err != nil {
+		robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+		if err := robinCli.UnregisterDevice(ctx); err != nil {
 			fatalf("UnregisterDevice 실패: %v", err)
 		}
 		fmt.Printf("기기 등록 해제 완료 (device_id=%s)\n", cfg.DeviceID)
 
 	case "devices":
-		d := daemon.New(cfg, authMgr)
-		devs, err := d.RobinClient().ListDevices(ctx)
+		robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+		devs, err := robinCli.ListDevices(ctx)
 		if err != nil {
 			fatalf("ListDevices 실패: %v", err)
 		}
@@ -109,7 +113,9 @@ func main() {
 
 	case "serve":
 		d := daemon.New(cfg, authMgr)
+		defer d.Close()
 		if err := d.Serve(ctx); err != nil && ctx.Err() == nil {
+			d.Close()
 			fatalf("데몬 비정상 종료: %v", err)
 		}
 
@@ -127,6 +133,15 @@ func main() {
 
 	case "history":
 		handleHistory(ctx, cfg, authMgr, os.Args[2:])
+
+	case "branch":
+		handleBranch(ctx, cfg, authMgr, os.Args[2:])
+
+	case "skills":
+		handleSkills(ctx, cfg, authMgr, os.Args[2:])
+
+	case "quota":
+		handleQuota(ctx, cfg, authMgr, os.Args[2:])
 
 	case "ask":
 		handleAsk(ctx, cfg, authMgr, os.Args[2:])
@@ -156,6 +171,86 @@ func main() {
 	}
 }
 
+func expandHomePath(p string) string {
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func readImportToken(args []string, stdin io.Reader) (string, error) {
+	if len(args) > 0 && args[0] != "-" {
+		tok := strings.TrimSpace(args[0])
+		if tok == "" {
+			return "", fmt.Errorf("토큰이 비어 있습니다")
+		}
+		return tok, nil
+	}
+	if stdin == nil {
+		return "", fmt.Errorf("표준 입력에서 토큰을 읽을 수 없습니다")
+	}
+	data, err := io.ReadAll(io.LimitReader(stdin, 64*1024))
+	if err != nil {
+		return "", fmt.Errorf("표준 입력 토큰 읽기 실패: %w", err)
+	}
+	tok := strings.TrimSpace(string(data))
+	if tok == "" {
+		return "", fmt.Errorf("표준 입력에서 유효한 토큰을 받지 못했습니다")
+	}
+	return tok, nil
+}
+
+func addConnectedFolder(cfg *config.Config, rawPath string) (string, bool, error) {
+	expanded := expandHomePath(strings.TrimSpace(rawPath))
+	if expanded == "" {
+		return "", false, fmt.Errorf("경로가 비어 있습니다")
+	}
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", false, fmt.Errorf("잘못된 경로: %w", err)
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return "", false, fmt.Errorf("경로를 확인할 수 없습니다: %w", err)
+	}
+	if !st.IsDir() {
+		return "", false, fmt.Errorf("디렉터리가 아닙니다: %s", abs)
+	}
+	for _, existing := range cfg.ConnectedFolders {
+		if existing == abs {
+			return abs, false, nil
+		}
+	}
+	cfg.ConnectedFolders = append(cfg.ConnectedFolders, abs)
+	return abs, true, nil
+}
+
+func removeConnectedFolder(cfg *config.Config, rawPath string) (string, bool) {
+	expanded := expandHomePath(strings.TrimSpace(rawPath))
+	abs, _ := filepath.Abs(expanded)
+	var next []string
+	removed := false
+	for _, existing := range cfg.ConnectedFolders {
+		if existing == abs || existing == rawPath || existing == expanded {
+			removed = true
+			continue
+		}
+		next = append(next, existing)
+	}
+	if removed {
+		cfg.ConnectedFolders = next
+	}
+	return abs, removed
+}
+
 func handleFolders(cfg *config.Config, args []string) {
 	if len(args) == 0 || args[0] == "list" {
 		for _, f := range cfg.ConnectedFolders {
@@ -168,17 +263,14 @@ func handleFolders(cfg *config.Config, args []string) {
 		if len(args) < 2 {
 			fatalf("사용법: gemini-remote folders add <경로>")
 		}
-		abs, err := filepath.Abs(args[1])
+		abs, added, err := addConnectedFolder(cfg, args[1])
 		if err != nil {
-			fatalf("잘못된 경로: %v", err)
+			fatalf("%v", err)
 		}
-		for _, existing := range cfg.ConnectedFolders {
-			if existing == abs {
-				fmt.Println("이미 등록된 폴더입니다:", abs)
-				return
-			}
+		if !added {
+			fmt.Println("이미 등록된 폴더입니다:", abs)
+			return
 		}
-		cfg.ConnectedFolders = append(cfg.ConnectedFolders, abs)
 		if err := cfg.Save(); err != nil {
 			fatalf("설정 저장 실패: %v", err)
 		}
@@ -187,14 +279,11 @@ func handleFolders(cfg *config.Config, args []string) {
 		if len(args) < 2 {
 			fatalf("사용법: gemini-remote folders remove <경로>")
 		}
-		abs, _ := filepath.Abs(args[1])
-		var next []string
-		for _, existing := range cfg.ConnectedFolders {
-			if existing != abs && existing != args[1] {
-				next = append(next, existing)
-			}
+		abs, removed := removeConnectedFolder(cfg, args[1])
+		if !removed {
+			fmt.Println("등록되지 않은 폴더입니다:", abs)
+			return
 		}
-		cfg.ConnectedFolders = next
 		if err := cfg.Save(); err != nil {
 			fatalf("설정 저장 실패: %v", err)
 		}
@@ -212,8 +301,7 @@ func handleService(args []string) {
 	case "install":
 		p, err := daemon.InstallSystemdUserService()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "주의: %v\n", err)
-			return
+			fatalf("서비스 설치 실패: %v", err)
 		}
 		fmt.Println("systemd 사용자 서비스 설치 및 시작 완료:", p)
 	case "uninstall":
@@ -240,7 +328,10 @@ func handleTestTool(ctx context.Context, cfg *config.Config, authMgr *auth.Manag
 			fatalf("JSON 인자 파싱 실패: %v", err)
 		}
 	}
-	exec := tools.NewExecutor(cfg, authMgr, scotty.NewUploader(), mcp.NewRegistry(cfg))
+	mcpReg := mcp.NewRegistry(cfg)
+	defer mcpReg.Close()
+	exec := tools.NewExecutor(cfg, authMgr, scotty.NewUploader(), mcpReg)
+	defer exec.Close()
 	res := exec.ExecuteCall(ctx, tools.CallRequest{
 		ID:   "local-test-1",
 		Name: toolName,
@@ -260,8 +351,8 @@ func handleChats(ctx context.Context, cfg *config.Config, authMgr *auth.Manager,
 			i++
 		}
 	}
-	d := daemon.New(cfg, authMgr)
-	res, err := d.RobinClient().ListConversations(ctx, limit, "")
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	res, err := robinCli.ListConversations(ctx, limit, "")
 	if err != nil {
 		fatalf("대화 목록 조회 실패: %v", err)
 	}
@@ -296,8 +387,8 @@ func handleHistory(ctx context.Context, cfg *config.Config, authMgr *auth.Manage
 			i++
 		}
 	}
-	d := daemon.New(cfg, authMgr)
-	res, err := d.RobinClient().ListConversationTurns(ctx, convID, limit, "")
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	res, err := robinCli.ListConversationTurns(ctx, convID, limit, "")
 	if err != nil {
 		fatalf("대화 이력 조회 실패: %v", err)
 	}
@@ -343,14 +434,14 @@ func handleAsk(ctx context.Context, cfg *config.Config, authMgr *auth.Manager, a
 		fatalf("사용법: gemini-remote ask [--conv <id>] [--temp] [--thoughts] <질문>")
 	}
 
-	d := daemon.New(cfg, authMgr)
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
 	params := proto.ChatQueryParams{
 		Text:           prompt,
 		ConversationID: convID,
 		Temporary:      temp,
 	}
 	if convID != "" {
-		if turns, err := d.RobinClient().ListConversationTurns(ctx, convID, 1, ""); err == nil && len(turns.Turns) > 0 {
+		if turns, err := robinCli.ListConversationTurns(ctx, convID, 1, ""); err == nil && len(turns.Turns) > 0 {
 			last := turns.Turns[0]
 			params.ParentRequestID = last.RequestID
 			params.ParentResponseID = last.ResponseID
@@ -359,7 +450,7 @@ func handleAsk(ctx context.Context, cfg *config.Config, authMgr *auth.Manager, a
 
 	printedThoughts := false
 	printedAnswer := false
-	final, err := d.RobinClient().StreamQuery(ctx, params, func(ch proto.ChatStreamChunk) error {
+	final, err := robinCli.StreamQuery(ctx, params, func(ch proto.ChatStreamChunk) error {
 		if showThoughts && ch.ThoughtsDelta != "" {
 			if !printedThoughts {
 				fmt.Fprint(os.Stderr, "[사고 과정] ")
@@ -400,10 +491,10 @@ func handleChatREPL(ctx context.Context, cfg *config.Config, authMgr *auth.Manag
 		}
 	}
 
-	d := daemon.New(cfg, authMgr)
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
 	var parentReqID, parentRespID string
 	if convID != "" {
-		if turns, err := d.RobinClient().ListConversationTurns(ctx, convID, 1, ""); err == nil && len(turns.Turns) > 0 {
+		if turns, err := robinCli.ListConversationTurns(ctx, convID, 1, ""); err == nil && len(turns.Turns) > 0 {
 			parentReqID = turns.Turns[0].RequestID
 			parentRespID = turns.Turns[0].ResponseID
 			fmt.Printf("기존 대화 이어쓰기: %s\n", convID)
@@ -433,7 +524,7 @@ func handleChatREPL(ctx context.Context, cfg *config.Config, authMgr *auth.Manag
 		}
 
 		fmt.Print("Gemini> ")
-		final, err := d.RobinClient().StreamQuery(ctx, proto.ChatQueryParams{
+		final, err := robinCli.StreamQuery(ctx, proto.ChatQueryParams{
 			Text:             line,
 			ConversationID:   convID,
 			ParentRequestID:  parentReqID,
@@ -464,28 +555,36 @@ func handleChatREPL(ctx context.Context, cfg *config.Config, authMgr *auth.Manag
 	}
 }
 
-func printUsage() {
-	fmt.Println(`gemini-remote - Linux용 Gemini 원격 제어 데몬 및 대화 클라이언트 (macOS Gemini.app 호환)
+func usageText() string {
+	toolCount := len(tools.NewExecutor(nil, nil, nil, nil).Declarations())
+	return fmt.Sprintf(`gemini-remote - Linux용 Gemini 원격 제어 데몬 및 대화 클라이언트 (macOS Gemini.app 호환)
 
 명령어:
   gemini-remote extract-keys <Gemini.app>   macOS Gemini.app 바이너리에서 OAuth 자격증명 자동 추출
   gemini-remote login [--no-browser]        Google 계정 OAuth 2.0 PKCE 로그인
-  gemini-remote import-token <token>        Refresh Token 또는 Access Token 직접 등록
-  gemini-remote register                    현재 리눅스 머신 및 19개 로컬 도구를 Robin 서버에 등록
+  gemini-remote import-token [<token>|-]    Refresh/Access Token 등록 (생략 또는 '-' 시 stdin 읽기)
+  gemini-remote register                    현재 리눅스 머신 및 %d개 로컬 도구를 Robin 서버에 등록
   gemini-remote unregister                  기기 등록 해제
   gemini-remote devices                     계정에 등록된 원격 데스크톱 기기 목록 조회
   gemini-remote serve                       원격 제어 및 로컬 IPC 소켓 데몬 실행
   gemini-remote chats [--limit N]           최근 Gemini 대화 목록 조회
   gemini-remote history <conv_id>           특정 대화방의 질문/응답 히스토리 조회
-  gemini-remote ask [--conv id] [--temp] <질문>   실시간 스트리밍 단발 질문
+  gemini-remote branch <conv_id> [req_id] [resp_id]  대화방의 특정 턴(기본 마지막 턴)에서 새 대화 분기
+  gemini-remote skills [--json] [--enable id|--disable id]  서버 스킬 목록 조회 및 활성/비활성 전환
+  gemini-remote quota [--json]              실시간 모델/사용량 쿼터 조회 (GetUsageInfo + CheckGeminiQuota)
+  gemini-remote ask [--conv id] [--temp] [--thoughts] <질문>   실시간 스트리밍 단발 질문
   gemini-remote chat [--conv id] [--temp]   터미널 멀티턴 스트리밍 대화
   gemini-remote folders [list|add|remove]   허용 워크스페이스 폴더 조회/추가/제거
   gemini-remote service [install|uninstall|status]  systemd 사용자 서비스 관리
-  gemini-remote test-tool <name> [json]     로컬 도구(19종) 단독 실행 테스트
+  gemini-remote test-tool <name> [json]     로컬 도구(%d종) 단독 실행 테스트
   gemini-remote mcp-serve                   stdio JSON-RPC 2.0 MCP 위임 서버 실행
-  gemini-remote mcp [show|set|models]       MCP 브릿지 기본 모델/사고 수준/기기 설정 및 조회
+  gemini-remote mcp [show|set|models|usage] MCP 브릿지 기본 설정·모델·쿼터 사용량 조회
   gemini-remote status                      현재 기기 ID, 소켓 경로 및 설정 상태 출력
-  gemini-remote doctor [--json]             인증·Robin·Punctual·로컬 소켓 프로토콜 자가 진단`)
+  gemini-remote doctor [--json]             인증·Robin·Punctual·로컬 소켓 프로토콜 자가 진단`, toolCount, toolCount)
+}
+
+func printUsage() {
+	fmt.Println(usageText())
 }
 
 func fatalf(format string, args ...any) {
@@ -494,8 +593,9 @@ func fatalf(format string, args ...any) {
 }
 
 func handleMCPServe(ctx context.Context, cfg *config.Config, authMgr *auth.Manager) {
-	d := daemon.New(cfg, authMgr)
-	srv := mcp.NewBridgeServer(d.RobinClient(), config.LoadOrInit)
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	srv := mcp.NewBridgeServer(robinCli, config.LoadOrInit)
+	defer srv.Close()
 	srv.SetLiveStatusDir(mcp.DefaultLiveStatusDir())
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		fatalf("MCP 서버 실행 오류: %v", err)
@@ -691,8 +791,8 @@ func handleMCPSet(ctx context.Context, cfg *config.Config, authMgr *auth.Manager
 		return
 	}
 	if setModel != "" {
-		d := daemon.New(cfg, authMgr)
-		if st, merr := d.RobinClient().GetUserStatus(ctx); merr == nil && st != nil && len(st.Models) > 0 {
+		robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+		if st, merr := robinCli.GetUserStatus(ctx); merr == nil && st != nil && len(st.Models) > 0 {
 			if matched, ok := mcp.ResolveModel(st.Models, setModel); ok {
 				b := cfg.GetMCPBridge()
 				b.DefaultModel = matched.ID
@@ -717,8 +817,8 @@ func handleMCPModels(ctx context.Context, cfg *config.Config, authMgr *auth.Mana
 			asJSON = true
 		}
 	}
-	d := daemon.New(cfg, authMgr)
-	status, err := d.RobinClient().GetUserStatus(ctx)
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	status, err := robinCli.GetUserStatus(ctx)
 	if err != nil {
 		fatalf("모델 목록 조회 실패: %v", err)
 	}
@@ -754,8 +854,8 @@ func handleMCPUsage(ctx context.Context, cfg *config.Config, authMgr *auth.Manag
 			asJSON = true
 		}
 	}
-	d := daemon.New(cfg, authMgr)
-	info, err := d.RobinClient().GetUsageInfo(ctx)
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	info, err := robinCli.GetUsageInfo(ctx)
 	if err != nil {
 		fatalf("사용량 한도 조회 실패: %v", err)
 	}
@@ -775,4 +875,160 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func handleBranch(ctx context.Context, cfg *config.Config, authMgr *auth.Manager, args []string) {
+	if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+		fatalf("사용법: gemini-remote branch <conversation_id> [request_id] [response_id]")
+	}
+	convID := strings.TrimSpace(args[0])
+	reqID := ""
+	respID := ""
+	if len(args) >= 2 {
+		reqID = strings.TrimSpace(args[1])
+	}
+	if len(args) >= 3 {
+		respID = strings.TrimSpace(args[2])
+	}
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	if reqID == "" || respID == "" {
+		turns, err := robinCli.ListConversationTurns(ctx, convID, 1, "")
+		if err != nil {
+			fatalf("대화 턴 조회 실패: %v", err)
+		}
+		if len(turns.Turns) == 0 {
+			fatalf("대화방 %s에 분기할 턴이 없습니다", convID)
+		}
+		if reqID == "" {
+			reqID = turns.Turns[0].RequestID
+		}
+		if respID == "" {
+			respID = turns.Turns[0].ResponseID
+		}
+	}
+	branched, err := robinCli.BranchConversation(ctx, convID, reqID, respID)
+	if err != nil {
+		fatalf("대화 분기 실패: %v", err)
+	}
+	fmt.Printf("대화 분기 완료:\n  conversation_id: %s\n  title:           %s\n",
+		branched.ConversationID, firstNonEmpty(branched.Title, "(제목 없음)"))
+}
+
+func handleSkills(ctx context.Context, cfg *config.Config, authMgr *auth.Manager, args []string) {
+	asJSON := false
+	includeContent := false
+	enableID := ""
+	disableID := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--json":
+			asJSON = true
+		case "--include-content":
+			includeContent = true
+		case "--enable":
+			if i+1 >= len(args) {
+				fatalf("--enable 뒤에 skill_id가 필요합니다")
+			}
+			i++
+			enableID = strings.TrimSpace(args[i])
+		case "--disable":
+			if i+1 >= len(args) {
+				fatalf("--disable 뒤에 skill_id가 필요합니다")
+			}
+			i++
+			disableID = strings.TrimSpace(args[i])
+		default:
+			fatalf("알 수 없는 옵션: %s", args[i])
+		}
+	}
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	if enableID != "" || disableID != "" {
+		id := enableID
+		enabled := true
+		if disableID != "" {
+			id = disableID
+			enabled = false
+		}
+		updated, err := robinCli.SetSkillEnabled(ctx, id, enabled)
+		if err != nil {
+			fatalf("스킬 상태 변경 실패: %v", err)
+		}
+		if asJSON {
+			b, _ := json.MarshalIndent(updated, "", "  ")
+			fmt.Println(string(b))
+			return
+		}
+		fmt.Printf("스킬 상태 변경 완료: %s (%s) enabled=%v\n",
+			firstNonEmpty(updated.DisplayName, updated.SkillID), updated.SkillID, updated.Enabled)
+		return
+	}
+	res, err := robinCli.ListSkills(ctx, includeContent, 50, "")
+	if err != nil {
+		fatalf("스킬 목록 조회 실패: %v", err)
+	}
+	if asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	if len(res.Skills) == 0 {
+		fmt.Println("서버에 등록된 스킬이 없습니다.")
+		return
+	}
+	for i, sk := range res.Skills {
+		state := "off"
+		if sk.Enabled {
+			state = "on "
+		}
+		fmt.Printf("[%2d] [%s] %-24s  %s\n", i+1, state, sk.SkillID, firstNonEmpty(sk.DisplayName, "(이름 없음)"))
+		if sk.Description != "" {
+			fmt.Printf("     %s\n", sk.Description)
+		}
+	}
+}
+
+func handleQuota(ctx context.Context, cfg *config.Config, authMgr *auth.Manager, args []string) {
+	asJSON := false
+	for _, a := range args {
+		if a == "--json" {
+			asJSON = true
+		}
+	}
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	usageInfo, usageErr := robinCli.GetUsageInfo(ctx)
+	quotaRes, quotaErr := robinCli.CheckGeminiQuota(ctx, nil)
+	if usageErr != nil && quotaErr != nil {
+		fatalf("쿼터 조회 실패 (GetUsageInfo: %v / CheckGeminiQuota: %v)", usageErr, quotaErr)
+	}
+	if asJSON {
+		out := map[string]any{}
+		if usageInfo != nil {
+			out["usage"] = mcp.SummarizeUsage(usageInfo, time.Now())
+		}
+		if quotaRes != nil {
+			out["gemini_quota"] = quotaRes
+		}
+		b, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	if usageInfo != nil {
+		fmt.Println(mcp.FormatUsageText(mcp.SummarizeUsage(usageInfo, time.Now())))
+	}
+	if quotaRes != nil {
+		if quotaRes.BestBardModeForNextTurn != "" {
+			fmt.Printf("\n다음 턴 권장 모드: %s\n", quotaRes.BestBardModeForNextTurn)
+		}
+		for i, q := range quotaRes.Quotas {
+			fmt.Printf("  [Quota %d] mode=%d action=%d remaining=%d%% (%.1f/%.1f)",
+				i+1, q.Context.Mode, q.Context.Action, q.Percentage, q.AvailableQuota, q.MaxQuota)
+			if q.NextRefillAtUnix > 0 {
+				fmt.Printf(" refill=%s", time.Unix(q.NextRefillAtUnix, 0).Local().Format("2006-01-02 15:04"))
+			}
+			fmt.Println()
+			if q.BannerText != "" {
+				fmt.Printf("    안내: %s\n", q.BannerText)
+			}
+		}
+	}
 }

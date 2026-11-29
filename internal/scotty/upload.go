@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -62,8 +63,48 @@ type Uploader struct {
 
 func NewUploader() *Uploader {
 	return &Uploader{
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		httpClient: &http.Client{
+			Timeout:       60 * time.Second,
+			CheckRedirect: checkUploadRedirect,
+		},
 	}
+}
+
+func isAllowedUploadHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	return h == "google.com" || strings.HasSuffix(h, ".google.com") ||
+		h == "googleapis.com" || strings.HasSuffix(h, ".googleapis.com")
+}
+
+func validateUploadURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("Scotty 업로드 URL 파싱 실패: %w", err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return fmt.Errorf("허용되지 않는 Scotty 업로드 URL 스킴입니다: %s", parsed.Scheme)
+	}
+	if !isAllowedUploadHost(parsed.Hostname()) {
+		return fmt.Errorf("허용되지 않는 Scotty 업로드 호스트입니다: %s", parsed.Hostname())
+	}
+	return nil
+}
+
+func checkUploadRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("Scotty 업로드 리다이렉트 횟수 초과")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") || !isAllowedUploadHost(req.URL.Hostname()) {
+		req.Header.Del("Authorization")
+		return fmt.Errorf("허용되지 않는 Scotty 리다이렉트 대상입니다: %s", req.URL.Hostname())
+	}
+	if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[len(via)-1].URL.Hostname()) {
+		req.Header.Del("Authorization")
+	}
+	return nil
 }
 
 // Upload는 파일 바이트를 Scotty 서버에 업로드하고 blob_id를 반환한다.
@@ -93,12 +134,18 @@ func (u *Uploader) Upload(ctx context.Context, accessToken, fileName, mimeType s
 	if err != nil {
 		return nil, fmt.Errorf("Scotty 업로드 세션 시작 실패: %w", err)
 	}
-	defer startResp.Body.Close()
 
 	uploadURL := startResp.Header.Get("X-Goog-Upload-URL")
 	if startResp.StatusCode != http.StatusOK || uploadURL == "" {
-		body, _ := io.ReadAll(startResp.Body)
+		body, _ := io.ReadAll(io.LimitReader(startResp.Body, 4096))
+		startResp.Body.Close()
 		return nil, fmt.Errorf("Scotty 업로드 URL 발급 실패 (HTTP %d): %s", startResp.StatusCode, string(body))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(startResp.Body, 4096))
+	startResp.Body.Close()
+
+	if err := validateUploadURL(uploadURL); err != nil {
+		return nil, err
 	}
 
 	// 2단계: 바이트 업로드 및 finalize
