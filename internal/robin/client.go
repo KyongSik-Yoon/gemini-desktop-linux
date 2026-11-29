@@ -128,6 +128,16 @@ type Client struct {
 	uploader    *scotty.Uploader
 	sessionID   string
 
+	// 테스트 주입용 스트림 엔드포인트·인증·타이밍 오버라이드 (0/빈 값이면 프로덕션 기본값 사용)
+	remoteToolEndpoint      string
+	accessTokenFn           func(ctx context.Context) (string, error)
+	rolloverInterval        time.Duration
+	activeTurnRolloverGrace time.Duration
+	gracefulCloseTimeout    time.Duration
+	gracefulReconnectDelay  time.Duration
+	forcedReconnectDelay    time.Duration
+	shortStreamThreshold    time.Duration
+
 	userStatusCache  ttlCallCache[*proto.UserStatusResult]
 	userProfileCache ttlCallCache[*UserProfile]
 	devicesCache     ttlCallCache[[]proto.RegisteredDeviceSummary]
@@ -538,6 +548,8 @@ type SessionHooks struct {
 	OnToolCallEnd   func()
 	OnIdle          func(idle bool)
 	OnToolEvent     func(ToolExecEvent)
+	// RefreshCh에 신호가 도착하면 현재 스트림이 완전 유휴 상태일 때만 정상 종료 후 재연결한다.
+	RefreshCh <-chan struct{}
 }
 
 // ToolCount는 현재 등록된 데스크톱 도구 개수를 반환한다.
@@ -582,6 +594,71 @@ func (c *Client) ExecuteRemoteToolsSession(ctx context.Context, sessionRoutingKe
 	return c.ExecuteRemoteToolsSessionWithHooks(ctx, sessionRoutingKey, routingToken, SessionHooks{})
 }
 
+const (
+	defaultRolloverInterval        = 240 * time.Second
+	defaultActiveTurnRolloverGrace = 60 * time.Second
+	defaultGracefulCloseTimeout    = 1500 * time.Millisecond
+	defaultGracefulReconnectDelay  = 500 * time.Millisecond
+	defaultForcedReconnectDelay    = 1500 * time.Millisecond
+	defaultShortStreamThreshold    = 5 * time.Second
+)
+
+func (c *Client) streamRolloverInterval() time.Duration {
+	if c.rolloverInterval > 0 {
+		return c.rolloverInterval
+	}
+	return defaultRolloverInterval
+}
+
+func (c *Client) streamActiveTurnRolloverGrace() time.Duration {
+	if c.activeTurnRolloverGrace > 0 {
+		return c.activeTurnRolloverGrace
+	}
+	return defaultActiveTurnRolloverGrace
+}
+
+func (c *Client) streamGracefulCloseTimeout() time.Duration {
+	if c.gracefulCloseTimeout > 0 {
+		return c.gracefulCloseTimeout
+	}
+	return defaultGracefulCloseTimeout
+}
+
+func (c *Client) streamGracefulReconnectDelay() time.Duration {
+	if c.gracefulReconnectDelay > 0 {
+		return c.gracefulReconnectDelay
+	}
+	return defaultGracefulReconnectDelay
+}
+
+func (c *Client) streamForcedReconnectDelay() time.Duration {
+	if c.forcedReconnectDelay > 0 {
+		return c.forcedReconnectDelay
+	}
+	return defaultForcedReconnectDelay
+}
+
+func (c *Client) streamShortStreamThreshold() time.Duration {
+	if c.shortStreamThreshold > 0 {
+		return c.shortStreamThreshold
+	}
+	return defaultShortStreamThreshold
+}
+
+func (c *Client) remoteToolsURL() string {
+	if c.remoteToolEndpoint != "" {
+		return c.remoteToolEndpoint
+	}
+	return "https://" + DefaultHost + PathExecuteTools
+}
+
+func (c *Client) getAccessToken(ctx context.Context) (string, error) {
+	if c.accessTokenFn != nil {
+		return c.accessTokenFn(ctx)
+	}
+	return c.authMgr.AccessToken(ctx)
+}
+
 // ExecuteRemoteToolsSessionWithHooks는 상태 추적 훅과 함께 양방향 gRPC 원격 도구 세션을 실행한다.
 func (c *Client) ExecuteRemoteToolsSessionWithHooks(ctx context.Context, sessionRoutingKey, routingToken string, hooks SessionHooks) error {
 	const (
@@ -597,21 +674,21 @@ func (c *Client) ExecuteRemoteToolsSessionWithHooks(ctx context.Context, session
 			return ctx.Err()
 		}
 
-		outcome, hadToolCalls, grpcStatus, err := c.runSingleRemoteToolStream(ctx, sessionRoutingKey, currentToken, hooks)
+		res := c.runSingleRemoteToolStream(ctx, sessionRoutingKey, currentToken, hooks)
 		if ctx.Err() != nil {
 			return nil
 		}
-		if hadToolCalls {
+		if res.hadToolCalls {
 			idleRenewals = 0
 		}
 
-		switch outcome {
+		switch res.outcome {
 		case streamNoActiveSession:
 			fmt.Printf("[robin] 서버 활성 세션 종료 확인 -> 세션 루프 종료 (routing_key=%s)\n", sessionRoutingKey)
 			return nil
 		case streamRenewAcrossTurns:
 			errorAttempt = 0
-			if !hadToolCalls {
+			if !res.hadToolCalls && !res.fromHintRefresh {
 				idleRenewals++
 				if idleRenewals > maxIdleRenewals {
 					fmt.Printf("[robin] 장시간 유휴 세션 대기 종료 -> 다음 신호 대기 (routing_key=%s)\n", sessionRoutingKey)
@@ -621,28 +698,37 @@ func (c *Client) ExecuteRemoteToolsSessionWithHooks(ctx context.Context, session
 			if hooks.OnIdle != nil {
 				hooks.OnIdle(true)
 			}
-			fmt.Printf("[robin] 멀티턴 세션 유지를 위해 스트림 재연결 대기 (routing_key=%s, idle=%d/%d)\n", sessionRoutingKey, idleRenewals, maxIdleRenewals)
+			// 서버가 정상 EOF로 닫지 못했거나 초단기 스트림이 연달아 종료된 경우 충분한 재연결 간격을 확보해
+			// 서버 측 이전 스트림 정리(unregister)와 새 스트림 등록 경합을 방지한다.
+			waitDelay := c.streamGracefulReconnectDelay()
+			if !res.gracefulEOF || res.duration < c.streamShortStreamThreshold() {
+				if forced := c.streamForcedReconnectDelay(); forced > waitDelay {
+					waitDelay = forced
+				}
+			}
+			fmt.Printf("[robin] 멀티턴 세션 유지를 위해 스트림 재연결 대기 (routing_key=%s, idle=%d/%d, graceful_eof=%v, wait=%v)\n",
+				sessionRoutingKey, idleRenewals, maxIdleRenewals, res.gracefulEOF, waitDelay)
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(waitDelay):
 			}
 			continue
 		default:
-			if grpcStatus == "5" { // NOT_FOUND: 서버 세션 만료
+			if res.grpcStatus == "5" { // NOT_FOUND: 서버 세션 만료
 				fmt.Printf("[robin] 서버 세션 만료(NOT_FOUND) -> 세션 루프 종료 (routing_key=%s)\n", sessionRoutingKey)
 				return nil
 			}
-			if grpcStatus == "8" && currentToken != "" { // RESOURCE_EXHAUSTED: routing_token 폐기 후 재시도
+			if res.grpcStatus == "8" && currentToken != "" { // RESOURCE_EXHAUSTED: routing_token 폐기 후 재시도
 				fmt.Printf("[robin] RESOURCE_EXHAUSTED 수신 -> routing_token 제외 후 재연결 (routing_key=%s)\n", sessionRoutingKey)
 				currentToken = ""
 			}
 			errorAttempt++
 			if errorAttempt > maxErrorRetries {
-				return fmt.Errorf("최대 재연결 횟수(%d) 초과 (마지막 오류: %w)", maxErrorRetries, err)
+				return fmt.Errorf("최대 재연결 횟수(%d) 초과 (마지막 오류: %w)", maxErrorRetries, res.err)
 			}
 			backoff := time.Duration(800*(1<<(errorAttempt-1))) * time.Millisecond
-			fmt.Printf("[robin] 스트림 오류(%v), %v 후 재연결 시도 (%d/%d)\n", err, backoff, errorAttempt, maxErrorRetries)
+			fmt.Printf("[robin] 스트림 오류(%v), %v 후 재연결 시도 (%d/%d)\n", res.err, backoff, errorAttempt, maxErrorRetries)
 			select {
 			case <-ctx.Done():
 				return nil
@@ -660,16 +746,58 @@ const (
 	streamNoActiveSession
 )
 
-func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKey, routingToken string, hooks SessionHooks) (streamOutcome, bool, string, error) {
-	token, err := c.authMgr.AccessToken(ctx)
+type streamResult struct {
+	outcome         streamOutcome
+	hadToolCalls    bool
+	grpcStatus      string
+	gracefulEOF     bool
+	fromHintRefresh bool
+	duration        time.Duration
+	err             error
+}
+
+// drainResponseUntilEOF는 클라이언트 half-close 이후 서버가 응답 스트림을 정상 EOF로 닫아줄 때까지
+// 최대 timeout 동안 대기한다. 서버가 정상 종료하면 true, 시간 초과로 강제 종료되면 false를 반환한다.
+func drainResponseUntilEOF(body io.ReadCloser, timeout time.Duration, forceClose func()) bool {
+	t := time.AfterFunc(timeout, forceClose)
+	defer t.Stop()
+	if _, err := io.Copy(io.Discard, io.LimitReader(body, 64*1024)); err != nil {
+		return false
+	}
+	var b [1]byte
+	_, err := body.Read(b[:])
+	return err == io.EOF
+}
+
+func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKey, routingToken string, hooks SessionHooks) streamResult {
+	streamStartedAt := time.Now()
+	makeRes := func(outcome streamOutcome, hadToolCalls bool, grpcStatus string, gracefulEOF, fromHintRefresh bool, err error) streamResult {
+		return streamResult{
+			outcome:         outcome,
+			hadToolCalls:    hadToolCalls,
+			grpcStatus:      grpcStatus,
+			gracefulEOF:     gracefulEOF,
+			fromHintRefresh: fromHintRefresh,
+			duration:        time.Since(streamStartedAt),
+			err:             err,
+		}
+	}
+
+	token, err := c.getAccessToken(ctx)
 	if err != nil {
-		return streamError, false, "", err
+		return makeRes(streamError, false, "", false, false, err)
 	}
 
 	pr, pw := io.Pipe()
-	defer pw.Close()
-
 	var writeMu sync.Mutex
+	var closeWriteOnce sync.Once
+	closeReqWrite := func() {
+		closeWriteOnce.Do(func() {
+			writeMu.Lock()
+			_ = pw.Close()
+			writeMu.Unlock()
+		})
+	}
 	sendFrame := func(payload []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -677,10 +805,11 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		return err
 	}
 
-	grpcURL := "https://" + DefaultHost + PathExecuteTools
+	grpcURL := c.remoteToolsURL()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, grpcURL, pr)
 	if err != nil {
-		return streamError, false, "", err
+		closeReqWrite()
+		return makeRes(streamError, false, "", false, false, err)
 	}
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("TE", "trailers")
@@ -705,7 +834,8 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 
 	resp, err := c.h2Client.Do(req)
 	if err != nil {
-		return streamError, false, "", fmt.Errorf("ExecuteRemoteTools 스트림 연결 실패: %w", err)
+		closeReqWrite()
+		return makeRes(streamError, false, "", false, false, fmt.Errorf("ExecuteRemoteTools 스트림 연결 실패: %w", err))
 	}
 	var closeBodyOnce sync.Once
 	closeRespBody := func() {
@@ -713,54 +843,152 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			_ = resp.Body.Close()
 		})
 	}
+	// LIFO 순서로 요청 스트림 half-close(closeReqWrite)가 응답 스트림 종료(closeRespBody)보다 먼저 실행된다.
 	defer closeRespBody()
+	defer closeReqWrite()
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_, _ = c.authMgr.ForceRefresh(ctx)
-		return streamError, false, "16", fmt.Errorf("ExecuteRemoteTools HTTP 401 (토큰 갱신 후 재시도)")
+		if c.authMgr != nil {
+			_, _ = c.authMgr.ForceRefresh(ctx)
+		}
+		return makeRes(streamError, false, "16", false, false, fmt.Errorf("ExecuteRemoteTools HTTP 401 (토큰 갱신 후 재시도)"))
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return streamError, false, "", fmt.Errorf("ExecuteRemoteTools HTTP %d: %s", resp.StatusCode, string(body))
+		return makeRes(streamError, false, "", false, false, fmt.Errorf("ExecuteRemoteTools HTTP %d: %s", resp.StatusCode, string(body)))
 	}
 
 	hadHealthyActivity := false
 	hadToolCalls := false
 
 	// macOS Gemini.app 동일 사양: 240초(4분) 선제적 스트림 롤오버 워치독
+	// 단, 도구 실행 중이거나 도구 호출 이후 SessionComplete 대기 중인 활성 턴에서는 즉시 끊지 않고 지연한다.
 	var stateMu sync.Mutex
 	inToolExecution := false
-	rolloverTriggered := false
+	turnActive := false
+	closingForRenew := false
+	closedByHintRefresh := false
 	rolloverDeferred := false
+	var graceTimer *time.Timer
+	var drainTimer *time.Timer
 
-	rolloverTimer := time.AfterFunc(240*time.Second, func() {
+	stopTimers := func() {
 		stateMu.Lock()
-		if inToolExecution {
-			rolloverDeferred = true
+		if graceTimer != nil {
+			graceTimer.Stop()
+			graceTimer = nil
+		}
+		if drainTimer != nil {
+			drainTimer.Stop()
+			drainTimer = nil
+		}
+		stateMu.Unlock()
+	}
+	defer stopTimers()
+
+	startDeferredGraceLocked := func() {
+		if graceTimer != nil || closingForRenew {
+			return
+		}
+		grace := c.streamActiveTurnRolloverGrace()
+		graceTimer = time.AfterFunc(grace, func() {
+			stateMu.Lock()
+			if closingForRenew || inToolExecution || !rolloverDeferred {
+				stateMu.Unlock()
+				return
+			}
+			closingForRenew = true
+			graceTimer = nil
+			drainTimer = time.AfterFunc(c.streamGracefulCloseTimeout(), closeRespBody)
+			stateMu.Unlock()
+			fmt.Printf("[robin] 지연된 롤오버 유예 시간(%v) 초과 -> 스트림 정상 종료 후 갱신 (routing_key=%s)\n", grace, sessionRoutingKey)
+			closeReqWrite()
+		})
+	}
+
+	rolloverInterval := c.streamRolloverInterval()
+	rolloverTimer := time.AfterFunc(rolloverInterval, func() {
+		stateMu.Lock()
+		if closingForRenew {
 			stateMu.Unlock()
 			return
 		}
-		rolloverTriggered = true
+		if inToolExecution {
+			rolloverDeferred = true
+			stateMu.Unlock()
+			fmt.Printf("[robin] 240초 롤오버 지연 -> 도구 실행 완료 대기 (routing_key=%s)\n", sessionRoutingKey)
+			return
+		}
+		if turnActive {
+			rolloverDeferred = true
+			startDeferredGraceLocked()
+			stateMu.Unlock()
+			fmt.Printf("[robin] 240초 롤오버 지연 -> 진행 중인 턴 완료(SessionComplete) 대기 (routing_key=%s)\n", sessionRoutingKey)
+			return
+		}
+		closingForRenew = true
+		drainTimer = time.AfterFunc(c.streamGracefulCloseTimeout(), closeRespBody)
 		stateMu.Unlock()
-		fmt.Printf("[robin] 240초 선제적 스트림 롤오버 워치독 작동 -> 스트림 갱신 (routing_key=%s)\n", sessionRoutingKey)
-		closeRespBody()
+		fmt.Printf("[robin] 240초 선제적 스트림 롤오버 워치독 작동 -> 스트림 정상 종료 후 갱신 (routing_key=%s)\n", sessionRoutingKey)
+		closeReqWrite()
 	})
 	defer rolloverTimer.Stop()
+
+	streamDone := make(chan struct{})
+	defer close(streamDone)
+	if hooks.RefreshCh != nil {
+		go func() {
+			for {
+				select {
+				case <-streamDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-hooks.RefreshCh:
+					stateMu.Lock()
+					if closingForRenew || inToolExecution || turnActive {
+						stateMu.Unlock()
+						continue
+					}
+					closingForRenew = true
+					closedByHintRefresh = true
+					if graceTimer != nil {
+						graceTimer.Stop()
+						graceTimer = nil
+					}
+					drainTimer = time.AfterFunc(c.streamGracefulCloseTimeout(), closeRespBody)
+					stateMu.Unlock()
+					rolloverTimer.Stop()
+					fmt.Printf("[robin] 유휴 스트림 복구 신호 수신 -> 스트림 정상 종료 후 갱신 (routing_key=%s)\n", sessionRoutingKey)
+					closeReqWrite()
+					return
+				}
+			}
+		}()
+	}
 
 	for {
 		select {
 		case werr := <-errCh:
-			return streamError, hadToolCalls, "", werr
+			return makeRes(streamError, hadToolCalls, "", false, false, werr)
 		default:
 		}
 
 		frameBytes, err := ReadGRPCFrame(resp.Body)
 		stateMu.Lock()
-		rolledOver := rolloverTriggered
+		renewClosing := closingForRenew
+		byHint := closedByHintRefresh
 		stateMu.Unlock()
-		if rolledOver {
-			return streamRenewAcrossTurns, hadToolCalls, "0", nil
+		if renewClosing {
+			if err == io.EOF {
+				return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", true, byHint, nil)
+			}
+			if err != nil {
+				return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", false, byHint, nil)
+			}
+			// 이미 클라이언트 half-close를 보냈으므로 서버 EOF까지 잔여 프레임을 흘려보낸다.
+			continue
 		}
 		if err == io.EOF {
 			grpcStatus := resp.Trailer.Get("Grpc-Status")
@@ -774,17 +1002,17 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			if grpcStatus != "" && grpcStatus != "0" {
 				if hadHealthyActivity && (grpcStatus == "1" || grpcStatus == "4" || grpcStatus == "13" || grpcStatus == "14") {
 					// 정상 연결 이후 스트림 유휴 타임아웃/갱신 종료 시 새 스트림으로 갱신
-					return streamRenewAcrossTurns, hadToolCalls, grpcStatus, nil
+					return makeRes(streamRenewAcrossTurns, hadToolCalls, grpcStatus, true, false, nil)
 				}
-				return streamError, hadToolCalls, grpcStatus, fmt.Errorf("ExecuteRemoteTools 스트림 종료 (status=%s, msg=%s)", grpcStatus, grpcMsg)
+				return makeRes(streamError, hadToolCalls, grpcStatus, true, false, fmt.Errorf("ExecuteRemoteTools 스트림 종료 (status=%s, msg=%s)", grpcStatus, grpcMsg))
 			}
 			if hadHealthyActivity {
-				return streamRenewAcrossTurns, hadToolCalls, "0", nil
+				return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", true, false, nil)
 			}
-			return streamNoActiveSession, hadToolCalls, "0", nil
+			return makeRes(streamNoActiveSession, hadToolCalls, "0", true, false, nil)
 		}
 		if err != nil {
-			return streamError, hadToolCalls, "", fmt.Errorf("ExecuteRemoteTools 프레임 수신 오류: %w", err)
+			return makeRes(streamError, hadToolCalls, "", false, false, fmt.Errorf("ExecuteRemoteTools 프레임 수신 오류: %w", err))
 		}
 
 		if isDebugWireEnabled() {
@@ -800,7 +1028,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		if ev.ConnectAck {
 			fmt.Printf("[robin] 원격 세션 연결 응답 (connected=%v, session_id=%s)\n", ev.Connected, ev.SessionID)
 			if !ev.Connected {
-				return streamNoActiveSession, hadToolCalls, "0", nil
+				return makeRes(streamNoActiveSession, hadToolCalls, "0", true, false, nil)
 			}
 			hadHealthyActivity = true
 			if hooks.OnToolEvent != nil {
@@ -819,11 +1047,18 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 
 		if len(ev.FunctionCalls) > 0 {
 			stateMu.Lock()
-			if rolloverTriggered {
+			if closingForRenew {
+				byHint = closedByHintRefresh
 				stateMu.Unlock()
-				return streamRenewAcrossTurns, hadToolCalls, "0", nil
+				gracefulEOF := drainResponseUntilEOF(resp.Body, c.streamGracefulCloseTimeout(), closeRespBody)
+				return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", gracefulEOF, byHint, nil)
 			}
 			inToolExecution = true
+			turnActive = true
+			if graceTimer != nil {
+				graceTimer.Stop()
+				graceTimer = nil
+			}
 			stateMu.Unlock()
 
 			hadHealthyActivity = true
@@ -914,25 +1149,36 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				if hooks.OnToolCallEnd != nil {
 					hooks.OnToolCallEnd()
 				}
-				return streamError, hadToolCalls, "", fmt.Errorf("도구 실행 결과 전송 실패: %w", err)
+				return makeRes(streamError, hadToolCalls, "", false, false, fmt.Errorf("도구 실행 결과 전송 실패: %w", err))
 			}
 			fmt.Printf("[robin] 도구 실행 결과 %d건 응답 완료\n", len(results))
 
 			stateMu.Lock()
 			inToolExecution = false
-			deferred := rolloverDeferred
+			// 240초 롤오버가 지연되어 있더라도 턴 완료(SessionComplete)가 도착할 때까지 즉시 끊지 않고
+			// 안전 유예 타이머만 가동해 1회 갱신으로 수렴시킨다.
+			if rolloverDeferred && turnActive {
+				startDeferredGraceLocked()
+			}
 			stateMu.Unlock()
 			if hooks.OnToolCallEnd != nil {
 				hooks.OnToolCallEnd()
 			}
-			if deferred {
-				fmt.Printf("[robin] 지연된 240초 롤오버 실행 -> 스트림 갱신 (routing_key=%s)\n", sessionRoutingKey)
-				return streamRenewAcrossTurns, hadToolCalls, "0", nil
-			}
 		}
 
 		if ev.SessionComplete {
-			fmt.Printf("[robin] 턴 도구 실행 완료 수신 (conversation_id=%s) -> 다음 턴 대비 스트림 갱신\n", ev.ConversationID)
+			stateMu.Lock()
+			turnActive = false
+			rolloverDeferred = false
+			if graceTimer != nil {
+				graceTimer.Stop()
+				graceTimer = nil
+			}
+			closingForRenew = true
+			stateMu.Unlock()
+			rolloverTimer.Stop()
+
+			fmt.Printf("[robin] 턴 도구 실행 완료 수신 (conversation_id=%s) -> 스트림 정상 종료 후 갱신\n", ev.ConversationID)
 			if hooks.OnToolEvent != nil {
 				sid := ev.ConversationID
 				if sid == "" {
@@ -945,7 +1191,9 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					TimestampUnix: time.Now().Unix(),
 				})
 			}
-			return streamRenewAcrossTurns, hadToolCalls, "0", nil
+			closeReqWrite()
+			gracefulEOF := drainResponseUntilEOF(resp.Body, c.streamGracefulCloseTimeout(), closeRespBody)
+			return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", gracefulEOF, false, nil)
 		}
 	}
 }

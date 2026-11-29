@@ -1,0 +1,376 @@
+package robin
+
+import (
+	"context"
+	"crypto/tls"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/net/http2"
+
+	"github.com/sam/gemini-remote-linux/internal/config"
+	"github.com/sam/gemini-remote-linux/internal/mcp"
+	"github.com/sam/gemini-remote-linux/internal/proto"
+	"github.com/sam/gemini-remote-linux/internal/tools"
+)
+
+func encodeConnectAck(connected bool, sessionID string) []byte {
+	ack := proto.NewBuilder()
+	ack.AppendBool(1, connected)
+	if sessionID != "" {
+		ack.AppendString(2, sessionID)
+	}
+	resp := proto.NewBuilder()
+	resp.AppendMessage(1, ack.Bytes())
+	return resp.Bytes()
+}
+
+func encodeToolCall(name, id string, args map[string]any) []byte {
+	fc := proto.NewBuilder()
+	fc.AppendString(1, name)
+	if id != "" {
+		fc.AppendString(2, id)
+	}
+	if len(args) > 0 {
+		fc.AppendMessage(3, proto.EncodeStruct(args))
+	}
+	argsMsg := proto.NewBuilder()
+	argsMsg.AppendMessage(1, fc.Bytes())
+	resp := proto.NewBuilder()
+	resp.AppendMessage(2, argsMsg.Bytes())
+	return resp.Bytes()
+}
+
+func encodeSessionComplete(convID string) []byte {
+	resp := proto.NewBuilder()
+	resp.AppendMessage(3, nil)
+	if convID != "" {
+		resp.AppendString(5, convID)
+	}
+	return resp.Bytes()
+}
+
+func writeGRPCResponseFrame(w http.ResponseWriter, flusher http.Flusher, payload []byte) error {
+	if _, err := w.Write(FrameGRPC(payload)); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+func newTestH2StreamClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	tr := &http2.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"h2"},
+		},
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+
+	cfg := &config.Config{
+		DeviceID:   "TEST-DEVICE-STREAM",
+		DeviceName: "TestLinux",
+	}
+	mcpReg := mcp.NewRegistry(cfg)
+	t.Cleanup(mcpReg.Close)
+	exec := tools.NewExecutor(cfg, nil, nil, mcpReg)
+	t.Cleanup(exec.Close)
+
+	cli := &Client{
+		cfg:                cfg,
+		executor:           exec,
+		mcpReg:             mcpReg,
+		h2Client:           &http.Client{Transport: tr},
+		sessionID:          "test-session",
+		remoteToolEndpoint: srv.URL + PathExecuteTools,
+		accessTokenFn: func(ctx context.Context) (string, error) {
+			return "test-token", nil
+		},
+	}
+	return cli, srv
+}
+
+func TestActiveTurnDefersRolloverUntilSessionComplete(t *testing.T) {
+	var streamCount atomic.Int32
+	var clientHalfClosed atomic.Bool
+	var secondStreamOpened atomic.Bool
+
+	cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		n := streamCount.Add(1)
+		// 첫 connect 프레임 읽기
+		if _, err := ReadGRPCFrame(r.Body); err != nil {
+			t.Errorf("stream %d connect 프레임 읽기 실패: %v", n, err)
+			return
+		}
+
+		if n == 1 {
+			_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(true, "c_turn13"))
+			// 턴 시작: list_mcp 도구 호출 전송
+			_ = writeGRPCResponseFrame(w, flusher, encodeToolCall("list_mcp", "", nil))
+			// 클라이언트의 도구 응답 프레임 수신 대기
+			if _, err := ReadGRPCFrame(r.Body); err != nil {
+				t.Errorf("도구 결과 프레임 수신 실패: %v", err)
+				return
+			}
+			// 롤오버 주기(90ms)를 넘겨 180ms 대기 — 활성 턴이므로 클라이언트가 끊지 않아야 한다.
+			time.Sleep(180 * time.Millisecond)
+			if err := writeGRPCResponseFrame(w, flusher, encodeSessionComplete("c_turn13")); err != nil {
+				t.Errorf("SessionComplete 전송 실패(롤오버가 활성 턴 중 스트림을 끊음): %v", err)
+				return
+			}
+			// 클라이언트가 half-close(EOF)를 먼저 보내고 정상 종료하는지 확인
+			if _, err := io.ReadAll(r.Body); err == nil {
+				clientHalfClosed.Store(true)
+			}
+			w.Header().Set("Grpc-Status", "0")
+			return
+		}
+
+		// 두 번째 스트림은 세션 종료(connected=false)를 돌려주어 전체 세션 루프를 종료한다.
+		secondStreamOpened.Store(true)
+		_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(false, "c_turn13"))
+		w.Header().Set("Grpc-Status", "0")
+	})
+
+	cli.rolloverInterval = 90 * time.Millisecond
+	cli.activeTurnRolloverGrace = 600 * time.Millisecond
+	cli.gracefulCloseTimeout = 500 * time.Millisecond
+	cli.gracefulReconnectDelay = 30 * time.Millisecond
+	cli.forcedReconnectDelay = 200 * time.Millisecond
+	cli.shortStreamThreshold = 10 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := cli.ExecuteRemoteToolsSessionWithHooks(ctx, "c_turn13", "tok_1", SessionHooks{}); err != nil {
+		t.Fatalf("세션 실행 오류: %v", err)
+	}
+	if !clientHalfClosed.Load() {
+		t.Fatal("SessionComplete 이후 클라이언트가 half-close(EOF) 없이 스트림을 강제 종료했습니다")
+	}
+	if !secondStreamOpened.Load() {
+		t.Fatal("SessionComplete 이후 후속 스트림이 열리지 않았습니다")
+	}
+	if got := streamCount.Load(); got != 2 {
+		t.Fatalf("활성 턴 중 중복 롤오버 없이 총 2회(초기+1회 갱신)만 연결되어야 함: got=%d", got)
+	}
+}
+
+func TestDeferredRolloverGraceTimeoutFallback(t *testing.T) {
+	var halfClosed atomic.Bool
+
+	cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		if _, err := ReadGRPCFrame(r.Body); err != nil {
+			return
+		}
+		_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(true, "c_stuck"))
+		_ = writeGRPCResponseFrame(w, flusher, encodeToolCall("list_mcp", "", nil))
+		if _, err := ReadGRPCFrame(r.Body); err != nil {
+			return
+		}
+		// SessionComplete를 보내지 않고 클라이언트의 지연 롤오버 유예 만료(half-close)를 기다린다.
+		if _, err := io.ReadAll(r.Body); err == nil {
+			halfClosed.Store(true)
+		}
+		w.Header().Set("Grpc-Status", "0")
+	})
+
+	cli.rolloverInterval = 60 * time.Millisecond
+	cli.activeTurnRolloverGrace = 100 * time.Millisecond
+	cli.gracefulCloseTimeout = 400 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	res := cli.runSingleRemoteToolStream(ctx, "c_stuck", "", SessionHooks{})
+	elapsed := time.Since(start)
+
+	if res.outcome != streamRenewAcrossTurns {
+		t.Fatalf("유예 만료 후 streamRenewAcrossTurns여야 함: got=%v err=%v", res.outcome, res.err)
+	}
+	if !res.gracefulEOF || !halfClosed.Load() {
+		t.Fatalf("유예 만료 시에도 half-close 기반 정상 종료여야 함: gracefulEOF=%v halfClosed=%v", res.gracefulEOF, halfClosed.Load())
+	}
+	if elapsed < 140*time.Millisecond {
+		t.Fatalf("롤오버(60ms)+유예(100ms) 이전에 조기 종료되었습니다: elapsed=%v", elapsed)
+	}
+}
+
+func TestForcedCloseUsesLongerReconnectCooldown(t *testing.T) {
+	var mu sync.Mutex
+	var connectTimes []time.Time
+	releaseFirst := make(chan struct{})
+	defer close(releaseFirst)
+
+	cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		mu.Lock()
+		connectTimes = append(connectTimes, time.Now())
+		idx := len(connectTimes)
+		mu.Unlock()
+
+		if _, err := ReadGRPCFrame(r.Body); err != nil {
+			return
+		}
+		if idx == 1 {
+			_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(true, "c_forced"))
+			// half-close가 와도 응답 스트림 EOF를 닫지 않고 버텨 강제 종료(gracefulEOF=false)를 유도한다.
+			select {
+			case <-r.Context().Done():
+			case <-releaseFirst:
+			}
+			return
+		}
+		_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(false, "c_forced"))
+		w.Header().Set("Grpc-Status", "0")
+	})
+
+	cli.rolloverInterval = 60 * time.Millisecond
+	cli.gracefulCloseTimeout = 80 * time.Millisecond
+	cli.gracefulReconnectDelay = 20 * time.Millisecond
+	cli.forcedReconnectDelay = 220 * time.Millisecond
+	cli.shortStreamThreshold = 10 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := cli.ExecuteRemoteToolsSessionWithHooks(ctx, "c_forced", "", SessionHooks{}); err != nil {
+		t.Fatalf("세션 실행 오류: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(connectTimes) != 2 {
+		t.Fatalf("총 2회 연결되어야 함: got=%d", len(connectTimes))
+	}
+	gap := connectTimes[1].Sub(connectTimes[0])
+	// 최소 rollover(60ms) + gracefulCloseTimeout(80ms) + forcedReconnectDelay(220ms) = 360ms 근방
+	if gap < 300*time.Millisecond {
+		t.Fatalf("강제 종료 후 충분한 재연결 쿨다운(forcedReconnectDelay)이 적용되지 않았습니다: gap=%v", gap)
+	}
+}
+
+func TestRefreshChRefreshesOnlyWhenIdle(t *testing.T) {
+	t.Run("유휴_상태에서는_즉시_정상종료_갱신", func(t *testing.T) {
+		var halfClosed atomic.Bool
+		connectedCh := make(chan struct{})
+
+		cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Trailer", "Grpc-Status")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+
+			if _, err := ReadGRPCFrame(r.Body); err != nil {
+				return
+			}
+			_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(true, "c_hint_idle"))
+			close(connectedCh)
+			if _, err := io.ReadAll(r.Body); err == nil {
+				halfClosed.Store(true)
+			}
+			w.Header().Set("Grpc-Status", "0")
+		})
+
+		cli.rolloverInterval = 5 * time.Second
+		cli.gracefulCloseTimeout = 400 * time.Millisecond
+
+		refreshCh := make(chan struct{}, 1)
+		go func() {
+			<-connectedCh
+			refreshCh <- struct{}{}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		res := cli.runSingleRemoteToolStream(ctx, "c_hint_idle", "", SessionHooks{RefreshCh: refreshCh})
+		if res.outcome != streamRenewAcrossTurns || !res.fromHintRefresh || !res.gracefulEOF || !halfClosed.Load() {
+			t.Fatalf("유휴 힌트 갱신 결과 불일치: %+v halfClosed=%v", res, halfClosed.Load())
+		}
+	})
+
+	t.Run("활성_턴_진행중에는_RefreshCh_무시", func(t *testing.T) {
+		toolDoneCh := make(chan struct{})
+		refreshSent := make(chan struct{})
+
+		cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Trailer", "Grpc-Status")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+
+			if _, err := ReadGRPCFrame(r.Body); err != nil {
+				return
+			}
+			_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(true, "c_hint_active"))
+			_ = writeGRPCResponseFrame(w, flusher, encodeToolCall("list_mcp", "", nil))
+			if _, err := ReadGRPCFrame(r.Body); err != nil {
+				t.Errorf("도구 결과 수신 실패: %v", err)
+				return
+			}
+			close(toolDoneCh)
+			<-refreshSent
+			time.Sleep(80 * time.Millisecond)
+			if err := writeGRPCResponseFrame(w, flusher, encodeSessionComplete("c_hint_active")); err != nil {
+				t.Errorf("활성 턴 중 RefreshCh가 스트림을 끊음: %v", err)
+				return
+			}
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Grpc-Status", "0")
+		})
+
+		cli.rolloverInterval = 5 * time.Second
+		cli.gracefulCloseTimeout = 400 * time.Millisecond
+
+		refreshCh := make(chan struct{}, 1)
+		go func() {
+			<-toolDoneCh
+			refreshCh <- struct{}{}
+			close(refreshSent)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		res := cli.runSingleRemoteToolStream(ctx, "c_hint_active", "", SessionHooks{RefreshCh: refreshCh})
+		if res.outcome != streamRenewAcrossTurns || res.fromHintRefresh || !res.gracefulEOF {
+			t.Fatalf("활성 턴에서는 RefreshCh를 무시하고 SessionComplete로 종료해야 함: %+v", res)
+		}
+	})
+}

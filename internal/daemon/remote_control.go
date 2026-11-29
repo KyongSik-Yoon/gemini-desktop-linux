@@ -146,8 +146,11 @@ func (d *Daemon) markSynced() {
 func (d *Daemon) cancelAllSessions() {
 	d.sessionMu.Lock()
 	for rk, entry := range d.activeSessions {
-		if entry != nil && entry.cancel != nil {
-			entry.cancel()
+		if entry != nil {
+			entry.stopHintWatchdogLocked()
+			if entry.cancel != nil {
+				entry.cancel()
+			}
 		}
 		delete(d.activeSessions, rk)
 	}

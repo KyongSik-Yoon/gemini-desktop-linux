@@ -326,3 +326,194 @@ func TestRenderSystemdUserServiceUnitEscaping(t *testing.T) {
 		t.Fatalf("개행 문자가 유닛 지시문으로 주입되었습니다:\n%s", unit)
 	}
 }
+
+func TestIdleHintWatchdogTriggersRefreshOnSilentStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	enteredIdle := make(chan struct{})
+	refreshReceived := make(chan struct{}, 2)
+
+	d := &Daemon{
+		activeSessions:       make(map[string]*sessionEntry),
+		lastHintProbe:        make(map[string]time.Time),
+		hintRecoveryDelay:    60 * time.Millisecond,
+		hintRecoveryMinIdle:  20 * time.Millisecond,
+		hintRecoveryCooldown: 500 * time.Millisecond,
+		sessionRunner: func(sCtx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error {
+			if hooks.OnIdle != nil {
+				hooks.OnIdle(true)
+			}
+			close(enteredIdle)
+			for {
+				select {
+				case <-sCtx.Done():
+					return sCtx.Err()
+				case <-hooks.RefreshCh:
+					refreshReceived <- struct{}{}
+				}
+			}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		d.handleWakeUpEvent(ctx, &proto.WakeUpEvent{
+			SessionRoutingKey: "c_ghost1",
+			RoutingToken:      "tok_1",
+		})
+		close(done)
+	}()
+
+	<-enteredIdle
+	// minIdle(20ms) 경과 대기 후 ClientSync 힌트 4건 연속 수신 모사
+	time.Sleep(35 * time.Millisecond)
+	for i := 0; i < 4; i++ {
+		d.handleWakeUpEvent(ctx, &proto.WakeUpEvent{
+			SessionRoutingKey: "c_ghost1",
+			IsClientSyncHint:  true,
+		})
+	}
+
+	select {
+	case <-refreshReceived:
+	case <-time.After(time.Second):
+		t.Fatal("유휴 스트림에서 ClientSync 힌트 후 무응답인데 RefreshCh 갱신 신호가 오지 않았습니다")
+	}
+
+	// 쿨다운 내 추가 힌트에는 중복 발동하지 않아야 한다.
+	d.handleWakeUpEvent(ctx, &proto.WakeUpEvent{
+		SessionRoutingKey: "c_ghost1",
+		IsClientSyncHint:  true,
+	})
+	select {
+	case <-refreshReceived:
+		t.Fatal("쿨다운 이내 중복 힌트에 대해 RefreshCh가 두 번 발동했습니다")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	cancel()
+	<-done
+}
+
+func TestIdleHintWatchdogCanceledWhenToolCallArrives(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	enteredIdle := make(chan struct{})
+	triggerTool := make(chan struct{})
+	refreshReceived := make(chan struct{}, 1)
+
+	d := &Daemon{
+		activeSessions:       make(map[string]*sessionEntry),
+		lastHintProbe:        make(map[string]time.Time),
+		hintRecoveryDelay:    100 * time.Millisecond,
+		hintRecoveryMinIdle:  10 * time.Millisecond,
+		hintRecoveryCooldown: 500 * time.Millisecond,
+		sessionRunner: func(sCtx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error {
+			if hooks.OnIdle != nil {
+				hooks.OnIdle(true)
+			}
+			close(enteredIdle)
+			for {
+				select {
+				case <-sCtx.Done():
+					return sCtx.Err()
+				case <-triggerTool:
+					if hooks.OnToolCallStart != nil {
+						hooks.OnToolCallStart()
+					}
+					if hooks.OnToolCallEnd != nil {
+						hooks.OnToolCallEnd()
+					}
+				case <-hooks.RefreshCh:
+					refreshReceived <- struct{}{}
+				}
+			}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		d.handleWakeUpEvent(ctx, &proto.WakeUpEvent{
+			SessionRoutingKey: "c_healthy1",
+			RoutingToken:      "tok_1",
+		})
+		close(done)
+	}()
+
+	<-enteredIdle
+	time.Sleep(25 * time.Millisecond)
+	d.handleWakeUpEvent(ctx, &proto.WakeUpEvent{
+		SessionRoutingKey: "c_healthy1",
+		IsClientSyncHint:  true,
+	})
+
+	// 워치독 만료(100ms) 전에 도구 호출이 정상 도착
+	time.Sleep(30 * time.Millisecond)
+	close(triggerTool)
+
+	select {
+	case <-refreshReceived:
+		t.Fatal("도구 호출이 정상 도착했는데도 유휴 힌트 워치독이 RefreshCh를 발동했습니다")
+	case <-time.After(180 * time.Millisecond):
+	}
+
+	cancel()
+	<-done
+}
+
+func TestIdleHintWatchdogIgnoresImmediatePostTurnSyncHint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	enteredIdle := make(chan struct{})
+	refreshReceived := make(chan struct{}, 1)
+
+	d := &Daemon{
+		activeSessions:       make(map[string]*sessionEntry),
+		lastHintProbe:        make(map[string]time.Time),
+		hintRecoveryDelay:    50 * time.Millisecond,
+		hintRecoveryMinIdle:  200 * time.Millisecond,
+		hintRecoveryCooldown: 500 * time.Millisecond,
+		sessionRunner: func(sCtx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error {
+			if hooks.OnIdle != nil {
+				hooks.OnIdle(true)
+			}
+			close(enteredIdle)
+			select {
+			case <-sCtx.Done():
+				return sCtx.Err()
+			case <-hooks.RefreshCh:
+				refreshReceived <- struct{}{}
+				<-sCtx.Done()
+				return sCtx.Err()
+			}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		d.handleWakeUpEvent(ctx, &proto.WakeUpEvent{
+			SessionRoutingKey: "c_post_turn",
+			RoutingToken:      "tok_1",
+		})
+		close(done)
+	}()
+
+	<-enteredIdle
+	// 유휴 진입 직후(minIdle 200ms 미만) 들어온 턴 종료 동기화 힌트는 무시해야 한다.
+	d.handleWakeUpEvent(ctx, &proto.WakeUpEvent{
+		SessionRoutingKey: "c_post_turn",
+		IsClientSyncHint:  true,
+	})
+
+	select {
+	case <-refreshReceived:
+		t.Fatal("턴 종료 직후 동기화 힌트에 대해 워치독이 불필요하게 발동했습니다")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	cancel()
+	<-done
+}

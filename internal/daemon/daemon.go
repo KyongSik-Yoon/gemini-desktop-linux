@@ -34,10 +34,13 @@ type Daemon struct {
 	closeOnce     sync.Once
 
 	// 테스트 주입용 원격 RPC/재시도 훅 (nil이면 기본 robinCli·백오프 사용)
-	registerDeviceFn   func(ctx context.Context) (*proto.RegisterDeviceResult, error)
-	unregisterDeviceFn func(ctx context.Context) error
-	reportPresenceFn   func(ctx context.Context) error
-	initialRetryDelays []time.Duration
+	registerDeviceFn     func(ctx context.Context) (*proto.RegisterDeviceResult, error)
+	unregisterDeviceFn   func(ctx context.Context) error
+	reportPresenceFn     func(ctx context.Context) error
+	initialRetryDelays   []time.Duration
+	hintRecoveryDelay    time.Duration
+	hintRecoveryMinIdle  time.Duration
+	hintRecoveryCooldown time.Duration
 
 	cfgMu          sync.RWMutex
 	sessionMu      sync.Mutex
@@ -54,15 +57,32 @@ type Daemon struct {
 }
 
 type sessionEntry struct {
-	id            uint64
-	cancel        context.CancelFunc
-	startedAt     time.Time
-	routingToken  string
-	isIdle        bool
-	hadToolCall   bool
-	inToolCall    bool
-	pendingWakeUp bool
-	pendingToken  string
+	id                 uint64
+	cancel             context.CancelFunc
+	refreshCh          chan struct{}
+	startedAt          time.Time
+	routingToken       string
+	isIdle             bool
+	idleSince          time.Time
+	hadToolCall        bool
+	inToolCall         bool
+	activitySeq        uint64
+	hintWatchdogActive bool
+	hintWatchdogTimer  *time.Timer
+	lastHintRecoveryAt time.Time
+	pendingWakeUp      bool
+	pendingToken       string
+}
+
+func (e *sessionEntry) stopHintWatchdogLocked() {
+	if e == nil {
+		return
+	}
+	if e.hintWatchdogTimer != nil {
+		e.hintWatchdogTimer.Stop()
+		e.hintWatchdogTimer = nil
+	}
+	e.hintWatchdogActive = false
 }
 
 func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
@@ -324,9 +344,12 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 				entry.pendingWakeUp = false
 				entry.pendingToken = ""
 			}
+			entry.activitySeq++
 			entry.hadToolCall = true
 			entry.inToolCall = true
 			entry.isIdle = false
+			entry.idleSince = time.Time{}
+			entry.stopHintWatchdogLocked()
 			d.sessionMu.Unlock()
 		},
 		OnToolCallEnd: func() {
@@ -337,11 +360,18 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 		OnIdle: func(idle bool) {
 			d.sessionMu.Lock()
 			entry.isIdle = idle
+			if idle {
+				entry.idleSince = time.Now()
+			} else {
+				entry.idleSince = time.Time{}
+				entry.stopHintWatchdogLocked()
+			}
 			d.sessionMu.Unlock()
 		},
 		OnToolEvent: func(ev robin.ToolExecEvent) {
 			d.recordToolEvent(ev)
 		},
+		RefreshCh: entry.refreshCh,
 	}
 
 	currentToken := initialToken
@@ -400,10 +430,84 @@ func notifyDesktop(title, body string) {
 	}()
 }
 
+const (
+	defaultHintRecoveryDelay    = 5 * time.Second
+	defaultHintRecoveryMinIdle  = 3 * time.Second
+	defaultHintRecoveryCooldown = 30 * time.Second
+)
+
+func (d *Daemon) getHintRecoveryDelay() time.Duration {
+	if d.hintRecoveryDelay > 0 {
+		return d.hintRecoveryDelay
+	}
+	return defaultHintRecoveryDelay
+}
+
+func (d *Daemon) getHintRecoveryMinIdle() time.Duration {
+	if d.hintRecoveryMinIdle > 0 {
+		return d.hintRecoveryMinIdle
+	}
+	return defaultHintRecoveryMinIdle
+}
+
+func (d *Daemon) getHintRecoveryCooldown() time.Duration {
+	if d.hintRecoveryCooldown > 0 {
+		return d.hintRecoveryCooldown
+	}
+	return defaultHintRecoveryCooldown
+}
+
+// armIdleHintWatchdogLocked는 유휴 상태 세션에서 ClientSync 대화방 힌트가 도착했을 때,
+// 짧은 유예 시간 내에 도구 호출이 전혀 오지 않으면 유령 스트림으로 간주해 정상 갱신을 요청한다.
+func (d *Daemon) armIdleHintWatchdogLocked(routingKey string, entry *sessionEntry) {
+	if entry == nil || !entry.isIdle || entry.inToolCall || entry.refreshCh == nil {
+		return
+	}
+	if entry.hintWatchdogActive {
+		return
+	}
+	now := time.Now()
+	if !entry.idleSince.IsZero() && now.Sub(entry.idleSince) < d.getHintRecoveryMinIdle() {
+		return
+	}
+	if !entry.lastHintRecoveryAt.IsZero() && now.Sub(entry.lastHintRecoveryAt) < d.getHintRecoveryCooldown() {
+		return
+	}
+
+	delay := d.getHintRecoveryDelay()
+	snapshotSeq := entry.activitySeq
+	entryID := entry.id
+	entry.hintWatchdogActive = true
+	entry.hintWatchdogTimer = time.AfterFunc(delay, func() {
+		d.sessionMu.Lock()
+		cur, exists := d.activeSessions[routingKey]
+		if !exists || cur == nil || cur.id != entryID {
+			d.sessionMu.Unlock()
+			return
+		}
+		cur.hintWatchdogActive = false
+		cur.hintWatchdogTimer = nil
+		if !cur.isIdle || cur.inToolCall || cur.activitySeq != snapshotSeq {
+			d.sessionMu.Unlock()
+			return
+		}
+		cur.lastHintRecoveryAt = time.Now()
+		refreshCh := cur.refreshCh
+		d.sessionMu.Unlock()
+
+		fmt.Printf("[daemon] 유휴 스트림에서 ClientSync 힌트 후 %v 무응답 -> 스트림 갱신 요청 (routing_key=%s, seq=%d)\n", delay, routingKey, entryID)
+		select {
+		case refreshCh <- struct{}{}:
+		default:
+		}
+	})
+}
+
 func (d *Daemon) tryStartSessionFromHint(parent context.Context, routingKey string) (context.Context, *sessionEntry, bool) {
 	d.sessionMu.Lock()
 	defer d.sessionMu.Unlock()
 	if prev, exists := d.activeSessions[routingKey]; exists && prev != nil {
+		d.armIdleHintWatchdogLocked(routingKey, prev)
 		return nil, nil, false
 	}
 	now := time.Now()
@@ -423,6 +527,7 @@ func (d *Daemon) tryStartSessionFromHint(parent context.Context, routingKey stri
 	entry := &sessionEntry{
 		id:        seq,
 		cancel:    cancel,
+		refreshCh: make(chan struct{}, 1),
 		startedAt: time.Now(),
 	}
 	d.activeSessions[routingKey] = entry
@@ -445,6 +550,7 @@ func (d *Daemon) acquireWakeUpSession(parent context.Context, routingKey, routin
 			return nil, nil, false
 		}
 		fmt.Printf("[daemon] 유휴 대기 스트림 교체 -> 새 WakeUp 세션 시작 (routing_key=%s, prev_seq=%d)\n", routingKey, prev.id)
+		prev.stopHintWatchdogLocked()
 		prev.cancel()
 	}
 	seq := d.sessionSeq.Add(1)
@@ -452,6 +558,7 @@ func (d *Daemon) acquireWakeUpSession(parent context.Context, routingKey, routin
 	entry := &sessionEntry{
 		id:           seq,
 		cancel:       cancel,
+		refreshCh:    make(chan struct{}, 1),
 		startedAt:    time.Now(),
 		routingToken: routingToken,
 	}
@@ -463,6 +570,7 @@ func (d *Daemon) releaseSession(routingKey string, seq uint64) {
 	released := false
 	d.sessionMu.Lock()
 	if cur, exists := d.activeSessions[routingKey]; exists && cur.id == seq {
+		cur.stopHintWatchdogLocked()
 		cur.cancel()
 		delete(d.activeSessions, routingKey)
 		released = true
