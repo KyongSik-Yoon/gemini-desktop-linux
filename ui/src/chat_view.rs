@@ -546,7 +546,10 @@ impl App {
         ))
         .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(scroll_fg, status));
 
-        let chat_area: Element<'_, Message> = if self.chat_scrolled_up {
+        // chat_scroll의 트리 위치(Stack child 0)를 항상 고정해 chat_scrolled_up 전환 시
+        // iced가 Scrollable 내부 오프셋 상태를 초기화(맨 위로 점프)하지 않도록 유지한다.
+        let mut chat_stack = stack![chat_scroll].width(Fill).height(Fill);
+        if self.chat_scrolled_up {
             let shadow_alpha = if is_dark { 0.45 } else { 0.16 };
             let down_btn = button(
                 container(Icon::ArrowDown.view(17.0, scroll_fg)).center(Fill),
@@ -588,13 +591,9 @@ impl App {
                     bottom: 10.0,
                     left: 0.0,
                 });
-            stack![chat_scroll, floating_down]
-                .width(Fill)
-                .height(Fill)
-                .into()
-        } else {
-            chat_scroll.into()
-        };
+            chat_stack = chat_stack.push(floating_down);
+        }
+        let chat_area: Element<'_, Message> = chat_stack.into();
 
         let composer_dock = container(
             column![
