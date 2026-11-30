@@ -89,6 +89,10 @@ struct ParsedTable {
     rows: Vec<Vec<Vec<markdown::Content>>>,
     /// 열별 권장 너비(px).
     col_widths: Vec<f32>,
+    /// 가용 폭 안에 들어가는 표에서 `Length::FillPortion`에 사용할 열 비율.
+    col_portions: Vec<u16>,
+    /// 열 수가 많거나 매우 넓어 가로 스크롤이 실제로 필요한지 여부.
+    needs_hscroll: bool,
 }
 
 impl ParsedMarkdown {
@@ -627,15 +631,22 @@ fn parse_gfm_table(table_lines: &[&str]) -> Option<ParsedTable> {
         rows.push(parsed_row);
     }
 
-    // 열 너비 계산: 최소 96px ~ 최대 290px 범위로 균형 배분, 가용 폭(698px) 이내(680px)로 맞춰 불필요한 가로 스크롤 방지
-    let mut col_widths: Vec<f32> = max_units
+    // 열 너비 계산: 최소 96px ~ 최대 290px 범위로 균형 배분
+    let natural_widths: Vec<f32> = max_units
         .iter()
         .map(|&u| ((u as f32) * 7.8 + 28.0).clamp(96.0, 290.0))
         .collect();
-    let total_w: f32 = col_widths.iter().sum();
+    let natural_total_w: f32 = natural_widths.iter().sum();
+    let needs_hscroll = col_count > 5 || natural_total_w > 820.0;
+    let col_portions: Vec<u16> = natural_widths
+        .iter()
+        .map(|&w| (w.round() as u16).max(1))
+        .collect();
+
+    let mut col_widths = natural_widths;
     let target_min_w = 680.0;
-    if total_w > 0.0 && total_w < target_min_w {
-        let scale = target_min_w / total_w;
+    if natural_total_w > 0.0 && natural_total_w < target_min_w {
+        let scale = target_min_w / natural_total_w;
         for w in &mut col_widths {
             *w = (*w * scale).min(360.0);
         }
@@ -648,6 +659,8 @@ fn parse_gfm_table(table_lines: &[&str]) -> Option<ParsedTable> {
         headers,
         rows,
         col_widths,
+        col_portions,
+        needs_hscroll,
     })
 }
 
@@ -980,6 +993,39 @@ fn is_parenthesized_citation_span(
     false
 }
 
+/// `iced::widget::text::Span::padding`은 텍스트 레이아웃 폭을 늘리지 않고 배경 하이라이트 사각형만 확장한다.
+/// 인접 스팬에 공백 없이 글자(조사·괄호·구두점 등)가 붙은 방향은 패딩을 0으로 제한해 음영이 주변 글자를 침범하지 않도록 한다.
+fn inline_code_padding_for_span(
+    spans: &[iced::widget::text::Span<'_, markdown::Uri>],
+    idx: usize,
+) -> Padding {
+    let prev_char = spans[..idx]
+        .iter()
+        .rev()
+        .find_map(|s| s.text.chars().next_back());
+    let next_char = spans[idx + 1..]
+        .iter()
+        .find_map(|s| s.text.chars().next());
+
+    let left = match prev_char {
+        None => 1.5,
+        Some(c) if c.is_whitespace() => 2.0,
+        Some(_) => 0.0,
+    };
+    let right = match next_char {
+        None => 1.5,
+        Some(c) if c.is_whitespace() => 2.0,
+        Some(_) => 0.0,
+    };
+
+    Padding {
+        top: 0.0,
+        right,
+        bottom: 0.0,
+        left,
+    }
+}
+
 /// 분할된 `ParsedMarkdown`을 Gemini 데스크톱 스타일로 렌더링한다.
 pub(crate) fn view<'a>(
     parsed: &'a ParsedMarkdown,
@@ -1183,7 +1229,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
         }
     }
 
-    /// `iced::widget::markdown::Text::spans` 결과를 후처리해 인라인 코드 크기·강조 색상·괄호 출처 링크 톤을 정돈한다.
+    /// `iced::widget::markdown::Text::spans` 결과를 후처리해 인라인 코드 크기·음영 패딩·강조 색상·괄호 출처 링크 톤을 정돈한다.
     fn styled_spans(
         &self,
         text_item: &markdown::Text,
@@ -1192,7 +1238,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
         is_heading: bool,
     ) -> Vec<iced::widget::text::Span<'static, markdown::Uri>> {
         let strong_color = self.palette.text_strong;
-        let inline_code_size = Pixels((base_size - 1.5).max(11.5));
+        let inline_code_size = Pixels((base_size - 1.0).max(12.0));
         let citation_color = mix_color(self.palette.text_secondary, self.palette.accent, 0.28);
         let citation_size = Pixels((base_size - 0.8).max(12.0));
 
@@ -1200,6 +1246,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
         for i in 0..spans.len() {
             if spans[i].highlight.is_some() {
                 spans[i].size = Some(inline_code_size);
+                spans[i].padding = inline_code_padding_for_span(&spans, i);
             } else if spans[i].link.is_some()
                 && !is_heading
                 && is_parenthesized_citation_span(&spans, i)
@@ -1735,8 +1782,22 @@ impl<'p> GeminiMarkdownViewer<'p> {
         let text_secondary = self.palette.text_secondary;
         let bg_hover = self.palette.bg_hover;
 
+        let total_w: f32 = tbl.col_widths.iter().sum();
+        let row_width = if tbl.needs_hscroll {
+            Length::Fixed(total_w)
+        } else {
+            Length::Fill
+        };
+        let cell_width_for = |ci: usize| -> Length {
+            if tbl.needs_hscroll {
+                Length::Fixed(tbl.col_widths.get(ci).copied().unwrap_or(140.0))
+            } else {
+                Length::FillPortion(tbl.col_portions.get(ci).copied().unwrap_or(100))
+            }
+        };
+
         let render_cell = |lines: &'a [markdown::Content],
-                           col_w: f32,
+                           col_w: Length,
                            align: TableAlign,
                            st: markdown::Settings,
                            is_header: bool|
@@ -1795,37 +1856,51 @@ impl<'p> GeminiMarkdownViewer<'p> {
                 .collect();
 
             container(column(line_elems).spacing(4).width(Fill))
-                .width(Length::Fixed(col_w))
+                .width(col_w)
                 .padding([9, 12])
                 .align_x(align_x)
                 .into()
         };
 
-        let mut table_col = column![].spacing(0);
+        let mut table_col = column![].spacing(0).width(row_width);
 
-        // 헤더 행
+        // 헤더 행 (외곽 카드의 1px 테두리·12px 라운드 안쪽에 맞춰 상단 모서리 11px 마감)
         let header_cells: Vec<Element<'a, Message>> = tbl
             .headers
             .iter()
             .enumerate()
             .map(|(ci, cell_lines)| {
-                let w = tbl.col_widths.get(ci).copied().unwrap_or(140.0);
+                let w = cell_width_for(ci);
                 let align = tbl.alignments.get(ci).copied().unwrap_or(TableAlign::Left);
                 render_cell(cell_lines, w, align, header_settings, true)
             })
             .collect();
-        let header_row = container(row(header_cells).spacing(0).align_y(Alignment::Start))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bg_header)),
-                ..container::Style::default()
-            });
+        let header_row = container(
+            row(header_cells)
+                .spacing(0)
+                .width(row_width)
+                .align_y(Alignment::Start),
+        )
+        .width(row_width)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg_header)),
+            border: Border {
+                radius: iced::border::Radius {
+                    top_left: 11.0,
+                    top_right: 11.0,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                },
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
         table_col = table_col.push(header_row);
 
         // 헤더 하단 구분선
-        let total_w: f32 = tbl.col_widths.iter().sum();
         table_col = table_col.push(
             container(space::horizontal())
-                .width(Length::Fixed(total_w))
+                .width(row_width)
                 .height(Length::Fixed(1.0))
                 .style(move |_| container::Style {
                     background: Some(Background::Color(border_col)),
@@ -1838,7 +1913,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
             if ri > 0 {
                 table_col = table_col.push(
                     container(space::horizontal())
-                        .width(Length::Fixed(total_w))
+                        .width(row_width)
                         .height(Length::Fixed(1.0))
                         .style(move |_| container::Style {
                             background: Some(Background::Color(border_sub)),
@@ -1850,29 +1925,40 @@ impl<'p> GeminiMarkdownViewer<'p> {
                 .iter()
                 .enumerate()
                 .map(|(ci, cell_lines)| {
-                    let w = tbl.col_widths.get(ci).copied().unwrap_or(140.0);
+                    let w = cell_width_for(ci);
                     let align = tbl.alignments.get(ci).copied().unwrap_or(TableAlign::Left);
                     render_cell(cell_lines, w, align, cell_settings, false)
                 })
                 .collect();
             let row_bg = if ri % 2 == 1 { bg_zebra } else { bg_card };
-            let data_row = container(row(cells).spacing(0).align_y(Alignment::Start))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(row_bg)),
-                    ..container::Style::default()
-                });
+            let data_row = container(
+                row(cells)
+                    .spacing(0)
+                    .width(row_width)
+                    .align_y(Alignment::Start),
+            )
+            .width(row_width)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(row_bg)),
+                ..container::Style::default()
+            });
             table_col = table_col.push(data_row);
         }
 
-        let scroll_fg = self.palette.text_primary;
-        let h_scroll = scrollable(table_col)
-            .width(Fill)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::default()
-                    .width(5)
-                    .scroller_width(5),
-            ))
-            .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(scroll_fg, status));
+        let table_body: Element<'a, Message> = if tbl.needs_hscroll {
+            let scroll_fg = self.palette.text_primary;
+            scrollable(table_col)
+                .width(Fill)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default()
+                        .width(5)
+                        .scroller_width(5),
+                ))
+                .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(scroll_fg, status))
+                .into()
+        } else {
+            table_col.into()
+        };
 
         // 하단 우측 복사 바 (프레임마다 표 원문을 클론하지 않고 블록 인덱스로 지연 복사)
         let copy_target = self.copy_target;
@@ -1935,7 +2021,8 @@ impl<'p> GeminiMarkdownViewer<'p> {
                 ..container::Style::default()
             });
 
-        container(column![h_scroll, footer_div, footer].width(Fill))
+        container(column![table_body, footer_div, footer].width(Fill))
+            .padding(1.0)
             .width(Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(bg_card)),
@@ -2874,5 +2961,62 @@ mod tests {
         assert_eq!(html_meta.line_count, 4);
         assert!(!html_meta.is_markdown);
         assert!(html_meta.is_html);
+    }
+
+    #[test]
+    fn 인라인_코드_음영_패딩은_인접_문자를_침범하지_않는다() {
+        use super::inline_code_padding_for_span;
+        use iced::widget::text::Span;
+
+        // 앞뒤 공백이 있는 경우에만 약간의 가로 여백 허용, 상하 여백은 0
+        let spaced = vec![
+            Span::new("파일 "),
+            Span::new("markdown_view.rs"),
+            Span::new(" 점검"),
+        ];
+        let p_spaced = inline_code_padding_for_span(&spaced, 1);
+        assert_eq!(p_spaced.top, 0.0);
+        assert_eq!(p_spaced.bottom, 0.0);
+        assert_eq!(p_spaced.left, 2.0);
+        assert_eq!(p_spaced.right, 2.0);
+
+        // 한글 조사나 괄호가 바로 붙은 쪽은 패딩 0으로 글자 침범 방지
+        let tight = vec![
+            Span::new("("),
+            Span::new("theme.rs"),
+            Span::new(")에서"),
+        ];
+        let p_tight = inline_code_padding_for_span(&tight, 1);
+        assert_eq!(p_tight.left, 0.0);
+        assert_eq!(p_tight.right, 0.0);
+
+        // 앞은 공백, 뒤는 조사(`에서`)인 흔한 한국어 패턴
+        let ko_particle = vec![
+            Span::new("파일 "),
+            Span::new("theme.rs"),
+            Span::new("에서 수정"),
+        ];
+        let p_ko = inline_code_padding_for_span(&ko_particle, 1);
+        assert_eq!(p_ko.left, 2.0);
+        assert_eq!(p_ko.right, 0.0);
+    }
+
+    #[test]
+    fn 일반_표는_가로스크롤_없이_비율_채움_넓은_표만_스크롤() {
+        let normal = "| 항목 | 설명 | 비고 |\n| --- | --- | --- |\n| A | 일반 설명 | OK |\n";
+        let parsed = ParsedMarkdown::parse(normal);
+        let MarkdownBlock::Table(tbl) = &parsed.blocks[0] else {
+            panic!("표 블록이어야 합니다");
+        };
+        assert!(!tbl.needs_hscroll);
+        assert_eq!(tbl.col_portions.len(), 3);
+        assert!(tbl.col_portions.iter().all(|&p| p >= 1));
+
+        let wide = "| C1 | C2 | C3 | C4 | C5 | C6 |\n| --- | --- | --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 | 5 | 6 |\n";
+        let parsed_wide = ParsedMarkdown::parse(wide);
+        let MarkdownBlock::Table(tbl_wide) = &parsed_wide.blocks[0] else {
+            panic!("넓은 표 블록이어야 합니다");
+        };
+        assert!(tbl_wide.needs_hscroll);
     }
 }

@@ -544,13 +544,13 @@ impl AppTheme {
             font: font_regular(),
             inline_code_highlight: markdown::Highlight {
                 background: self.bg_inline_code.into(),
-                border: border::rounded(5),
+                border: border::rounded(4),
             },
             inline_code_padding: Padding {
-                top: 1.0,
-                right: 5.0,
-                bottom: 1.0,
-                left: 5.0,
+                top: 0.0,
+                right: 1.5,
+                bottom: 0.0,
+                left: 1.5,
             },
             inline_code_color: self.text_inline_code,
             inline_code_font: Font::MONOSPACE,
