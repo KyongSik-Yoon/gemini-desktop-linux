@@ -136,7 +136,7 @@ func TestWorkspacePathSandboxBoundaries(t *testing.T) {
 	if _, err := ex.toolFindByName(map[string]any{"directory": outside, "pattern": "*"}); err == nil {
 		t.Fatalf("외부 경로 find_by_name이 차단되어야 함")
 	}
-	if _, err := ex.toolGrepSearch(map[string]any{"path": outside, "query": "secret"}); err == nil {
+	if _, err := ex.toolGrepSearch(ctx, map[string]any{"path": outside, "query": "secret"}); err == nil {
 		t.Fatalf("외부 경로 grep_search가 차단되어야 함")
 	}
 	if _, err := ex.toolUploadToDrive(ctx, map[string]any{"FilePath": outsideFile}); err == nil {
@@ -242,7 +242,7 @@ func TestFileSizeLimitsAndGrepSkipsSymlink(t *testing.T) {
 	}
 
 	ex := NewExecutor(&config.Config{ConnectedFolders: []string{ws}}, nil, nil, nil)
-	res, err := ex.toolGrepSearch(map[string]any{"path": ws, "query": "UNIQUE_SECRET_TOKEN"})
+	res, err := ex.toolGrepSearch(context.Background(), map[string]any{"path": ws, "query": "UNIQUE_SECRET_TOKEN"})
 	if err != nil {
 		t.Fatalf("grep_search 실패: %v", err)
 	}
@@ -564,21 +564,21 @@ func TestListDirectoryFindByNameGrepSearchSchemaAlignment(t *testing.T) {
 	}
 
 	// 3) grep_search: is_regex=false(리터럴), is_regex=true(정규식), 잘못된 정규식 폴백 시 case_insensitive 유지
-	litRes, err := ex.toolGrepSearch(map[string]any{"path": ws, "query": "a.b", "is_regex": false})
+	litRes, err := ex.toolGrepSearch(context.Background(), map[string]any{"path": ws, "query": "a.b", "is_regex": false})
 	if err != nil {
 		t.Fatalf("grep_search(is_regex=false) 실패: %v", err)
 	}
 	if matches, _ := litRes["matches"].([]map[string]any); len(matches) != 0 {
 		t.Fatalf("is_regex=false에서 'a.b'가 'aXb'와 매치되면 안 됨: %v", matches)
 	}
-	reRes, err := ex.toolGrepSearch(map[string]any{"path": ws, "query": "foo[0-9]+", "is_regex": true})
+	reRes, err := ex.toolGrepSearch(context.Background(), map[string]any{"path": ws, "query": "foo[0-9]+", "is_regex": true})
 	if err != nil {
 		t.Fatalf("grep_search(is_regex=true) 실패: %v", err)
 	}
 	if matches, _ := reRes["matches"].([]map[string]any); len(matches) != 1 {
 		t.Fatalf("is_regex=true 정규식 매치 실패: %v", matches)
 	}
-	fallbackRes, err := ex.toolGrepSearch(map[string]any{"path": ws, "query": "ALPHA[0", "is_regex": true, "case_insensitive": true})
+	fallbackRes, err := ex.toolGrepSearch(context.Background(), map[string]any{"path": ws, "query": "ALPHA[0", "is_regex": true, "case_insensitive": true})
 	if err != nil {
 		t.Fatalf("grep_search(정규식 폴백) 실패: %v", err)
 	}

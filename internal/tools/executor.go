@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -582,7 +581,7 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 		r, err := e.toolFindByName(args)
 		return r, nil, "", err
 	case "grep_search":
-		r, err := e.toolGrepSearch(args)
+		r, err := e.toolGrepSearch(ctx, args)
 		return r, nil, "", err
 	case "find_folders":
 		r, err := e.toolFindFolders(args)
@@ -1395,70 +1394,6 @@ func (e *Executor) toolFindByName(args map[string]any) (map[string]any, error) {
 	return map[string]any{"matches": matches, "truncated": truncated}, nil
 }
 
-func (e *Executor) toolGrepSearch(args map[string]any) (map[string]any, error) {
-	query := strArg(args, "query", "Query")
-	searchPath, err := e.validatePathInWorkspace(strArg(args, "path", "SearchPath"))
-	if err != nil {
-		return nil, err
-	}
-	isRegex := boolArg(args, "is_regex", "IsRegex")
-	caseInsensitive := boolArg(args, "case_insensitive", "CaseInsensitive")
-	flags := ""
-	if caseInsensitive {
-		flags = "(?i)"
-	}
-	var re *regexp.Regexp
-	if isRegex {
-		var cerr error
-		re, cerr = regexp.Compile(flags + query)
-		if cerr != nil {
-			re = regexp.MustCompile(flags + regexp.QuoteMeta(query))
-		}
-	} else {
-		re = regexp.MustCompile(flags + regexp.QuoteMeta(query))
-	}
-
-	var matches []map[string]any
-	truncated := false
-
-	_ = filepath.WalkDir(searchPath, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "node_modules" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxReadFileBytes {
-			return nil
-		}
-		data, err := readRegularFileLimited(path, maxReadFileBytes)
-		if err != nil || bytes.IndexByte(data, 0) != -1 {
-			return nil
-		}
-		for idx, line := range strings.Split(string(data), "\n") {
-			if re.MatchString(line) {
-				matches = append(matches, map[string]any{
-					"path":         path,
-					"line_number":  idx + 1,
-					"line_content": truncateStr(line, 300),
-				})
-				if len(matches) >= 100 {
-					truncated = true
-					return io.EOF
-				}
-			}
-		}
-		return nil
-	})
-	return map[string]any{"matches": matches, "truncated": truncated}, nil
-}
 
 func (e *Executor) toolFindFolders(args map[string]any) (map[string]any, error) {
 	query := strings.ToLower(strArg(args, "query", "FolderPattern"))
