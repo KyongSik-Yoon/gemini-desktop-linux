@@ -548,6 +548,7 @@ type BridgeServer struct {
 	daemonHTTPPath       string
 	daemonHTTP           *http.Client
 	subscribeHints       func(ctx context.Context, convID string) (<-chan struct{}, func())
+	getwd                func() (string, error)
 
 	liveStatusMu       sync.Mutex
 	liveStatusDir      string
@@ -643,6 +644,7 @@ func NewBridgeServer(backend BridgeBackend, loadConfig func() (*config.Config, e
 		liveStatusLastSent:   make(map[string]time.Time),
 		liveStatusLastBody:   make(map[string]string),
 		jobs:                 make(map[string]*bridgeJob),
+		getwd:                os.Getwd,
 	}
 }
 
@@ -1057,6 +1059,10 @@ func (s *BridgeServer) toolDefinitions() []bridgeToolDef {
 						"maximum":     150,
 						"description": "Optional fixed seconds to wait inline before returning a running job_id (omit for adaptive 10-15s first briefing, 0 = detach immediately, max 150).",
 					},
+					"working_directory": map[string]any{
+						"type":        "string",
+						"description": "Absolute path of the caller's current project/workspace. Pass it so the remote agent runs commands and resolves files there. Must be inside a connected folder. Defaults to the bridge process cwd when that is inside a connected folder.",
+					},
 				},
 				"required": []string{"prompt"},
 			},
@@ -1182,6 +1188,7 @@ type bridgeRunArgs struct {
 	Temporary      *bool    `json:"temporary,omitempty"`
 	FilePaths      []string `json:"file_paths,omitempty"`
 	WaitSeconds    *int     `json:"wait_seconds,omitempty"`
+	WorkingDir     string   `json:"working_directory,omitempty"`
 }
 
 type bridgeWaitArgs struct {
@@ -2363,8 +2370,18 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 		return bridgeErrorResult(err)
 	}
 
+	promptText := args.Prompt
+	// 원격 도구는 이 PC(로컬 데몬)에서 실행될 때만 호출자 프로젝트 경로가 의미가 있다.
+	if agentTask && strings.EqualFold(deviceID, cfg.DeviceID) {
+		wd, werr := s.resolveWorkingDir(cfg, args.WorkingDir)
+		if werr != nil {
+			return bridgeErrorResult(werr)
+		}
+		promptText = withWorkingDirContext(promptText, wd)
+	}
+
 	queryParams := proto.ChatQueryParams{
-		Text:           args.Prompt,
+		Text:           promptText,
 		ConversationID: strings.TrimSpace(args.ConversationID),
 		Temporary:      temporary,
 		AgentTask:      agentTask,
@@ -2402,6 +2419,66 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 
 	job := s.startJob(queryParams, agentTask, deviceName, clientConvID)
 	return s.waitForJob(ctx, job, s.resolveRunWaitPolicy(args.WaitSeconds), progressToken, notify)
+}
+
+// resolveWorkingDir는 호출자 프로젝트 경로를 정한다. 명시 인자가 연결 폴더 밖이면 오류,
+// 인자가 없으면 브릿지 프로세스 cwd를 쓰되 연결 폴더 밖이면 조용히 생략한다("" 반환).
+func (s *BridgeServer) resolveWorkingDir(cfg *config.Config, explicit string) (string, error) {
+	folders := cfg.CloneConnectedFolders()
+	within := func(p string) (string, bool) {
+		abs, err := filepath.Abs(expandHomePath(p))
+		if err != nil {
+			return "", false
+		}
+		for _, f := range folders {
+			if strings.TrimSpace(f) != "" && isWithinRoot(expandHomePath(f), abs) {
+				return abs, true
+			}
+		}
+		return "", false
+	}
+
+	if p := strings.TrimSpace(explicit); p != "" {
+		if strings.IndexByte(p, 0) != -1 {
+			return "", fmt.Errorf("유효하지 않은 working_directory입니다")
+		}
+		abs, ok := within(p)
+		if !ok {
+			return "", fmt.Errorf("working_directory가 연결된 폴더 밖입니다: %s (gemini-remote folders add로 연결하세요)", p)
+		}
+		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+			return "", fmt.Errorf("working_directory가 존재하는 디렉터리가 아닙니다: %s", abs)
+		}
+		return abs, nil
+	}
+	if s.getwd == nil {
+		return "", nil
+	}
+	wd, err := s.getwd()
+	if err != nil || strings.TrimSpace(wd) == "" {
+		return "", nil
+	}
+	abs, ok := within(wd)
+	if !ok {
+		return "", nil
+	}
+	// 연결 폴더 루트 자체(예: ~/dev/git-repo)는 특정 프로젝트가 아니므로 생략한다.
+	for _, f := range folders {
+		if fa, err := filepath.Abs(expandHomePath(f)); err == nil && filepath.Clean(fa) == filepath.Clean(abs) {
+			return "", nil
+		}
+	}
+	return abs, nil
+}
+
+// withWorkingDirContext는 원격 에이전트가 호출자 프로젝트를 알 수 있도록 프롬프트 앞에 작업 디렉터리 맥락을 붙인다.
+func withWorkingDirContext(prompt, wd string) string {
+	if wd == "" {
+		return prompt
+	}
+	return "[Workspace context] The user's current project directory is " + wd + ". " +
+		"Treat it as the working directory: pass it as working_directory for command tools and resolve relative file paths against it.\n\n" +
+		prompt
 }
 
 func (s *BridgeServer) handleModels(ctx context.Context) bridgeToolCallResult {

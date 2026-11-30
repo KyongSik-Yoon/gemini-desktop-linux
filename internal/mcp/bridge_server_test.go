@@ -1247,3 +1247,76 @@ func TestBridgeJobBufferCapsAndPostDoneCleanup(t *testing.T) {
 		t.Fatalf("완료 후 중간 스트림 버퍼가 해제되어야 합니다: streamed=%d thoughts=%d acts=%d", j.streamedText.Len(), j.thoughts.Len(), len(j.activities))
 	}
 }
+
+func newWorkdirTestServer(t *testing.T, root string, getwd func() (string, error)) (*BridgeServer, *fakeBridgeBackend) {
+	t.Helper()
+	fb := &fakeBridgeBackend{
+		status:      &proto.UserStatusResult{},
+		streamFinal: &proto.ChatStreamChunk{Type: "done", Text: "ok", ConversationID: "c_wd"},
+	}
+	cfg := &config.Config{DeviceID: "dev-local", DeviceName: "linux-box", ConnectedFolders: []string{root}}
+	srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
+	srv.getwd = getwd
+	return srv, fb
+}
+
+func TestBridgeServerRunInjectsWorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolvedProj, _ := filepath.EvalSymlinks(proj)
+	noWd := func() (string, error) { return "", errors.New("no cwd") }
+
+	t.Run("explicit argument", func(t *testing.T) {
+		srv, fb := newWorkdirTestServer(t, root, noWd)
+		resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"빌드해줘","working_directory":"`+proj+`"}}}`)
+		if resp.Error != nil {
+			t.Fatalf("오류: %+v", resp.Error)
+		}
+		if !strings.Contains(fb.lastParams.Text, proj) || !strings.HasSuffix(fb.lastParams.Text, "빌드해줘") {
+			t.Fatalf("작업 디렉터리 맥락 누락: %q", fb.lastParams.Text)
+		}
+	})
+
+	t.Run("explicit outside connected folders is rejected", func(t *testing.T) {
+		srv, fb := newWorkdirTestServer(t, root, noWd)
+		resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"x","working_directory":"/etc"}}}`)
+		res := resp.Result.(map[string]any)
+		if res["isError"] != true {
+			t.Fatalf("연결 폴더 밖 경로는 거부되어야 합니다: %+v", res)
+		}
+		if fb.lastParams.Text != "" {
+			t.Fatal("거부된 요청이 전송되었습니다")
+		}
+	})
+
+	t.Run("falls back to process cwd", func(t *testing.T) {
+		srv, fb := newWorkdirTestServer(t, root, func() (string, error) { return proj, nil })
+		runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"hi"}}}`)
+		if !strings.Contains(fb.lastParams.Text, resolvedProj) && !strings.Contains(fb.lastParams.Text, proj) {
+			t.Fatalf("cwd 폴백 누락: %q", fb.lastParams.Text)
+		}
+	})
+
+	t.Run("cwd at connected root or outside is skipped", func(t *testing.T) {
+		for _, wd := range []string{root, "/"} {
+			srv, fb := newWorkdirTestServer(t, root, func() (string, error) { return wd, nil })
+			runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"hi"}}}`)
+			if fb.lastParams.Text != "hi" {
+				t.Fatalf("wd=%s 에서 맥락이 붙으면 안 됩니다: %q", wd, fb.lastParams.Text)
+			}
+		}
+	})
+
+	t.Run("other device or non-agent is untouched", func(t *testing.T) {
+		for _, extra := range []string{`"device_id":"dev-other"`, `"agent_task":false`} {
+			srv, fb := newWorkdirTestServer(t, root, noWd)
+			runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"hi","working_directory":"`+proj+`",`+extra+`}}}`)
+			if fb.lastParams.Text != "hi" {
+				t.Fatalf("%s 에서는 맥락을 붙이지 않아야 합니다: %q", extra, fb.lastParams.Text)
+			}
+		}
+	})
+}
