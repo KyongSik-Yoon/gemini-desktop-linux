@@ -1,0 +1,67 @@
+name: Claude
+
+# @claude 멘션으로 Claude Code 를 호출한다. 저장소 소유자만 호출 가능.
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened, assigned]
+
+# 같은 이슈/PR 에서 동시에 여러 번 돌지 않게 한다.
+concurrency:
+  group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  claude:
+    # 1차 잠금: 트리거한 사람이 저장소 소유자일 때만 러너를 띄운다.
+    # (액션 자체도 쓰기 권한 없는 사용자·봇을 거부한다 — 2차 잠금)
+    if: >-
+      github.actor == github.repository_owner && (
+        (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
+        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+        (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+        (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read   # PR 의 CI 결과를 읽게 한다
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      # ci.yml 과 같은 툴체인 — Claude 가 perf-guard·vet·test·clippy 를 직접 돌려 검증한다.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui -> target
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ripgrep pkg-config libfontconfig1-dev libexpat1-dev libxkbcommon-dev libwayland-dev
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # 모델·사고 레벨·턴 수 제한. Gemini OAuth 자격 증명은 일부러 넘기지 않는다.
+          claude_args: |
+            --model opus
+            --effort high
+            --max-turns 40
+            --allowedTools "Bash(./scripts/perf-guard.sh*),Bash(go vet *),Bash(go test *),Bash(go build *),Bash(gofmt *),Bash(cargo test *),Bash(cargo clippy *),Bash(cargo build *),Bash(cargo fmt *),Bash(rg *),Bash(git diff *),Bash(git log *),Bash(git status)"

@@ -37,3 +37,9 @@
 - 정적 성능 회귀 가드(고속): `./scripts/perf-guard.sh`
 - 전체 검증(가드 + Go vet/test -race + Rust test/clippy): `./scripts/perf-guard.sh --full`
 - 로컬 빌드·설치 및 데몬 재시작: `./install.sh`
+
+## 5. 릴리즈
+
+- Actions → Release → Run workflow 에 버전(예: `0.3.3`)을 넣는다(`gh workflow run release.yml -f version=0.3.3`).
+  버전 올리기·검증·커밋·태그·빌드·게시를 워크플로가 한 번에 한다. 에이전트는 버전을 직접 올리거나 태그를 만들지 않는다.
+- 로컬에서는 `sh scripts/bump-version.sh 0.3.3` → 커밋 → `git tag v0.3.3 && git push origin main v0.3.3`.
