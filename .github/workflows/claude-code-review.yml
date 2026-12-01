@@ -1,0 +1,39 @@
+name: Claude Code Review
+
+# 소유자가 연 PR 만 자동 리뷰한다. (포크 PR 에는 GitHub 가 시크릿을 주지 않아 어차피 못 돈다)
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
+          plugins: "code-review@claude-plugins-official"
+          prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
+          # 리뷰는 Sonnet + medium 으로 구독 한도를 아낀다. 더 깊게 보려면 opus / high.
+          claude_args: |
+            --model sonnet
+            --effort medium
+            --allowedTools "mcp__github_inline_comment__create_inline_comment"
