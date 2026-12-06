@@ -1,6 +1,6 @@
 # gemini-desktop-linux
 
-[한국어 문서 (Korean)](./README.ko.md) · **[Project Homepage (gemini-desktop.ksyoon.com)](https://gemini-desktop.ksyoon.com/)**
+[한국어](./README.ko.md) · [日本語](./README.ja.md) · [简体中文](./README.zh.md) · **[Project Homepage (gemini-desktop.ksyoon.com)](https://gemini-desktop.ksyoon.com/)**
 
 An unofficial **native Linux Gemini Desktop app (`gemini-ui`, Rust + `iced 0.14`)** and **remote PC execution daemon/CLI (`gemini-remote`, Go)** for Linux (Ubuntu, Arch, Fedora, Wayland/Hyprland, and X11).
 
@@ -32,7 +32,7 @@ Use the full Gemini Desktop experience natively on Linux — and connect your Li
   - **Chat & Tasks**: Incremental SSE streaming Markdown (GFM tables, syntax-highlighted code blocks, clickable URLs vs. citation chips, Canvas document/HTML previews), collapsible Thinking view, Chat/Task mode with remote PC targeting, temporary chat, model & thinking-level picker (`Low` / `Medium` / `High`), `+` tools popover, and `@` connectors/MCP mentions
   - **Workspace Sections**: Library (deduplicated Canvas docs & generated image thumbnails), Image Studio, Scheduled Actions (cloud + local + recommended with desktop notifications), Student learning tools, Notebooks (top editor + source-to-chat binding), Gems hub, Video Studio, and Personalize
   - **Search, Navigation & Shortcuts**: Full title/body conversation search (`Ctrl+K`) with turn-jump scrolling, conversation pagination, new chat (`Ctrl+N`), sidebar toggle (`Ctrl+B`), and Settings (`Ctrl+,` or profile click)
-  - **Appearance & Language**: Automatic system/Omarchy Light & Dark theme following (plus manual override) and **English / Korean localization** (auto-detected from system locale, switchable anytime in Settings)
+  - **Appearance & Language**: Automatic system/Omarchy Light & Dark theme following (plus manual override) and **English / Korean / Japanese / Chinese localization** (auto-detected from system locale, switchable anytime in Settings)
   - **Efficiency**: Zero idle redraws, `O(delta)` streaming Markdown updates, lazy-loaded thumbnails, and event-filtered input handling
 - **Remote Desktop Daemon & CLI (`gemini-remote`, Go 1.27+)**
   - Device registration, presence reporting, bidirectional streaming tool execution with automatic multi-turn session renewal, desktop notifications (`notify-send`), Google Drive attachment support, and `0600` Unix socket local IPC
@@ -50,7 +50,7 @@ Use the full Gemini Desktop experience natively on Linux — and connect your Li
   - Screen capture: `slurp` + `grim` (Wayland) or `import` / `scrot` (X11)
   - Voice input: `pw-record` (PipeWire) or `arecord` (ALSA)
   - Desktop notifications: `notify-send` (`libnotify`)
-  - Korean text rendering: `Noto Sans CJK KR` (or any CJK sans-serif system font)
+  - CJK text rendering: `Noto Sans CJK` (`KR` / `JP` / `SC`, or any CJK sans-serif system font)
 
 ## Install & Quick Start
 

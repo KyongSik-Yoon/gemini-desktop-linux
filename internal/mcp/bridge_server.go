@@ -126,13 +126,15 @@ type bridgeJob struct {
 	modelAttr        string
 	targetDevice     string
 	statusText       string
-	liveTool         string
-	lastTool         string
-	daemonMCPDetails []string
-	thoughts         strings.Builder
-	streamedText     strings.Builder
-	seenTools        map[string]int
-	activities       []proto.RemoteToolActivity
+	liveTool              string
+	lastTool              string
+	daemonMCPDetails      []string
+	daemonObservedSession bool
+	daemonReceivedCallIDs map[string]struct{}
+	thoughts              strings.Builder
+	streamedText          strings.Builder
+	seenTools             map[string]int
+	activities            []proto.RemoteToolActivity
 	lastProgressMsg  string
 	lastSnapshotKey  string
 	progressEmitSeq  int
@@ -224,18 +226,48 @@ func (j *bridgeJob) takePendingLiveSnapshotLocked(now time.Time) (liveStatusSnap
 	return j.liveStatusSnapshotLocked(now), force, true
 }
 
-func formatActivity(a proto.RemoteToolActivity) string {
+const policyBlockedNotice = "기기 권한 문제가 아니라 Google 서버 정책 차단(PC 미도착) — 스크린샷 원문 제외 또는 대상 파일 경로·내용 명시 후 재시도"
+
+func formatActivityBase(a proto.RemoteToolActivity) string {
 	detail := strings.TrimSpace(a.Explanation)
 	if detail == "" {
 		detail = strings.TrimSpace(a.Summary)
 	}
-	if detail != "" && a.Name != "" {
-		return fmt.Sprintf("%s(%s)", a.Name, detail)
+	name := strings.TrimSpace(a.Name)
+	if name == "" && a.ToolName != "" {
+		name = a.ToolName
 	}
-	if a.Name != "" {
-		return a.Name
+	if detail != "" && name != "" {
+		return fmt.Sprintf("%s(%s)", name, detail)
+	}
+	if name != "" {
+		return name
 	}
 	return detail
+}
+
+func formatActivity(a proto.RemoteToolActivity) string {
+	base := formatActivityBase(a)
+	if base == "" {
+		return ""
+	}
+	if a.PolicyBlocked {
+		return "[정책 차단] " + base
+	}
+	return base
+}
+
+func collectPolicyBlockedActivities(acts []proto.RemoteToolActivity) []string {
+	var blocked []string
+	for _, a := range acts {
+		if !a.PolicyBlocked {
+			continue
+		}
+		if label := formatActivityBase(a); label != "" {
+			blocked = append(blocked, label)
+		}
+	}
+	return blocked
 }
 
 func tailRunes(s string, maxRunes int) string {
@@ -361,13 +393,24 @@ func (j *bridgeJob) appendActivitiesLocked(acts []proto.RemoteToolActivity) bool
 		}
 		if idx, ok := j.seenTools[key]; ok {
 			prev := j.activities[idx]
-			if (prev.Explanation == "" && a.Explanation != "") || (prev.Summary == "" && a.Summary != "") {
-				if a.Explanation != "" {
-					j.activities[idx].Explanation = a.Explanation
-				}
-				if a.Summary != "" {
-					j.activities[idx].Summary = a.Summary
-				}
+			if prev.Explanation == "" && a.Explanation != "" {
+				j.activities[idx].Explanation = a.Explanation
+				changed = true
+			}
+			if prev.Summary == "" && a.Summary != "" {
+				j.activities[idx].Summary = a.Summary
+				changed = true
+			}
+			if prev.Namespace == "" && a.Namespace != "" {
+				j.activities[idx].Namespace = a.Namespace
+				changed = true
+			}
+			if prev.ToolName == "" && a.ToolName != "" {
+				j.activities[idx].ToolName = a.ToolName
+				changed = true
+			}
+			if !prev.PolicyBlocked && a.PolicyBlocked {
+				j.activities[idx].PolicyBlocked = true
 				changed = true
 			}
 			continue
@@ -409,8 +452,34 @@ func (j *bridgeJob) enrichMCPActivitiesLocked() {
 	}
 }
 
+func (j *bridgeJob) annotatePolicyBlockedLocked() {
+	if !j.daemonObservedSession || len(j.activities) == 0 {
+		return
+	}
+	for i := range j.activities {
+		if !j.activities[i].IsClientTool() || j.activities[i].ID == "" {
+			continue
+		}
+		if _, received := j.daemonReceivedCallIDs[j.activities[i].ID]; !received {
+			j.activities[i].PolicyBlocked = true
+		}
+	}
+}
+
 func (j *bridgeJob) recordDaemonEventLocked(ev daemonToolEvent) {
 	now := time.Now()
+	switch ev.Phase {
+	case "session_connected", "started", "finished", "error", "turn_completed":
+		j.daemonObservedSession = true
+		if callID := strings.TrimSpace(ev.CallID); callID != "" {
+			if j.daemonReceivedCallIDs == nil {
+				j.daemonReceivedCallIDs = make(map[string]struct{})
+			}
+			if len(j.daemonReceivedCallIDs) < 256 {
+				j.daemonReceivedCallIDs[callID] = struct{}{}
+			}
+		}
+	}
 	switch ev.Phase {
 	case "started":
 		if ev.ToolName == "" || ev.ToolName == "list_mcp" || ev.ToolName == "remote_session" {
@@ -513,6 +582,10 @@ func (j *bridgeJob) snapshotRunning(now time.Time) bridgeToolCallResult {
 	}
 	if len(recent) > 0 {
 		payload["recent_tools"] = recent
+	}
+	if blocked := collectPolicyBlockedActivities(j.activities); len(blocked) > 0 {
+		payload["policy_blocked_tools"] = blocked
+		payload["policy_blocked_notice"] = policyBlockedNotice
 	}
 	b, _ := json.MarshalIndent(payload, "", "  ")
 	return bridgeTextResult(string(b))
@@ -1764,6 +1837,7 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 			}
 		} else {
 			job.status = bridgeJobCompleted
+			job.annotatePolicyBlockedLocked()
 			job.finalResult = formatRunResult(body, job.conversationID, job.modelAttr, job.targetDevice, job.agentTask, job.activities)
 		}
 		// 완료 후 중간 스트림 버퍼를 해제해 완료 작업 캐시의 메모리 점유를 억제한다.
@@ -1772,6 +1846,7 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 		job.seenTools = nil
 		job.activities = nil
 		job.daemonMCPDetails = nil
+		job.daemonReceivedCallIDs = nil
 		job.mu.Unlock()
 
 		s.jobsMu.Lock()
@@ -2225,6 +2300,13 @@ func formatRunResult(body, convID, modelAttr, targetDev string, agentTask bool, 
 	out.WriteString(strings.TrimSpace(body))
 	if out.Len() == 0 {
 		out.WriteString("(빈 응답)")
+	}
+
+	if blocked := collectPolicyBlockedActivities(activities); len(blocked) > 0 {
+		out.WriteString("\n\n⚠ 서버 정책 차단 감지 (PC 미도착): ")
+		out.WriteString(strings.Join(blocked, ", "))
+		out.WriteString("\n원인/해결: ")
+		out.WriteString(policyBlockedNotice)
 	}
 
 	var meta []string

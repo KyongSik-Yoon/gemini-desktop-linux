@@ -728,6 +728,7 @@ type fakeRemoteController struct {
 	status       RemoteStatusSnapshot
 	ch           chan robin.ToolExecEvent
 	unsubscribed atomic.Bool
+	annotateFn   func(convID string, acts []proto.RemoteToolActivity)
 }
 
 func (f *fakeRemoteController) RemoteStatus() RemoteStatusSnapshot {
@@ -749,6 +750,11 @@ func (f *fakeRemoteController) AddConnectedFolder(ctx context.Context, dir strin
 }
 func (f *fakeRemoteController) RemoveConnectedFolder(ctx context.Context, dir string) error {
 	return nil
+}
+func (f *fakeRemoteController) AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity) {
+	if f.annotateFn != nil {
+		f.annotateFn(convID, acts)
+	}
 }
 
 func TestHandleRemoteEventsSSEInitialStatusAndLiveTool(t *testing.T) {

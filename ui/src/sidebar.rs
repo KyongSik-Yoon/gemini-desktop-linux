@@ -11,7 +11,7 @@ use iced::widget::{
     button, canvas, column, container, image, mouse_area, row, scrollable, space, stack, text,
     text_input,
 };
-use iced::{Alignment, Background, Border, ContentFit, Element, Fill, Length, Padding};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Fill, Length, Padding};
 
 impl App {
     /// 원본 Gemini 데스크톱 앱과 1:1 대응하는 좌측 사이드바.
@@ -445,10 +445,11 @@ impl App {
             let tool = truncate_single_line(&self.remote_status.current_tool, 10);
             (
                 accent,
-                if loc.is_en() {
-                    format!("Running: {tool}")
-                } else {
-                    format!("실행 중: {tool}")
+                match loc {
+                    crate::i18n::Locale::Ko => format!("실행 중: {tool}"),
+                    crate::i18n::Locale::En => format!("Running: {tool}"),
+                    crate::i18n::Locale::Ja => format!("実行中: {tool}"),
+                    crate::i18n::Locale::Zh => format!("运行中: {tool}"),
                 },
             )
         } else if self.remote_status.remote_enabled && self.remote_status.punctual_connected {
@@ -576,20 +577,19 @@ impl App {
                 ConvFilter::All => true,
                 ConvFilter::Ready => !c.has_unread,
                 ConvFilter::NeedsAttention => c.has_unread,
-                ConvFilter::InProgress => {
-                    self.is_streaming
-                        && self.active_conv_id.as_deref() == Some(c.conversation_id.as_str())
-                }
+                ConvFilter::InProgress => self.is_conv_summary_in_progress(c),
                 ConvFilter::PinnedOnly => c.pinned,
             })
             .collect()
     }
 
     fn view_conv_item<'a>(&'a self, c: &'a ConversationSummary) -> Element<'a, Message> {
+        let loc = self.locale;
         let pal = &self.palette;
         let is_active = self.active_section == ActiveSection::Chat
             && self.active_conv_id.as_deref() == Some(c.conversation_id.as_str());
         let is_renaming = self.renaming_conv_id.as_deref() == Some(c.conversation_id.as_str());
+        let is_in_progress = self.is_conv_summary_in_progress(c);
 
         let bg_hover = pal.bg_hover;
         let bg_active = pal.bg_active;
@@ -600,6 +600,7 @@ impl App {
         let text_secondary = pal.text_secondary;
         let text_muted = pal.text_muted;
         let accent = pal.accent;
+        let success = pal.success;
 
         if is_renaming {
             let input = text_input(t(self.locale, "새 제목"), &self.rename_draft)
@@ -649,11 +650,13 @@ impl App {
         } else {
             c.title.as_str()
         };
-        let has_right_badge = c.pinned || c.has_unread;
-        let base_units = if show_more && c.pinned {
-            22
+        let has_right_badge = is_in_progress || c.pinned || c.has_unread;
+        let base_units = if show_more && (c.pinned || is_in_progress) {
+            21
         } else if show_more {
             24
+        } else if is_in_progress {
+            20
         } else if has_right_badge {
             27
         } else {
@@ -661,6 +664,42 @@ impl App {
         };
         let display_title =
             truncate_single_line(raw_title, sidebar_text_units(self.sidebar_width, base_units));
+
+        // 진행 중 대화가 있을 때만 700ms 저빈도 타이머가 갱신하는 3단계 펄스 알파
+        let pulse_alpha = match self.in_progress_pulse_phase {
+            0 => 1.0_f32,
+            1 | 3 => 0.58_f32,
+            _ => 0.26_f32,
+        };
+        let make_pulse_dot = |dot_color: Color, alpha: f32| {
+            let core = Color::from_rgba(dot_color.r, dot_color.g, dot_color.b, alpha);
+            let halo = Color::from_rgba(dot_color.r, dot_color.g, dot_color.b, alpha * 0.28);
+            container(
+                container(space::horizontal())
+                    .width(Length::Fixed(6.0))
+                    .height(Length::Fixed(6.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(core)),
+                        border: Border {
+                            radius: 3.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+            )
+            .width(Length::Fixed(12.0))
+            .height(Length::Fixed(12.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(halo)),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            })
+        };
 
         // 원본 앱과 동일하게 안읽음(unread)은 일반 글꼴 굵기 + 파란 점으로 표시하고,
         // 선택된 행만 medium 굵기 + 강조 텍스트를 적용한다.
@@ -707,7 +746,9 @@ impl App {
             .width(Fill);
 
         if show_more {
-            if c.pinned {
+            if is_in_progress {
+                row_items = row_items.push(make_pulse_dot(success, pulse_alpha));
+            } else if c.pinned {
                 row_items = row_items.push(Icon::Pin.view(12.5, text_secondary));
             }
             let more_hover_bg = if is_active { bg_active } else { bg_nav_active };
@@ -723,6 +764,38 @@ impl App {
                 container(more_btn).padding(Padding {
                     top: 0.0,
                     right: 4.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                }),
+            );
+        } else if is_in_progress {
+            let badge_bg = Color::from_rgba(success.r, success.g, success.b, 0.12);
+            let badge_border = Color::from_rgba(success.r, success.g, success.b, 0.32);
+            let badge = container(
+                row![
+                    make_pulse_dot(success, pulse_alpha),
+                    text(t(loc, "진행 중"))
+                        .size(10.5)
+                        .font(font_medium())
+                        .color(success),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 6])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(badge_bg)),
+                border: Border {
+                    radius: 9.0.into(),
+                    width: 1.0,
+                    color: badge_border,
+                },
+                ..container::Style::default()
+            });
+            row_items = row_items.push(
+                container(badge).padding(Padding {
+                    top: 0.0,
+                    right: 6.0,
                     bottom: 0.0,
                     left: 0.0,
                 }),

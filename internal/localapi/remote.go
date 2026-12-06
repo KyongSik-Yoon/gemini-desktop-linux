@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
 )
 
@@ -25,6 +26,7 @@ type RemoteStatusSnapshot struct {
 	RemoteEnabled     bool                    `json:"remote_enabled"`
 	PunctualConnected bool                    `json:"punctual_connected"`
 	ActiveSessions    []string                `json:"active_sessions"`
+	RunningSessions   []string                `json:"running_sessions,omitempty"`
 	CurrentTool       string                  `json:"current_tool,omitempty"`
 	CurrentToolArgs   string                  `json:"current_tool_args,omitempty"`
 	ToolCount         int                     `json:"tool_count"`
@@ -42,6 +44,7 @@ type RemoteController interface {
 	SyncRegistration(ctx context.Context) error
 	AddConnectedFolder(ctx context.Context, dir string) error
 	RemoveConnectedFolder(ctx context.Context, dir string) error
+	AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity)
 }
 
 // SetRemoteController는 데몬 원격 제어 컨트롤러를 로컬 IPC 서버에 주입한다.

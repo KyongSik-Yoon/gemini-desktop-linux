@@ -128,33 +128,63 @@ impl Default for TraySnapshot {
 impl TraySnapshot {
     fn status_line(&self) -> String {
         if !self.daemon_connected {
-            return pick(self.locale, "데몬 미연결", "Daemon disconnected").to_string();
+            return pick(
+                self.locale,
+                "데몬 미연결",
+                "Daemon disconnected",
+                "デーモン未接続",
+                "守护进程未连接",
+            )
+            .to_string();
         }
         if !self.current_tool.is_empty() {
-            return if self.locale.is_en() {
-                format!("Running tool: {}", self.current_tool)
-            } else {
-                format!("도구 실행 중: {}", self.current_tool)
+            return match self.locale {
+                Locale::Ko => format!("도구 실행 중: {}", self.current_tool),
+                Locale::En => format!("Running tool: {}", self.current_tool),
+                Locale::Ja => format!("ツール実行中: {}", self.current_tool),
+                Locale::Zh => format!("正在运行工具: {}", self.current_tool),
             };
         }
         if self.remote_enabled {
             if self.punctual_connected {
-                pick(self.locale, "원격 제어: 연결됨", "Remote control: Connected").to_string()
+                pick(
+                    self.locale,
+                    "원격 제어: 연결됨",
+                    "Remote control: Connected",
+                    "リモート制御: 接続済み",
+                    "远程控制: 已连接",
+                )
+                .to_string()
             } else {
-                pick(self.locale, "원격 제어: 대기 중", "Remote control: Standby").to_string()
+                pick(
+                    self.locale,
+                    "원격 제어: 대기 중",
+                    "Remote control: Standby",
+                    "リモート制御: 待機中",
+                    "远程控制: 待机中",
+                )
+                .to_string()
             }
         } else {
-            pick(self.locale, "원격 제어: 꺼짐", "Remote control: Off").to_string()
+            pick(
+                self.locale,
+                "원격 제어: 꺼짐",
+                "Remote control: Off",
+                "リモート制御: オフ",
+                "远程控制: 已关闭",
+            )
+            .to_string()
         }
     }
 
     fn tooltip_description(&self) -> String {
         let base = self.status_line();
         if self.is_streaming {
-            if self.locale.is_en() {
-                format!("{base} · Responding...")
-            } else {
-                format!("{base} · 응답 생성 중...")
+            match self.locale {
+                Locale::Ko => format!("{base} · 응답 생성 중..."),
+                Locale::En => format!("{base} · Responding..."),
+                Locale::Ja => format!("{base} · 応答生成中..."),
+                Locale::Zh => format!("{base} · 正在回复..."),
             }
         } else {
             base
@@ -380,9 +410,21 @@ impl DBusMenu {
             }
             MENU_ID_TOGGLE_WINDOW => {
                 let label = if snap.window_visible {
-                    pick(snap.locale, "Gemini 숨기기", "Hide Gemini")
+                    pick(
+                        snap.locale,
+                        "Gemini 숨기기",
+                        "Hide Gemini",
+                        "Gemini を隠す",
+                        "隐藏 Gemini",
+                    )
                 } else {
-                    pick(snap.locale, "Gemini 열기", "Show Gemini")
+                    pick(
+                        snap.locale,
+                        "Gemini 열기",
+                        "Show Gemini",
+                        "Gemini を表示",
+                        "显示 Gemini",
+                    )
                 };
                 insert_str(&mut props, "label", label);
                 props.insert("enabled".into(), OwnedValue::from(true));
@@ -392,7 +434,13 @@ impl DBusMenu {
                 insert_str(
                     &mut props,
                     "label",
-                    pick(snap.locale, "새 대화", "New Chat"),
+                    pick(
+                        snap.locale,
+                        "새 대화",
+                        "New Chat",
+                        "新しいチャット",
+                        "新对话",
+                    ),
                 );
                 props.insert("enabled".into(), OwnedValue::from(true));
                 props.insert("visible".into(), OwnedValue::from(true));
@@ -410,7 +458,13 @@ impl DBusMenu {
                 insert_str(
                     &mut props,
                     "label",
-                    pick(snap.locale, "원격 제어", "Remote Control"),
+                    pick(
+                        snap.locale,
+                        "원격 제어",
+                        "Remote Control",
+                        "リモート制御",
+                        "远程控制",
+                    ),
                 );
                 insert_str(&mut props, "toggle-type", "checkmark");
                 props.insert(
@@ -424,13 +478,17 @@ impl DBusMenu {
                 insert_str(
                     &mut props,
                     "label",
-                    pick(snap.locale, "설정", "Settings"),
+                    pick(snap.locale, "설정", "Settings", "設定", "设置"),
                 );
                 props.insert("enabled".into(), OwnedValue::from(true));
                 props.insert("visible".into(), OwnedValue::from(true));
             }
             MENU_ID_QUIT => {
-                insert_str(&mut props, "label", pick(snap.locale, "종료", "Quit"));
+                insert_str(
+                    &mut props,
+                    "label",
+                    pick(snap.locale, "종료", "Quit", "終了", "退出"),
+                );
                 props.insert("enabled".into(), OwnedValue::from(true));
                 props.insert("visible".into(), OwnedValue::from(true));
             }
@@ -975,5 +1033,34 @@ mod tests {
         let label_en = String::try_from(toggle_props_en.get("label").unwrap().clone()).unwrap();
         assert_eq!(label_en, "Show Gemini");
         assert!(snap_en_hidden.tooltip_description().contains("Responding..."));
+
+        let snap_ja = TraySnapshot {
+            window_visible: true,
+            locale: Locale::Ja,
+            daemon_connected: true,
+            remote_enabled: true,
+            punctual_connected: true,
+            current_tool: String::new(),
+            is_streaming: true,
+        };
+        let toggle_props_ja = DBusMenu::item_props(MENU_ID_TOGGLE_WINDOW, &snap_ja).unwrap();
+        let label_ja = String::try_from(toggle_props_ja.get("label").unwrap().clone()).unwrap();
+        assert_eq!(label_ja, "Gemini を隠す");
+        assert_eq!(snap_ja.status_line(), "リモート制御: 接続済み");
+        assert!(snap_ja.tooltip_description().contains("応答生成中..."));
+
+        let snap_zh = TraySnapshot {
+            window_visible: false,
+            locale: Locale::Zh,
+            daemon_connected: true,
+            remote_enabled: false,
+            punctual_connected: false,
+            current_tool: String::new(),
+            is_streaming: false,
+        };
+        let toggle_props_zh = DBusMenu::item_props(MENU_ID_TOGGLE_WINDOW, &snap_zh).unwrap();
+        let label_zh = String::try_from(toggle_props_zh.get("label").unwrap().clone()).unwrap();
+        assert_eq!(label_zh, "显示 Gemini");
+        assert_eq!(snap_zh.status_line(), "远程控制: 已关闭");
     }
 }

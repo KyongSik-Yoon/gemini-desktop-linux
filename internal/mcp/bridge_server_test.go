@@ -1320,3 +1320,59 @@ func TestBridgeServerRunInjectsWorkingDirectory(t *testing.T) {
 		}
 	})
 }
+
+func TestBridgePolicyBlockedReportingAndAnnotation(t *testing.T) {
+	// 1) formatRunResult에 정책 차단 목록 및 원인/해결 안내가 포함되어야 한다.
+	res := formatRunResult(
+		"작업을 시도했으나 일부 파일 수정이 반영되지 않았습니다.",
+		"c_pb",
+		"gemini-2.5-pro",
+		"linux-box",
+		true,
+		[]proto.RemoteToolActivity{
+			{ID: "t1", Name: "view_file", Namespace: "client", ToolName: "view_file", Summary: "main.go"},
+			{ID: "t2", Name: "write_to_file", Namespace: "client", ToolName: "write_to_file", Summary: "main.go", PolicyBlocked: true},
+		},
+	)
+	if len(res.Content) == 0 {
+		t.Fatal("결과 본문이 비어 있습니다")
+	}
+	text := res.Content[0].Text
+	if !strings.Contains(text, "서버 정책 차단 감지") || !strings.Contains(text, "write_to_file(main.go)") {
+		t.Fatalf("차단 도구 목록이 결과에 누락됨: %s", text)
+	}
+	if !strings.Contains(text, "기기 권한 문제가 아니라 Google 서버 정책 차단(PC 미도착)") {
+		t.Fatalf("원인/해결 안내가 결과에 누락됨: %s", text)
+	}
+
+	// 2) 진행 중 브리핑(snapshotRunning)에도 정책 차단 정보가 포함되어야 한다.
+	job := &bridgeJob{
+		id:        "job_pb",
+		status:    bridgeJobRunning,
+		phase:     "streaming",
+		startedAt: time.Now(),
+	}
+	job.recordDaemonEventLocked(daemonToolEvent{SessionID: "c_pb", Phase: "session_connected"})
+	job.recordDaemonEventLocked(daemonToolEvent{SessionID: "c_pb", CallID: "t1", ToolName: "view_file", Phase: "started"})
+	job.appendActivitiesLocked([]proto.RemoteToolActivity{
+		{ID: "t1", Name: "view_file", Namespace: "client", ToolName: "view_file"},
+		{ID: "t2", Name: "write_to_file", Namespace: "client", ToolName: "write_to_file"},
+		{ID: "t3", Name: "Google Search", Namespace: "google", ToolName: "search"},
+	})
+	job.annotatePolicyBlockedLocked()
+
+	if job.activities[0].PolicyBlocked {
+		t.Fatal("수신된 t1이 정책 차단으로 오탐됨")
+	}
+	if !job.activities[1].PolicyBlocked {
+		t.Fatal("미수신 client 도구 t2가 PolicyBlocked=true로 마킹되어야 함")
+	}
+	if job.activities[2].PolicyBlocked {
+		t.Fatal("서버 도구 t3가 정책 차단으로 오탐됨")
+	}
+
+	brief := job.snapshotRunning(time.Now())
+	if len(brief.Content) == 0 || !strings.Contains(brief.Content[0].Text, "policy_blocked_tools") || !strings.Contains(brief.Content[0].Text, "policy_blocked_notice") {
+		t.Fatalf("진행 브리핑에 정책 차단 필드가 누락됨: %+v", brief.Content)
+	}
+}

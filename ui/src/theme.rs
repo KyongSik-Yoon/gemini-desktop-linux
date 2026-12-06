@@ -143,16 +143,34 @@ impl AppTheme {
 
     /// 현재 UI 로케일에 맞게 테마 표시 이름을 반환한다.
     pub fn display_name(&self, locale: crate::i18n::Locale) -> String {
-        if !locale.is_en() {
-            return self.theme_name.clone();
+        use crate::i18n::Locale;
+        match locale {
+            Locale::Ko => self.theme_name.clone(),
+            Locale::En => self
+                .theme_name
+                .replace("라이트 (수동)", "Light (Manual)")
+                .replace("다크 (수동)", "Dark (Manual)")
+                .replace("시스템 · 다크", "System · Dark")
+                .replace("시스템 · 라이트", "System · Light")
+                .replace(" · 다크", " · Dark")
+                .replace(" · 라이트", " · Light"),
+            Locale::Ja => self
+                .theme_name
+                .replace("라이트 (수동)", "ライト (手動)")
+                .replace("다크 (수동)", "ダーク (手動)")
+                .replace("시스템 · 다크", "システム · ダーク")
+                .replace("시스템 · 라이트", "システム · ライト")
+                .replace(" · 다크", " · ダーク")
+                .replace(" · 라이트", " · ライト"),
+            Locale::Zh => self
+                .theme_name
+                .replace("라이트 (수동)", "浅色 (手动)")
+                .replace("다크 (수동)", "深色 (手动)")
+                .replace("시스템 · 다크", "系统 · 深色")
+                .replace("시스템 · 라이트", "系统 · 浅色")
+                .replace(" · 다크", " · 深色")
+                .replace(" · 라이트", " · 浅色"),
         }
-        self.theme_name
-            .replace("라이트 (수동)", "Light (Manual)")
-            .replace("다크 (수동)", "Dark (Manual)")
-            .replace("시스템 · 다크", "System · Dark")
-            .replace("시스템 · 라이트", "System · Light")
-            .replace(" · 다크", " · Dark")
-            .replace(" · 라이트", " · Light")
     }
 
     /// Omarchy `theme.generation` 값만 빠르게 읽어 변경 여부를 감지한다.

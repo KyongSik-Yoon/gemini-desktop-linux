@@ -97,5 +97,23 @@ func TestLocalAPIContractForRustIPC(t *testing.T) {
 		if int(m["sidebar_width"].(float64)) != 320 {
 			t.Fatalf("sidebar_width 불일치: %+v", m["sidebar_width"])
 		}
+
+		// 일본어(ja)·중국어(zh) 언어 설정 저장 계약 검증
+		for _, lang := range []string{"ja", "zh", "system"} {
+			body := []byte(`{"language":"` + lang + `"}`)
+			req := httptest.NewRequest(http.MethodPatch, "/v1/preferences", bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			srv.handlePatchPreferences(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PATCH language=%s HTTP %d: %s", lang, rec.Code, rec.Body.String())
+			}
+			var got map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("JSON 파싱 실패: %v", err)
+			}
+			if got["language"] != lang {
+				t.Fatalf("language=%s 반영 실패: got=%v", lang, got["language"])
+			}
+		}
 	})
 }

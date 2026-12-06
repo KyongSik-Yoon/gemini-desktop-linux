@@ -475,7 +475,7 @@ impl App {
             container(
                 row![
                     Icon::Image.view(14.0, text_primary),
-                    text(pick(loc, "이미지", "Image"))
+                    text(pick(loc, "이미지", "Image", "画像", "图片"))
                         .size(12.5)
                         .font(font_medium())
                         .color(text_primary),
@@ -1459,14 +1459,17 @@ impl App {
 
         for nb in self.notebooks.iter().take(3) {
             let cnt = nb.source_count.max(nb.sources.len());
-            let src_label = if loc.is_en() {
-                if cnt == 1 {
-                    format!("{cnt} source")
-                } else {
-                    format!("{cnt} sources")
+            let src_label = match loc {
+                Locale::Ko => format!("출처 {cnt}개"),
+                Locale::En => {
+                    if cnt == 1 {
+                        format!("{cnt} source")
+                    } else {
+                        format!("{cnt} sources")
+                    }
                 }
-            } else {
-                format!("출처 {cnt}개")
+                Locale::Ja => format!("ソース {cnt}件"),
+                Locale::Zh => format!("{cnt} 个来源"),
             };
             nb_row = nb_row.push(
                 button(
@@ -1609,14 +1612,17 @@ impl App {
                     && !self.editing_notebook.id.is_empty()
                     && self.editing_notebook.id == nb.id;
                 let cnt = nb.source_count.max(nb.sources.len());
-                let meta_label = if loc.is_en() {
-                    if cnt == 1 {
-                        format!("{cnt} source")
-                    } else {
-                        format!("{cnt} sources")
+                let meta_label = match loc {
+                    Locale::Ko => format!("출처 {cnt}개"),
+                    Locale::En => {
+                        if cnt == 1 {
+                            format!("{cnt} source")
+                        } else {
+                            format!("{cnt} sources")
+                        }
                     }
-                } else {
-                    format!("출처 {cnt}개")
+                    Locale::Ja => format!("ソース {cnt}件"),
+                    Locale::Zh => format!("{cnt} 个来源"),
                 };
                 let badge = if nb.is_remote {
                     t(loc, "서버")
@@ -1736,18 +1742,27 @@ impl App {
                     selection: accent_soft,
                 });
 
-            let sources_header = if loc.is_en() {
-                format!(
-                    "Source files ({} cloud / {} local)",
-                    self.editing_notebook.source_count,
-                    self.editing_notebook.sources.len()
-                )
-            } else {
-                format!(
+            let sources_header = match loc {
+                Locale::Ko => format!(
                     "소스 파일 (서버 {}개 / 로컬 {}개)",
                     self.editing_notebook.source_count,
                     self.editing_notebook.sources.len()
-                )
+                ),
+                Locale::En => format!(
+                    "Source files ({} cloud / {} local)",
+                    self.editing_notebook.source_count,
+                    self.editing_notebook.sources.len()
+                ),
+                Locale::Ja => format!(
+                    "ソースファイル (クラウド {}件 / ローカル {}件)",
+                    self.editing_notebook.source_count,
+                    self.editing_notebook.sources.len()
+                ),
+                Locale::Zh => format!(
+                    "源文件（云端 {} 个 / 本地 {} 个）",
+                    self.editing_notebook.source_count,
+                    self.editing_notebook.sources.len()
+                ),
             };
             let mut sources_col = column![
                 row![
@@ -2078,13 +2093,20 @@ impl App {
 
         let mut starters_col = column![].spacing(10);
         let list: Vec<String> = if bot.starters.is_empty() {
-            vec![if loc.is_en() {
-                format!("Show me examples of how you can help me as {}.", bot.name)
-            } else {
-                format!(
+            vec![match loc {
+                Locale::Ko => format!(
                     "{} 역할로 어떤 도움을 받을 수 있는지 예시를 알려 주세요.",
                     bot.name
-                )
+                ),
+                Locale::En => {
+                    format!("Show me examples of how you can help me as {}.", bot.name)
+                }
+                Locale::Ja => {
+                    format!("{} としてどのようにサポートできるか例を教えてください。", bot.name)
+                }
+                Locale::Zh => {
+                    format!("请举例说明作为 {} 你能如何帮助我。", bot.name)
+                }
             }]
         } else {
             bot.starters.clone()
@@ -2368,7 +2390,7 @@ impl App {
             container(
                 row![
                     Icon::Video.view(14.0, text_primary),
-                    text(pick(loc, "동영상", "Video"))
+                    text(pick(loc, "동영상", "Video", "動画", "视频"))
                         .size(12.5)
                         .font(font_medium())
                         .color(text_primary),
@@ -2590,8 +2612,8 @@ impl App {
         let tabs = container(
             row![
                 tab_btn("explore", t(loc, "탐색")),
-                tab_btn("connectors", pick(loc, "커넥터", "Connectors")),
-                tab_btn("skills", pick(loc, "스킬", "Skills")),
+                tab_btn("connectors", pick(loc, "커넥터", "Connectors", "コネクタ", "连接器")),
+                tab_btn("skills", pick(loc, "스킬", "Skills", "スキル", "技能")),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
@@ -2691,11 +2713,13 @@ impl App {
                     container(
                         row![
                             Icon::Laptop.view(18.0, text_secondary),
-                            text(if loc.is_en() {
-                                "No local MCP servers configured. Manage remote tools in Settings."
-                            } else {
-                                "연동된 로컬 MCP 서버가 없습니다. 설정에서 원격 도구와 MCP를 관리할 수 있습니다."
-                            })
+                            text(pick(
+                                loc,
+                                "연동된 로컬 MCP 서버가 없습니다. 설정에서 원격 도구와 MCP를 관리할 수 있습니다.",
+                                "No local MCP servers configured. Manage remote tools in Settings.",
+                                "連携されているローカル MCP サーバーがありません。設定でリモートツールと MCP を管理できます。",
+                                "未配置本地 MCP 服务器。可在设置中管理远程工具与 MCP。",
+                            ))
                             .size(13)
                             .color(text_secondary)
                             .width(Fill),
@@ -3069,11 +3093,13 @@ impl App {
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            text(if loc.is_en() {
-                "Your plan determines how much you can use Gemini. Advanced models and features may use more of your limit."
-            } else {
-                "요금제의 한도에 따라 Gemini를 사용할 수 있는 시간이 결정됩니다. 고급 모델 및 기능에는 더 많은 사용량이 들 수 있습니다."
-            })
+            text(pick(
+                loc,
+                "요금제의 한도에 따라 Gemini를 사용할 수 있는 시간이 결정됩니다. 고급 모델 및 기능에는 더 많은 사용량이 들 수 있습니다.",
+                "Your plan determines how much you can use Gemini. Advanced models and features may use more of your limit.",
+                "プランの上限に応じて Gemini を利用できる量が決まります。高度なモデルや機能ではより多くの使用量を消費する場合があります。",
+                "你的套餐额度决定了可使用 Gemini 的时长与次数。高级模型和功能可能会消耗更多额度。",
+            ))
             .size(13)
             .color(text_secondary),
             text(t(loc, "방금 업데이트됨")).size(12).color(text_muted),
@@ -3135,20 +3161,32 @@ impl App {
                         rows_col = rows_col.push(thin_divider(border_subtle));
                     }
                     let pct = (b.used_ratio.clamp(0.0, 1.0) * 100.0).round() as i32;
-                    let used_txt = if loc.is_en() {
-                        format!("{pct}% used")
-                    } else {
-                        format!("{pct}% 사용됨")
+                    let used_txt = match loc {
+                        Locale::Ko => format!("{pct}% 사용됨"),
+                        Locale::En => format!("{pct}% used"),
+                        Locale::Ja => format!("{pct}% 使用済み"),
+                        Locale::Zh => format!("已使用 {pct}%"),
                     };
-                    let bucket_label: &str = if loc.is_en() {
-                        match b.label.trim() {
+                    let bucket_label: &str = match loc {
+                        Locale::Ko => b.label.as_str(),
+                        Locale::En => match b.label.trim() {
                             "주간 한도" => "Weekly limit",
                             "현재 사용량" => "Current usage",
                             "사용량 한도" => "Usage limit",
                             other => other,
-                        }
-                    } else {
-                        b.label.as_str()
+                        },
+                        Locale::Ja => match b.label.trim() {
+                            "주간 한도" => "週間上限",
+                            "현재 사용량" => "現在の使用量",
+                            "사용량 한도" => "使用量上限",
+                            other => other,
+                        },
+                        Locale::Zh => match b.label.trim() {
+                            "주간 한도" => "每周限额",
+                            "현재 사용량" => "当前使用量",
+                            "사용량 한도" => "使用限额",
+                            other => other,
+                        },
                     };
                     let reset_txt = format_usage_reset_secs(b.reset_at_unix, loc);
 
@@ -3247,62 +3285,127 @@ fn format_usage_reset_secs(reset_at_unix: i64, locale: Locale) -> String {
         .unwrap_or(0);
     let diff = reset_at_unix - now;
     if diff <= 0 {
-        return if locale.is_en() {
-            "Resets soon".into()
-        } else {
-            "곧 초기화됨".into()
-        };
+        return t(locale, "곧 초기화됨").to_string();
     }
     let days = diff / 86_400;
     let hours = (diff % 86_400) / 3_600;
     let mins = (diff % 3_600) / 60;
-    if locale.is_en() {
-        if days > 0 {
-            format!("Resets in about {days}d {hours}h")
-        } else if hours > 0 {
-            format!("Resets in about {hours}h {mins}m")
-        } else {
-            format!("Resets in about {mins}m")
+    match locale {
+        Locale::Ko => {
+            if days > 0 {
+                format!("약 {days}일 {hours}시간 후 초기화")
+            } else if hours > 0 {
+                format!("약 {hours}시간 {mins}분 후 초기화")
+            } else {
+                format!("약 {mins}분 후 초기화")
+            }
         }
-    } else if days > 0 {
-        format!("약 {days}일 {hours}시간 후 초기화")
-    } else if hours > 0 {
-        format!("약 {hours}시간 {mins}분 후 초기화")
-    } else {
-        format!("약 {mins}분 후 초기화")
+        Locale::En => {
+            if days > 0 {
+                format!("Resets in about {days}d {hours}h")
+            } else if hours > 0 {
+                format!("Resets in about {hours}h {mins}m")
+            } else {
+                format!("Resets in about {mins}m")
+            }
+        }
+        Locale::Ja => {
+            if days > 0 {
+                format!("約 {days}日 {hours}時間後にリセット")
+            } else if hours > 0 {
+                format!("約 {hours}時間 {mins}分後にリセット")
+            } else {
+                format!("約 {mins}分後にリセット")
+            }
+        }
+        Locale::Zh => {
+            if days > 0 {
+                format!("约 {days} 天 {hours} 小时后重置")
+            } else if hours > 0 {
+                format!("约 {hours} 小时 {mins} 分钟后重置")
+            } else {
+                format!("约 {mins} 分钟后重置")
+            }
+        }
     }
 }
 
-/// 서버에서 영문 기본 템플릿으로 내려오는 추천 예약 5종을 한국어 로케일일 때 원본 앱과 동일한 한국어 문구로 현지화한다.
+/// 서버에서 영문 기본 템플릿으로 내려오는 추천 예약 5종을 현재 UI 로케일에 맞게 현지화한다.
 fn localize_recommended_schedule<'a>(
     locale: Locale,
     title: &'a str,
     desc: &'a str,
 ) -> (&'a str, &'a str) {
-    if locale.is_en() {
-        return (title, desc);
-    }
-    match title.trim() {
-        "Organize my subscriptions" => (
-            "내 구독 관리",
-            "매주 Gmail을 확인하고 해지할 만한 구독 서비스를 추천해 줘.",
-        ),
-        "Recommend wellness tips" => (
-            "웰니스 팁 추천하기",
-            "최신 건강 연구를 기반으로 한 주간 웰니스 관련 정보를 요약해 줘.",
-        ),
-        "Recommend local events" => (
-            "지역 행사 추천하기",
-            "내 관심분야에 맞는 지역 행사를 찾아서 내 일정에 추가해 줘.",
-        ),
-        "Draft email responses" => (
-            "이메일 답장 초안 작성하기",
-            "받은편지함에서 새 이메일을 확인하고 요약한 후 답장 초안을 작성해 줘.",
-        ),
-        "Create a work progress report" => (
-            "업무 진행 상황 보고서 만들기",
-            "내 Calendar 및 Gmail 활동을 바탕으로 일일 요약을 작성해 줘.",
-        ),
-        _ => (title, desc),
+    match locale {
+        Locale::En => (title, desc),
+        Locale::Ko => match title.trim() {
+            "Organize my subscriptions" => (
+                "내 구독 관리",
+                "매주 Gmail을 확인하고 해지할 만한 구독 서비스를 추천해 줘.",
+            ),
+            "Recommend wellness tips" => (
+                "웰니스 팁 추천하기",
+                "최신 건강 연구를 기반으로 한 주간 웰니스 관련 정보를 요약해 줘.",
+            ),
+            "Recommend local events" => (
+                "지역 행사 추천하기",
+                "내 관심분야에 맞는 지역 행사를 찾아서 내 일정에 추가해 줘.",
+            ),
+            "Draft email responses" => (
+                "이메일 답장 초안 작성하기",
+                "받은편지함에서 새 이메일을 확인하고 요약한 후 답장 초안을 작성해 줘.",
+            ),
+            "Create a work progress report" => (
+                "업무 진행 상황 보고서 만들기",
+                "내 Calendar 및 Gmail 활동을 바탕으로 일일 요약을 작성해 줘.",
+            ),
+            _ => (title, desc),
+        },
+        Locale::Ja => match title.trim() {
+            "Organize my subscriptions" => (
+                "サブスクリプションを整理",
+                "毎週 Gmail を確認して、解約候補のサブスクリプションを提案して。",
+            ),
+            "Recommend wellness tips" => (
+                "ウェルネスのヒントを提案",
+                "最新の健康研究をもとに週間ウェルネス情報を要約して。",
+            ),
+            "Recommend local events" => (
+                "地域のイベントをおすすめ",
+                "関心に合った地域のイベントを探してカレンダーに追加して。",
+            ),
+            "Draft email responses" => (
+                "メール返信の下書きを作成",
+                "受信トレイの新着メールを確認・要約し、返信の下書きを作成して。",
+            ),
+            "Create a work progress report" => (
+                "業務進捗レポートを作成",
+                "Calendar と Gmail のアクティビティをもとに日次サマリーを作成して。",
+            ),
+            _ => (title, desc),
+        },
+        Locale::Zh => match title.trim() {
+            "Organize my subscriptions" => (
+                "整理我的订阅",
+                "每周检查我的 Gmail，推荐可以退订的订阅服务。",
+            ),
+            "Recommend wellness tips" => (
+                "推荐健康生活建议",
+                "根据最新健康研究总结每周健康养生要点。",
+            ),
+            "Recommend local events" => (
+                "推荐本地活动",
+                "查找符合我兴趣的本地活动，并添加到我的日程中。",
+            ),
+            "Draft email responses" => (
+                "起草邮件回复",
+                "查看收件箱中的新邮件，总结要点并起草回复。",
+            ),
+            "Create a work progress report" => (
+                "生成工作进度报告",
+                "根据我的日历和 Gmail 活动生成每日工作摘要。",
+            ),
+            _ => (title, desc),
+        },
     }
 }

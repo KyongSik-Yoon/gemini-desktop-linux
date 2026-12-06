@@ -1,4 +1,4 @@
-use crate::i18n::{LanguagePref, pick, t};
+use crate::i18n::{LanguagePref, Locale, pick, t};
 use crate::icons::Icon;
 use crate::theme::{ThemeMode, font_medium, font_regular};
 use crate::{
@@ -1128,26 +1128,37 @@ impl App {
                 };
                 let dot_c = if is_online { success } else { text_muted };
                 let local_prefix = if is_local {
-                    pick(loc, "이 PC · ", "This PC · ")
+                    pick(loc, "이 PC · ", "This PC · ", "この PC · ", "此电脑 · ")
                 } else {
                     ""
                 };
                 let subtitle = if is_online {
-                    if loc.is_en() {
-                        format!("{local_prefix}Remote connected · {} tools", d.tool_count)
-                    } else {
-                        format!("{local_prefix}원격 연결됨 · 도구 {}개", d.tool_count)
+                    match loc {
+                        Locale::Ko => format!("{local_prefix}원격 연결됨 · 도구 {}개", d.tool_count),
+                        Locale::En => {
+                            format!("{local_prefix}Remote connected · {} tools", d.tool_count)
+                        }
+                        Locale::Ja => {
+                            format!("{local_prefix}リモート接続済み · ツール {}件", d.tool_count)
+                        }
+                        Locale::Zh => {
+                            format!("{local_prefix}远程已连接 · {} 个工具", d.tool_count)
+                        }
                     }
                 } else if d.remote_enabled {
-                    if loc.is_en() {
-                        format!("{local_prefix}Remote idle")
-                    } else {
-                        format!("{local_prefix}원격 대기 중")
+                    match loc {
+                        Locale::Ko => format!("{local_prefix}원격 대기 중"),
+                        Locale::En => format!("{local_prefix}Remote idle"),
+                        Locale::Ja => format!("{local_prefix}リモート待機中"),
+                        Locale::Zh => format!("{local_prefix}远程待机中"),
                     }
-                } else if loc.is_en() {
-                    format!("{local_prefix}Remote off")
                 } else {
-                    format!("{local_prefix}원격 제어 꺼짐")
+                    match loc {
+                        Locale::Ko => format!("{local_prefix}원격 제어 꺼짐"),
+                        Locale::En => format!("{local_prefix}Remote off"),
+                        Locale::Ja => format!("{local_prefix}リモート制御オフ"),
+                        Locale::Zh => format!("{local_prefix}远程控制已关闭"),
+                    }
                 };
 
                 let label_col = column![
@@ -1459,44 +1470,56 @@ impl App {
         ));
 
         if self.settings_lang_sub {
-            let mut sub = row![].spacing(4).padding(Padding {
+            let lang_pill = |pref: LanguagePref| {
+                let active = self.language_pref == pref;
+                button(
+                    text(pref.label(loc))
+                        .size(12)
+                        .font(if active { font_medium() } else { font_regular() })
+                        .color(if active { accent } else { text_primary }),
+                )
+                .on_press(Message::SetLanguagePref(pref))
+                .padding([5, 9])
+                .style(move |_, status| {
+                    let h = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if active {
+                            accent_soft
+                        } else if h {
+                            bg_hover
+                        } else {
+                            Color::TRANSPARENT
+                        })),
+                        text_color: if active { accent } else { text_primary },
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: if active { 1.0 } else { 0.0 },
+                            color: accent,
+                        },
+                        ..button::Style::default()
+                    }
+                })
+            };
+            let sub = column![
+                row![
+                    lang_pill(LanguagePref::System),
+                    lang_pill(LanguagePref::Ko),
+                    lang_pill(LanguagePref::En),
+                ]
+                .spacing(4),
+                row![
+                    lang_pill(LanguagePref::Ja),
+                    lang_pill(LanguagePref::Zh),
+                ]
+                .spacing(4),
+            ]
+            .spacing(4)
+            .padding(Padding {
                 top: 2.0,
                 right: 10.0,
                 bottom: 4.0,
                 left: 34.0,
             });
-            for pref in [LanguagePref::System, LanguagePref::Ko, LanguagePref::En] {
-                let active = self.language_pref == pref;
-                sub = sub.push(
-                    button(
-                        text(pref.label(loc))
-                            .size(12)
-                            .font(if active { font_medium() } else { font_regular() })
-                            .color(if active { accent } else { text_primary }),
-                    )
-                    .on_press(Message::SetLanguagePref(pref))
-                    .padding([5, 10])
-                    .style(move |_, status| {
-                        let h = matches!(status, button::Status::Hovered);
-                        button::Style {
-                            background: Some(Background::Color(if active {
-                                accent_soft
-                            } else if h {
-                                bg_hover
-                            } else {
-                                Color::TRANSPARENT
-                            })),
-                            text_color: if active { accent } else { text_primary },
-                            border: Border {
-                                radius: 10.0.into(),
-                                width: if active { 1.0 } else { 0.0 },
-                                color: accent,
-                            },
-                            ..button::Style::default()
-                        }
-                    }),
-                );
-            }
             list = list.push(sub);
         }
 

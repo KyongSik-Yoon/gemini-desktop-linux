@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -413,5 +414,57 @@ func TestExtractInteractiveSuggestionsReusesShiftedCodeRanges(t *testing.T) {
 	}
 	if strings.Contains(cleaned, "진짜미완성꼬리") {
 		t.Fatalf("코드 바깥 미완성 꼬리가 제거되지 않았습니다: %q", cleaned)
+	}
+}
+
+func TestDecodeRemyToolCallF8NamespaceAndToolName(t *testing.T) {
+	// 1) PC 원격 도구: f8(1: "client", 2: "write_to_file")
+	f8Client := NewBuilder()
+	f8Client.AppendString(1, "client")
+	f8Client.AppendString(2, "write_to_file")
+
+	tcClient := NewBuilder()
+	tcClient.AppendString(1, "main.go 수정")
+	tcClient.AppendString(5, "파일 쓰기")
+	tcClient.AppendMessage(8, f8Client.Bytes())
+	tcClient.AppendString(10, "call_client_1")
+
+	// 2) 서버 도구: f8(1: "google", 2: "search")
+	f8Server := NewBuilder()
+	f8Server.AppendString(1, "google")
+	f8Server.AppendString(2, "search")
+
+	tcServer := NewBuilder()
+	tcServer.AppendString(2, "웹 검색")
+	tcServer.AppendString(5, "Google Search")
+	tcServer.AppendMessage(8, f8Server.Bytes())
+	tcServer.AppendString(10, "call_server_1")
+
+	remy := NewBuilder()
+	remy.AppendMessage(1, tcClient.Bytes())
+	remy.AppendMessage(1, tcServer.Bytes())
+
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	_, _, acts := decodeStatusUpdateResponseDetail(status.Bytes())
+	if len(acts) != 2 {
+		t.Fatalf("도구 활동 2건 기대, got=%d (%+v)", len(acts), acts)
+	}
+	if acts[0].ID != "call_client_1" || acts[0].Namespace != "client" || acts[0].ToolName != "write_to_file" || !acts[0].IsClientTool() {
+		t.Fatalf("client 도구 f8 디코딩 불일치: %+v", acts[0])
+	}
+	if acts[1].ID != "call_server_1" || acts[1].Namespace != "google" || acts[1].ToolName != "search" || acts[1].IsClientTool() {
+		t.Fatalf("서버 도구 f8 디코딩 불일치: %+v", acts[1])
+	}
+
+	// JSON 하위 호환 검증: 기본값이 false/빈 문자열인 필드는 omitempty로 생략되어야 한다.
+	rawJSON, err := json.Marshal(RemoteToolActivity{ID: "x", Name: "view_file"})
+	if err != nil {
+		t.Fatalf("JSON 직렬화 실패: %v", err)
+	}
+	s := string(rawJSON)
+	if strings.Contains(s, "policy_blocked") || strings.Contains(s, "namespace") || strings.Contains(s, "tool_name") {
+		t.Fatalf("빈 필드가 omitempty로 생략되어야 함: %s", s)
 	}
 }

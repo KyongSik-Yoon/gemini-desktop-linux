@@ -1,4 +1,4 @@
-use crate::i18n::{LanguagePref, pick, t};
+use crate::i18n::{LanguagePref, Locale, pick, t};
 use crate::icons::Icon;
 use crate::ipc::{ConversationSummary, RegisteredDevice};
 use crate::markdown_view;
@@ -608,7 +608,7 @@ impl App {
                     text(&self.profile.email).size(12.5).color(text_secondary),
                     text(format!(
                         "{}: {} ({})",
-                        pick(loc, "테마", "Theme"),
+                        t(loc, "테마"),
                         self.palette.display_name(loc),
                         self.theme_mode.label_for(loc)
                     ))
@@ -671,7 +671,7 @@ impl App {
                     .color(if active { accent } else { text_primary }),
             )
             .on_press(Message::SetLanguagePref(pref))
-            .padding([5, 11])
+            .padding([5, 9])
             .style(move |_, status| {
                 let hovered = matches!(status, button::Status::Hovered);
                 button::Style {
@@ -773,12 +773,9 @@ impl App {
                         .font(font_medium())
                         .color(text_strong),
                     space::horizontal(),
-                    row![
-                        lang_seg(LanguagePref::System),
-                        lang_seg(LanguagePref::Ko),
-                        lang_seg(LanguagePref::En),
-                    ]
-                    .spacing(5),
+                    LanguagePref::ALL
+                        .into_iter()
+                        .fold(row![].spacing(4), |r, pref| r.push(lang_seg(pref))),
                 ]
                 .align_y(Alignment::Center),
                 row![
@@ -838,7 +835,7 @@ impl App {
                     .align_y(Alignment::Center)
                     .width(Fill),
                     button(
-                        text(pick(loc, "열기", "Open"))
+                        text(pick(loc, "열기", "Open", "開く", "打开"))
                             .size(12)
                             .font(font_medium())
                             .color(accent),
@@ -948,15 +945,26 @@ impl App {
                             },
                             ..container::Style::default()
                         });
-                    let bucket_label: &str = if loc.is_en() {
-                        match b.label.trim() {
+                    let bucket_label: &str = match loc {
+                        Locale::Ko => b.label.as_str(),
+                        Locale::En => match b.label.trim() {
                             "주간 한도" => "Weekly limit",
                             "현재 사용량" => "Current usage",
                             "사용량 한도" => "Usage limit",
                             other => other,
-                        }
-                    } else {
-                        b.label.as_str()
+                        },
+                        Locale::Ja => match b.label.trim() {
+                            "주간 한도" => "週間上限",
+                            "현재 사용량" => "現在の使用量",
+                            "사용량 한도" => "使用量上限",
+                            other => other,
+                        },
+                        Locale::Zh => match b.label.trim() {
+                            "주간 한도" => "每周限额",
+                            "현재 사용량" => "当前使用量",
+                            "사용량 한도" => "使用限额",
+                            other => other,
+                        },
                     };
                     usage_col = usage_col.push(
                         column![
@@ -966,10 +974,11 @@ impl App {
                                     .font(font_medium())
                                     .color(text_primary),
                                 space::horizontal(),
-                                text(if loc.is_en() {
-                                    format!("{pct}% used")
-                                } else {
-                                    format!("{pct}% 사용")
+                                text(match loc {
+                                    Locale::Ko => format!("{pct}% 사용"),
+                                    Locale::En => format!("{pct}% used"),
+                                    Locale::Ja => format!("{pct}% 使用"),
+                                    Locale::Zh => format!("已使用 {pct}%"),
                                 })
                                     .size(11.5)
                                     .color(text_secondary),
@@ -1162,10 +1171,11 @@ impl App {
         let (badge_dot, badge_text) = if !rs.current_tool.is_empty() {
             (
                 accent,
-                if loc.is_en() {
-                    format!("Running: {}", rs.current_tool)
-                } else {
-                    format!("실행 중: {}", rs.current_tool)
+                match loc {
+                    Locale::Ko => format!("실행 중: {}", rs.current_tool),
+                    Locale::En => format!("Running: {}", rs.current_tool),
+                    Locale::Ja => format!("実行中: {}", rs.current_tool),
+                    Locale::Zh => format!("运行中: {}", rs.current_tool),
                 },
             )
         } else if rs.remote_enabled && rs.punctual_connected {
@@ -1272,19 +1282,8 @@ impl App {
             }
         });
 
-        let remote_summary = if loc.is_en() {
-            format!(
-                "{} tools · {} active sessions · Punctual {}",
-                rs.tool_count,
-                rs.active_sessions.len(),
-                if rs.punctual_connected {
-                    "connected"
-                } else {
-                    "disconnected"
-                }
-            )
-        } else {
-            format!(
+        let remote_summary = match loc {
+            Locale::Ko => format!(
                 "등록 도구 {}개 · 활성 세션 {}개 · Punctual {}",
                 rs.tool_count,
                 rs.active_sessions.len(),
@@ -1293,7 +1292,37 @@ impl App {
                 } else {
                     "미연결"
                 }
-            )
+            ),
+            Locale::En => format!(
+                "{} tools · {} active sessions · Punctual {}",
+                rs.tool_count,
+                rs.active_sessions.len(),
+                if rs.punctual_connected {
+                    "connected"
+                } else {
+                    "disconnected"
+                }
+            ),
+            Locale::Ja => format!(
+                "登録ツール {}件 · アクティブセッション {}件 · Punctual {}",
+                rs.tool_count,
+                rs.active_sessions.len(),
+                if rs.punctual_connected {
+                    "接続済み"
+                } else {
+                    "未接続"
+                }
+            ),
+            Locale::Zh => format!(
+                "已注册工具 {} 个 · 活跃会话 {} 个 · Punctual {}",
+                rs.tool_count,
+                rs.active_sessions.len(),
+                if rs.punctual_connected {
+                    "已连接"
+                } else {
+                    "未连接"
+                }
+            ),
         };
 
         let mut local_col = column![
@@ -1662,10 +1691,11 @@ impl App {
                             .font(font_medium())
                             .color(text_strong),
                         text(if d.remote_enabled {
-                            if loc.is_en() {
-                                format!("Remote active · {} tools", d.tool_count)
-                            } else {
-                                format!("원격 활성 · 도구 {}개", d.tool_count)
+                            match loc {
+                                Locale::Ko => format!("원격 활성 · 도구 {}개", d.tool_count),
+                                Locale::En => format!("Remote active · {} tools", d.tool_count),
+                                Locale::Ja => format!("リモート有効 · ツール {}件", d.tool_count),
+                                Locale::Zh => format!("远程已启用 · {} 个工具", d.tool_count),
                             }
                         } else {
                             t(loc, "대기").into()

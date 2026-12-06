@@ -1,6 +1,6 @@
 # gemini-desktop-linux
 
-[English](./README.md) · **[프로젝트 홈페이지 (gemini-desktop.ksyoon.com)](https://gemini-desktop.ksyoon.com/)**
+[English](./README.md) · [日本語](./README.ja.md) · [简体中文](./README.zh.md) · **[프로젝트 홈페이지 (gemini-desktop.ksyoon.com)](https://gemini-desktop.ksyoon.com/)**
 
 Ubuntu, Arch, Fedora, Wayland/Hyprland, X11 환경에서 동작하는 비공식 **Linux 네이티브 Gemini 데스크톱 앱(`gemini-ui`, Rust + `iced 0.14`)**과 **원격 PC 실행 데몬·CLI(`gemini-remote`, Go)**입니다.
 
@@ -32,7 +32,7 @@ Ubuntu, Arch, Fedora, Wayland/Hyprland, X11 환경에서 동작하는 비공식 
   - **채팅 & 태스크**: 증분 SSE 마크다운 스트리밍(GFM 표, 코드 구문 강조, 일반 URL/인용 링크 구분, Canvas 문서·HTML 미리보기), 사고 과정 접기/펼치기, 채팅/태스크 전환 및 원격 PC 지정 실행, 임시 채팅, 모델 및 사고 수준(`낮음`/`보통`/`높음`) 선택, `+` 도구 팝오버, `@` 커넥터·MCP 멘션
   - **워크스페이스 페이지**: 라이브러리(중복 제거된 Canvas 문서·생성 이미지 썸네일), 이미지 스튜디오, 예약된 작업(서버·로컬·추천 예약 및 데스크톱 알림), 학생 학습 도우미, 노트북(상단 편집 패널·소스 채팅 연결), Gems 허브, 동영상 스튜디오, 맞춤설정
   - **검색 · 탐색 · 단축키**: 대화 제목·본문 통합 검색(`Ctrl+K`) 및 해당 턴 위치 점프, 이전 대화 페이지네이션, 새 채팅(`Ctrl+N`), 사이드바 토글(`Ctrl+B`), 설정(`Ctrl+,` 또는 프로필 클릭)
-  - **테마 & 다국어**: 시스템·Omarchy 라이트/다크 테마 자동 추종 및 수동 전환, **한국어 / English 다국어 지원** (시스템 로케일 자동 감지 + 설정 모달에서 즉시 전환)
+  - **테마 & 다국어**: 시스템·Omarchy 라이트/다크 테마 자동 추종 및 수동 전환, **한국어 / English / 日本語 / 中文 다국어 지원** (시스템 로케일 자동 감지 + 설정에서 즉시 전환)
   - **성능 최적화**: 유휴 리드로우 0, `O(delta)` 증분 마크다운 파싱, 지연 로드 썸네일, 필터링된 전역 이벤트 구독
 - **원격 데스크톱 데몬 & CLI (`gemini-remote`, Go 1.27+)**
   - 기기 등록, 온라인 상태 보고, 양방향 스트리밍 원격 도구 실행 및 멀티턴 세션 자동 갱신, 데스크톱 알림(`notify-send`), Google Drive 첨부 지원, 로컬 Unix 소켓 IPC(`0600` 권한)
@@ -50,7 +50,7 @@ Ubuntu, Arch, Fedora, Wayland/Hyprland, X11 환경에서 동작하는 비공식 
   - 화면 캡처: Wayland `slurp` + `grim`, X11 `import` 또는 `scrot`
   - 음성 녹음: `pw-record` (PipeWire) 또는 `arecord` (ALSA)
   - 데스크톱 알림: `notify-send` (`libnotify`)
-  - 한글 렌더링: `Noto Sans CJK KR` (또는 시스템 CJK 폰트)
+  - 한·일·중 문자 렌더링: `Noto Sans CJK` (`KR` / `JP` / `SC` 또는 시스템 CJK 폰트)
 
 ## 설치 및 실행
 

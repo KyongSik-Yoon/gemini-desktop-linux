@@ -48,12 +48,14 @@ type Daemon struct {
 	activeSessions map[string]*sessionEntry
 	lastHintProbe  map[string]time.Time
 
-	statusMu        sync.RWMutex
-	currentTool     string
-	currentToolArgs string
-	lastSyncUnix    int64
-	recentEvents    []robin.ToolExecEvent
-	subscribers     map[chan robin.ToolExecEvent]struct{}
+	statusMu             sync.RWMutex
+	currentTool          string
+	currentToolArgs      string
+	lastSyncUnix         int64
+	recentEvents         []robin.ToolExecEvent
+	subscribers          map[chan robin.ToolExecEvent]struct{}
+	observedSessions     map[string]*observedSession
+	observedSessionOrder []string
 }
 
 type sessionEntry struct {
@@ -66,6 +68,7 @@ type sessionEntry struct {
 	idleSince          time.Time
 	hadToolCall        bool
 	inToolCall         bool
+	turnActive         bool
 	activitySeq        uint64
 	hintWatchdogActive bool
 	hintWatchdogTimer  *time.Timer
@@ -347,6 +350,7 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 			entry.activitySeq++
 			entry.hadToolCall = true
 			entry.inToolCall = true
+			entry.turnActive = true
 			entry.isIdle = false
 			entry.idleSince = time.Time{}
 			entry.stopHintWatchdogLocked()
@@ -361,6 +365,7 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 			d.sessionMu.Lock()
 			entry.isIdle = idle
 			if idle {
+				entry.turnActive = false
 				entry.idleSince = time.Now()
 			} else {
 				entry.idleSince = time.Time{}

@@ -1,3 +1,4 @@
+use crate::i18n::{Locale, t};
 use iced::futures::StreamExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -105,27 +106,27 @@ async fn open_portal_file_chooser(cfg: PortalChooserConfig<'_>) -> Result<Vec<Pa
 }
 
 /// XDG Desktop Portal(`org.freedesktop.portal.FileChooser`)을 통해 네이티브 파일 선택기를 연다.
-pub async fn pick_files() -> Result<Vec<PathBuf>, String> {
+pub async fn pick_files(locale: Locale) -> Result<Vec<PathBuf>, String> {
     open_portal_file_chooser(PortalChooserConfig {
         token_prefix: "gemini_ui",
-        title: "첨부할 파일 선택",
-        accept_label: "첨부",
+        title: t(locale, "첨부할 파일 선택"),
+        accept_label: t(locale, "첨부"),
         directory: false,
         multiple: true,
-        kind_label: "파일 선택기",
+        kind_label: t(locale, "파일 선택기"),
     })
     .await
 }
 
 /// XDG Desktop Portal을 통해 원격 제어 허용 폴더를 하나 선택한다.
-pub async fn pick_folder() -> Result<Option<PathBuf>, String> {
+pub async fn pick_folder(locale: Locale) -> Result<Option<PathBuf>, String> {
     let paths = open_portal_file_chooser(PortalChooserConfig {
         token_prefix: "gemini_ui_dir",
-        title: "원격 제어에 허용할 폴더 선택",
-        accept_label: "허용",
+        title: t(locale, "원격 제어에 허용할 폴더 선택"),
+        accept_label: t(locale, "허용"),
         directory: true,
         multiple: false,
-        kind_label: "폴더 선택기",
+        kind_label: t(locale, "폴더 선택기"),
     })
     .await?;
     Ok(paths.into_iter().next())

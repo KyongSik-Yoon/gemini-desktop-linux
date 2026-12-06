@@ -333,6 +333,19 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	if s.remoteCtrl != nil {
+		if running := s.remoteCtrl.RemoteStatus().RunningSessions; len(running) > 0 {
+			runningSet := make(map[string]struct{}, len(running))
+			for _, id := range running {
+				runningSet[id] = struct{}{}
+			}
+			for i := range res.Conversations {
+				if _, ok := runningSet[res.Conversations[i].ConversationID]; ok {
+					res.Conversations[i].InProgress = true
+				}
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -834,6 +847,15 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
+	if s.remoteCtrl != nil {
+		for i := range res.Turns {
+			// 아직 실행 중인 턴의 대기 중 호출을 오탐하지 않도록 완료된 턴만 주석 처리한다.
+			if res.Turns[i].CompletenessState == proto.CompletenessPartial {
+				continue
+			}
+			s.remoteCtrl.AnnotateToolActivities(convID, res.Turns[i].ToolActivities)
+		}
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1159,6 +1181,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		s.store.AddLibraryEntries(entries)
+	}
+	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 {
+		targetConvID := strings.TrimSpace(final.ConversationID)
+		if targetConvID == "" {
+			targetConvID = strings.TrimSpace(params.ConversationID)
+		}
+		s.remoteCtrl.AnnotateToolActivities(targetConvID, final.ToolActivities)
 	}
 	_ = writeSSE("done", final)
 }

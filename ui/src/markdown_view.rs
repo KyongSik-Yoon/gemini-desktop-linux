@@ -2233,11 +2233,13 @@ impl<'p> GeminiMarkdownViewer<'p> {
             .into()
         } else {
             let retry_key = cache_key.clone();
-            let unloaded_msg = if loc.is_en() {
-                "Image not cached"
-            } else {
-                "캐시에서 비워진 이미지"
-            };
+            let unloaded_msg = crate::i18n::pick(
+                loc,
+                "캐시에서 비워진 이미지",
+                "Image not cached",
+                "キャッシュされていない画像",
+                "图片未缓存",
+            );
             container(
                 column![
                     row![
@@ -2402,18 +2404,20 @@ impl<'p> GeminiMarkdownViewer<'p> {
             ""
         };
         let meta_sub = if !lang_label.is_empty() && line_count > 0 {
-            if loc.is_en() {
-                format!("Canvas · {} · {} lines", lang_label, line_count)
-            } else {
-                format!("Canvas · {} · {}줄", lang_label, line_count)
+            match loc {
+                crate::i18n::Locale::Ko => format!("Canvas · {} · {}줄", lang_label, line_count),
+                crate::i18n::Locale::En => format!("Canvas · {} · {} lines", lang_label, line_count),
+                crate::i18n::Locale::Ja => format!("Canvas · {} · {}行", lang_label, line_count),
+                crate::i18n::Locale::Zh => format!("Canvas · {} · {} 行", lang_label, line_count),
             }
         } else if !lang_label.is_empty() {
             format!("Canvas · {}", lang_label)
         } else if line_count > 0 {
-            if loc.is_en() {
-                format!("Canvas · {} lines", line_count)
-            } else {
-                format!("Canvas · {}줄", line_count)
+            match loc {
+                crate::i18n::Locale::Ko => format!("Canvas · {}줄", line_count),
+                crate::i18n::Locale::En => format!("Canvas · {} lines", line_count),
+                crate::i18n::Locale::Ja => format!("Canvas · {}行", line_count),
+                crate::i18n::Locale::Zh => format!("Canvas · {} 行", line_count),
             }
         } else {
             "Canvas".to_string()

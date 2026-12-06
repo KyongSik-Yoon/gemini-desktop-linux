@@ -75,7 +75,7 @@ type UIPreferences struct {
 	SelectedModelID      string              `json:"selected_model_id,omitempty"`
 	ThinkingLevel        int32               `json:"thinking_level"` // 0: 자동, 1: 낮음, 4: 보통, 2: 높음
 	ThemeMode            string              `json:"theme_mode,omitempty"` // system, light, dark
-	Language             string              `json:"language,omitempty"`   // system, ko, en
+	Language             string              `json:"language,omitempty"`   // system, ko, en, ja, zh
 	PersonalIntelligence bool                `json:"personal_intelligence"`
 	CustomInstructions   string              `json:"custom_instructions,omitempty"`
 	CloseToTray          *bool               `json:"close_to_tray,omitempty"`
@@ -204,7 +204,7 @@ func (st *WorkspaceStore) PatchPreferences(patch map[string]any) (UIPreferences,
 	}
 	if v, ok := patch["language"].(string); ok {
 		switch v {
-		case "system", "ko", "en":
+		case "system", "ko", "en", "ja", "zh":
 			st.prefs.Language = v
 		}
 	}

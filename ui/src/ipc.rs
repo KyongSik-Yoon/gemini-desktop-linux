@@ -255,6 +255,8 @@ pub struct RemoteStatusSnapshot {
     #[serde(default)]
     pub active_sessions: Vec<String>,
     #[serde(default)]
+    pub running_sessions: Vec<String>,
+    #[serde(default)]
     pub current_tool: String,
     #[serde(default)]
     pub current_tool_args: String,
@@ -290,6 +292,8 @@ pub struct ConversationSummary {
     pub is_agent_chat: bool,
     #[serde(default)]
     pub has_unread: bool,
+    #[serde(default)]
+    pub in_progress: bool,
     #[serde(default)]
     pub timestamp_unix: i64,
     #[serde(default)]
@@ -765,6 +769,12 @@ pub struct RemoteToolActivity {
     pub summary: String,
     #[serde(default)]
     pub explanation: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub policy_blocked: bool,
 }
 
 #[allow(dead_code)]

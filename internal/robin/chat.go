@@ -240,6 +240,7 @@ func (c *Client) ListAllConversations(ctx context.Context, pageSize int32) (*pro
 				existing.Pinned = existing.Pinned || item.Pinned
 				existing.IsAgentChat = existing.IsAgentChat || item.IsAgentChat
 				existing.HasUnread = existing.HasUnread || item.HasUnread
+				existing.InProgress = existing.InProgress || item.InProgress
 				if item.TimestampUnix > existing.TimestampUnix {
 					existing.TimestampUnix = item.TimestampUnix
 				}
@@ -611,6 +612,15 @@ func mergeToolActivities(dst, incoming []proto.RemoteToolActivity) []proto.Remot
 		updated := false
 		for i := range dst {
 			if (item.ID != "" && dst[i].ID == item.ID) || (item.ID == "" && dst[i].Name == item.Name && dst[i].Action == item.Action) {
+				if item.Namespace == "" {
+					item.Namespace = dst[i].Namespace
+				}
+				if item.ToolName == "" {
+					item.ToolName = dst[i].ToolName
+				}
+				if dst[i].PolicyBlocked {
+					item.PolicyBlocked = true
+				}
 				dst[i] = item
 				updated = true
 				break

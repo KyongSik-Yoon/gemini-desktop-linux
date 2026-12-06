@@ -142,3 +142,126 @@ func TestSetRemoteEnabledConsistencyAndRollback(t *testing.T) {
 		t.Fatal("config.json 저장 실패 시 메모리 RemoteEnabled가 기존 값(true)으로 롤백되어야 함")
 	}
 }
+
+func TestAnnotateToolActivitiesAndFalsePositivePrevention(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-OBS", DeviceName: "LinuxBox"}
+	d := &Daemon{
+		cfg:            cfg,
+		activeSessions: make(map[string]*sessionEntry),
+		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+	}
+
+	// 1) 관찰하지 않은 세션(과거 대화/다른 기기)은 오탐하지 않아야 한다.
+	pastActs := []proto.RemoteToolActivity{
+		{ID: "call_old_1", Name: "write_to_file", Namespace: "client", ToolName: "write_to_file"},
+	}
+	d.AnnotateToolActivities("c_past", pastActs)
+	if pastActs[0].PolicyBlocked {
+		t.Fatal("관찰하지 않은 과거 세션에서 PolicyBlocked가 오탐됨")
+	}
+
+	// 2) status_changed(conversations_updated)만 수신한 세션도 관찰 세션으로 간주하면 안 된다.
+	d.notifyConversationUpdated("c_other_dev")
+	otherActs := []proto.RemoteToolActivity{
+		{ID: "call_other_1", Name: "run_command", Namespace: "client", ToolName: "run_command"},
+	}
+	d.AnnotateToolActivities("c_other_dev", otherActs)
+	if otherActs[0].PolicyBlocked {
+		t.Fatal("status_changed만 수신한 다른 기기 세션에서 PolicyBlocked가 오탐됨")
+	}
+
+	// 3) 실제 ExecuteRemoteTools 연결 및 도구 호출을 관찰한 세션:
+	//    수신된 call_id는 통과, 미수신 client:* 호출만 PolicyBlocked=true 마킹.
+	d.recordToolEvent(robin.ToolExecEvent{
+		SessionID: "c_live",
+		ToolName:  "remote_session",
+		Phase:     "session_connected",
+	})
+	d.recordToolEvent(robin.ToolExecEvent{
+		SessionID: "c_live",
+		CallID:    "call_ok",
+		ToolName:  "view_file",
+		Phase:     "started",
+	})
+
+	acts := []proto.RemoteToolActivity{
+		{ID: "call_ok", Name: "view_file", Namespace: "client", ToolName: "view_file"},
+		{ID: "call_blocked", Name: "write_to_file", Namespace: "client", ToolName: "write_to_file"},
+		{ID: "call_search", Name: "Google Search", Namespace: "google", ToolName: "search"},
+		{ID: "", Name: "run_command", Namespace: "client", ToolName: "run_command"},
+	}
+	d.AnnotateToolActivities("c_live", acts)
+	if acts[0].PolicyBlocked {
+		t.Fatal("실제 수신된 call_ok는 차단으로 표시되면 안 됨")
+	}
+	if !acts[1].PolicyBlocked {
+		t.Fatal("관찰 세션에서 미수신된 client:* call_blocked는 PolicyBlocked=true여야 함")
+	}
+	if acts[2].PolicyBlocked {
+		t.Fatal("비-client 네임스페이스 도구(Google Search)는 차단으로 표시되면 안 됨")
+	}
+	if acts[3].PolicyBlocked {
+		t.Fatal("ID가 비어 있는 항목은 오탐 방지를 위해 차단으로 표시되면 안 됨")
+	}
+
+	// 4) 메모리 상한(세션 수 / 세션당 call_id 수) bounded 유지 검증
+	for i := 0; i < maxObservedSessions+10; i++ {
+		d.recordToolEvent(robin.ToolExecEvent{
+			SessionID: "c_bound_" + string(rune('A'+i%26)) + "_" + time.Duration(i).String(),
+			Phase:     "session_connected",
+		})
+	}
+	d.statusMu.RLock()
+	sessCount := len(d.observedSessions)
+	d.statusMu.RUnlock()
+	if sessCount > maxObservedSessions {
+		t.Fatalf("관찰 세션 수 상한 초과: got=%d max=%d", sessCount, maxObservedSessions)
+	}
+
+	for i := 0; i < maxObservedCallIDsPerSession+20; i++ {
+		d.recordToolEvent(robin.ToolExecEvent{
+			SessionID: "c_call_bound",
+			CallID:    "cid_" + time.Duration(i).String(),
+			Phase:     "started",
+		})
+	}
+	d.statusMu.RLock()
+	callCount := len(d.observedSessions["c_call_bound"].callIDs)
+	d.statusMu.RUnlock()
+	if callCount > maxObservedCallIDsPerSession {
+		t.Fatalf("세션당 call_id 수 상한 초과: got=%d max=%d", callCount, maxObservedCallIDsPerSession)
+	}
+}
+
+func TestRemoteStatusRunningSessionsExcludesIdleStreams(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-RUN", DeviceName: "LinuxBox"}
+	d := &Daemon{
+		cfg: cfg,
+		activeSessions: map[string]*sessionEntry{
+			"c_dummy_idle":    {id: 1, isIdle: true, hadToolCall: true, turnActive: false},
+			"c_dummy_probing": {id: 2, isIdle: false, hadToolCall: false, inToolCall: false, turnActive: false},
+			"c_dummy_running": {id: 3, isIdle: false, hadToolCall: true, inToolCall: false, turnActive: true},
+			"c_dummy_tool":    {id: 4, isIdle: false, hadToolCall: true, inToolCall: true, turnActive: true},
+		},
+		subscribers: make(map[chan robin.ToolExecEvent]struct{}),
+	}
+
+	snap := d.RemoteStatus()
+	if len(snap.ActiveSessions) != 4 {
+		t.Fatalf("ActiveSessions 4건 기대, got=%v", snap.ActiveSessions)
+	}
+	if len(snap.RunningSessions) != 2 || snap.RunningSessions[0] != "c_dummy_running" || snap.RunningSessions[1] != "c_dummy_tool" {
+		t.Fatalf("유휴/프로브 세션은 제외되고 실행 중 2건만 포함되어야 함: got=%v", snap.RunningSessions)
+	}
+
+	// turn_completed 수신 시 즉시 RunningSessions에서 해제되어야 한다.
+	d.recordToolEvent(robin.ToolExecEvent{
+		SessionID: "c_dummy_running",
+		ToolName:  "remote_session",
+		Phase:     "turn_completed",
+	})
+	snapAfter := d.RemoteStatus()
+	if len(snapAfter.RunningSessions) != 1 || snapAfter.RunningSessions[0] != "c_dummy_tool" {
+		t.Fatalf("turn_completed 후 c_dummy_running이 해제되어야 함: got=%v", snapAfter.RunningSessions)
+	}
+}

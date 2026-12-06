@@ -11,6 +11,7 @@ use crate::{
 };
 use iced::widget::{
     button, canvas, column, container, image, row, scrollable, space, stack, text, text_editor,
+    tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Fill, Length, Padding, Shadow,
@@ -27,6 +28,7 @@ impl App {
         let text_primary = pal.text_primary;
         let text_strong = pal.text_strong;
         let text_secondary = pal.text_secondary;
+        let text_muted = pal.text_muted;
         let accent = pal.accent;
         let accent_soft = pal.accent_soft;
         let warning = pal.warning;
@@ -56,15 +58,47 @@ impl App {
                 );
         }
 
-        // 원본과 동일한 극도로 미니멀한 메인 상단 바:
-        // 기존 대화방에서는 우측 상단에 `⋮` 대화 옵션 메뉴만, 홈·섹션에서는 임시 채팅 아이콘을 배치한다.
+        // 기존 대화방에서는 우측 상단에 새로고침 아이콘 + `⋮` 대화 옵션 메뉴를,
+        // 홈·섹션에서는 임시 채팅 아이콘을 배치한다.
         let in_active_conv = self.active_section == ActiveSection::Chat
             && self.active_conv_id.is_some()
             && !self.messages.is_empty();
 
         let right_top_btn: Element<'_, Message> = if in_active_conv {
+            let can_refresh =
+                !self.is_streaming && !self.refreshing_conversation && !self.loading_history;
+            let refresh_fg = if can_refresh {
+                text_secondary
+            } else {
+                text_muted
+            };
+            let refresh_tip = if self.refreshing_conversation {
+                t(loc, "새로고침 중...")
+            } else {
+                t(loc, "대화 새로고침 (Ctrl+R)")
+            };
+            let refresh_btn = tooltip(
+                button(container(Icon::Refresh.view(17.5, refresh_fg)).center(Fill))
+                    .on_press_maybe(can_refresh.then_some(Message::RefreshActiveConversation))
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0))
+                    .style(move |_, status| ghost_btn_style(status, bg_hover, refresh_fg, 18.0)),
+                container(text(refresh_tip).size(11.5).color(text_primary))
+                    .padding([5, 9])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg_composer)),
+                        border: Border {
+                            radius: 8.0.into(),
+                            width: 1.0,
+                            color: border_subtle,
+                        },
+                        ..container::Style::default()
+                    }),
+                tooltip::Position::Bottom,
+            );
+
             let menu_open = self.header_conv_menu_open;
-            button(container(Icon::MoreVert.view(19.0, text_primary)).center(Fill))
+            let more_btn = button(container(Icon::MoreVert.view(19.0, text_primary)).center(Fill))
                 .on_press(Message::ToggleHeaderConvMenu)
                 .width(Length::Fixed(36.0))
                 .height(Length::Fixed(36.0))
@@ -82,7 +116,11 @@ impl App {
                     } else {
                         ghost_btn_style(status, bg_hover, text_primary, 18.0)
                     }
-                })
+                });
+
+            row![refresh_btn, more_btn]
+                .spacing(4)
+                .align_y(Alignment::Center)
                 .into()
         } else {
             let temp_active = self.temporary_chat;
@@ -880,10 +918,12 @@ impl App {
             let rec_btn = button(
                 row![
                     Icon::MicOff.view(13.0, Color::WHITE),
-                    text(if loc.is_en() {
-                        format!("{}s", self.recording_seconds)
-                    } else {
-                        format!("{}초", self.recording_seconds)
+                    text(match loc {
+                        crate::i18n::Locale::Ko => format!("{}초", self.recording_seconds),
+                        crate::i18n::Locale::En => format!("{}s", self.recording_seconds),
+                        crate::i18n::Locale::Ja | crate::i18n::Locale::Zh => {
+                            format!("{}秒", self.recording_seconds)
+                        }
                     })
                     .size(12)
                     .font(font_medium())
@@ -1411,17 +1451,47 @@ impl App {
                     && (is_streaming_here || !is_passive_web_search_status(&msg.status_text));
                 let has_tools = live_tool_running || !visible_tools.is_empty() || show_status_text;
                 if has_tools {
+                    let blocked_count = visible_tools.iter().filter(|a| a.policy_blocked).count();
+                    let has_policy_blocked = blocked_count > 0;
+                    let warn_bg = Color::from_rgba(warning.r, warning.g, warning.b, 0.14);
+                    let warn_border = Color::from_rgba(warning.r, warning.g, warning.b, 0.42);
                     let show_tools_expanded = live_tool_running || msg.tools_expanded;
                     let summary_label: String = if !visible_tools.is_empty() {
-                        if loc.is_en() {
-                            let n = visible_tools.len();
-                            if n == 1 {
-                                "Used 1 tool".into()
-                            } else {
-                                format!("Used {n} tools")
+                        let n = visible_tools.len();
+                        match loc {
+                            crate::i18n::Locale::Ko => {
+                                if has_policy_blocked {
+                                    format!("도구 {n}건 · 정책 차단 {blocked_count}건")
+                                } else {
+                                    format!("도구 {n}건 사용")
+                                }
                             }
-                        } else {
-                            format!("도구 {}건 사용", visible_tools.len())
+                            crate::i18n::Locale::En => {
+                                if has_policy_blocked {
+                                    format!(
+                                        "Used {n} {} · {blocked_count} policy blocked",
+                                        if n == 1 { "tool" } else { "tools" }
+                                    )
+                                } else if n == 1 {
+                                    "Used 1 tool".into()
+                                } else {
+                                    format!("Used {n} tools")
+                                }
+                            }
+                            crate::i18n::Locale::Ja => {
+                                if has_policy_blocked {
+                                    format!("ツール {n}件 · ポリシーブロック {blocked_count}件")
+                                } else {
+                                    format!("ツール {n}件を使用")
+                                }
+                            }
+                            crate::i18n::Locale::Zh => {
+                                if has_policy_blocked {
+                                    format!("使用 {n} 个工具 · 策略拦截 {blocked_count} 个")
+                                } else {
+                                    format!("已使用 {n} 个工具")
+                                }
+                            }
                         }
                     } else if show_status_text {
                         truncate_single_line(msg.status_text.trim(), 52)
@@ -1430,48 +1500,98 @@ impl App {
                     };
 
                     if !show_tools_expanded {
-                        let toggle_row = button(
-                            row![
-                                Icon::Check.view(13.0, success),
-                                text(summary_label)
-                                    .size(12.0)
-                                    .font(font_medium())
-                                    .color(text_secondary),
-                                Icon::ChevronDown.view(13.5, text_muted),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        )
-                        .on_press(Message::ToggleMessageTools(idx))
-                        .padding([5, 11])
-                        .style(move |_, status| {
-                            let hovered = matches!(status, button::Status::Hovered);
-                            button::Style {
-                                background: Some(Background::Color(if hovered {
-                                    bg_hover
+                        let mut toggle_inner = row![
+                            if has_policy_blocked {
+                                Icon::Flag.view(13.0, warning)
+                            } else {
+                                Icon::Check.view(13.0, success)
+                            },
+                            text(summary_label)
+                                .size(12.0)
+                                .font(font_medium())
+                                .color(if has_policy_blocked {
+                                    warning
                                 } else {
-                                    bg_thought
-                                })),
-                                text_color: text_secondary,
-                                border: Border {
-                                    radius: 11.0.into(),
-                                    width: 1.0,
-                                    color: border_subtle,
-                                },
-                                ..button::Style::default()
-                            }
-                        });
+                                    text_secondary
+                                }),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center);
+                        if has_policy_blocked {
+                            toggle_inner = toggle_inner.push(
+                                container(
+                                    text(t(loc, "서버 정책으로 차단됨 · PC 미도착"))
+                                        .size(11.0)
+                                        .font(font_medium())
+                                        .color(warning),
+                                )
+                                .padding([2, 7])
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(warn_bg)),
+                                    border: Border {
+                                        radius: 8.0.into(),
+                                        width: 1.0,
+                                        color: warn_border,
+                                    },
+                                    ..container::Style::default()
+                                }),
+                            );
+                        }
+                        toggle_inner = toggle_inner.push(Icon::ChevronDown.view(13.5, text_muted));
+                        let toggle_row = button(toggle_inner)
+                            .on_press(Message::ToggleMessageTools(idx))
+                            .padding([5, 11])
+                            .style(move |_, status| {
+                                let hovered = matches!(status, button::Status::Hovered);
+                                button::Style {
+                                    background: Some(Background::Color(if hovered {
+                                        bg_hover
+                                    } else {
+                                        bg_thought
+                                    })),
+                                    text_color: text_secondary,
+                                    border: Border {
+                                        radius: 11.0.into(),
+                                        width: 1.0,
+                                        color: if has_policy_blocked {
+                                            warn_border
+                                        } else {
+                                            border_subtle
+                                        },
+                                    },
+                                    ..button::Style::default()
+                                }
+                            });
                         content = content.push(toggle_row);
+                        if has_policy_blocked {
+                            content = content.push(
+                                text(t(
+                                    loc,
+                                    "스크린샷 원문을 제외하거나 대상 파일 경로·내용을 명시해 다시 시도해 보세요.",
+                                ))
+                                .size(11.5)
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                            );
+                        }
                     } else {
                         let mut activity_col = column![].spacing(6).width(Fill);
                         if !live_tool_running {
                             let collapse_btn = button(
                                 row![
-                                    Icon::Check.view(13.0, success),
+                                    if has_policy_blocked {
+                                        Icon::Flag.view(13.0, warning)
+                                    } else {
+                                        Icon::Check.view(13.0, success)
+                                    },
                                     text(summary_label)
                                         .size(12.0)
                                         .font(font_medium())
-                                        .color(text_secondary),
+                                        .color(if has_policy_blocked {
+                                            warning
+                                        } else {
+                                            text_secondary
+                                        }),
                                     space::horizontal(),
                                     text(t(loc, "도구 활동 숨기기")).size(11.5).color(text_muted),
                                     Icon::ChevronUp.view(13.5, text_muted),
@@ -1510,16 +1630,23 @@ impl App {
                                             },
                                             ..container::Style::default()
                                         }),
-                                    text(if loc.is_en() {
-                                        format!(
-                                            "Running: {}{}",
-                                            self.remote_status.current_tool, args_part
-                                        )
-                                    } else {
-                                        format!(
+                                    text(match loc {
+                                        crate::i18n::Locale::Ko => format!(
                                             "실행 중: {}{}",
                                             self.remote_status.current_tool, args_part
-                                        )
+                                        ),
+                                        crate::i18n::Locale::En => format!(
+                                            "Running: {}{}",
+                                            self.remote_status.current_tool, args_part
+                                        ),
+                                        crate::i18n::Locale::Ja => format!(
+                                            "実行中: {}{}",
+                                            self.remote_status.current_tool, args_part
+                                        ),
+                                        crate::i18n::Locale::Zh => format!(
+                                            "运行中: {}{}",
+                                            self.remote_status.current_tool, args_part
+                                        ),
                                     })
                                     .size(12.5)
                                     .font(font_medium())
@@ -1532,6 +1659,8 @@ impl App {
                         for act in &visible_tools {
                             let title = if !act.name.is_empty() {
                                 act.name.as_str()
+                            } else if !act.tool_name.is_empty() {
+                                act.tool_name.as_str()
                             } else {
                                 t(loc, "원격 도구 실행")
                             };
@@ -1543,14 +1672,42 @@ impl App {
                                 act.action.as_str()
                             };
                             let mut act_row = row![
-                                Icon::Check.view(13.0, success),
+                                if act.policy_blocked {
+                                    Icon::Flag.view(13.0, warning)
+                                } else {
+                                    Icon::Check.view(13.0, success)
+                                },
                                 text(title)
                                     .size(12.5)
                                     .font(font_medium())
-                                    .color(text_primary),
+                                    .color(if act.policy_blocked {
+                                        warning
+                                    } else {
+                                        text_primary
+                                    }),
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center);
+                            if act.policy_blocked {
+                                act_row = act_row.push(
+                                    container(
+                                        text(t(loc, "서버 정책으로 차단됨 · PC 미도착"))
+                                            .size(11.0)
+                                            .font(font_medium())
+                                            .color(warning),
+                                    )
+                                    .padding([2, 7])
+                                    .style(move |_| container::Style {
+                                        background: Some(Background::Color(warn_bg)),
+                                        border: Border {
+                                            radius: 8.0.into(),
+                                            width: 1.0,
+                                            color: warn_border,
+                                        },
+                                        ..container::Style::default()
+                                    }),
+                                );
+                            }
                             if !detail.is_empty() {
                                 act_row = act_row.push(
                                     text(truncate_single_line(detail, 58))
@@ -1559,6 +1716,17 @@ impl App {
                                 );
                             }
                             activity_col = activity_col.push(act_row);
+                        }
+                        if has_policy_blocked {
+                            activity_col = activity_col.push(
+                                text(t(
+                                    loc,
+                                    "스크린샷 원문을 제외하거나 대상 파일 경로·내용을 명시해 다시 시도해 보세요.",
+                                ))
+                                .size(11.5)
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                            );
                         }
                         if show_status_text {
                             activity_col = activity_col.push(
@@ -1576,7 +1744,11 @@ impl App {
                                 border: Border {
                                     radius: 12.0.into(),
                                     width: 1.0,
-                                    color: border_subtle,
+                                    color: if has_policy_blocked {
+                                        warn_border
+                                    } else {
+                                        border_subtle
+                                    },
                                 },
                                 ..container::Style::default()
                             });
@@ -1952,7 +2124,8 @@ impl App {
 
 /// 일반 백그라운드 웹 검색(Google Search) 완료 활동 여부 판별.
 fn is_passive_web_search_activity(act: &crate::ipc::RemoteToolActivity) -> bool {
-    act.action.is_empty()
+    !act.policy_blocked
+        && act.action.is_empty()
         && (act.id.eq_ignore_ascii_case("google")
             || act.name.eq_ignore_ascii_case("google search"))
 }

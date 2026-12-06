@@ -116,3 +116,26 @@ func TestCollectBootstrapFilesLimitSymlinkAndUTF8Boundary(t *testing.T) {
 		t.Fatalf("잘린 부트스트랩 파일이 유효한 UTF-8이 아님")
 	}
 }
+
+func TestCollectBootstrapFilesIncludesScreenshotHygieneRule(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	gemDir := filepath.Join(home, ".gemini")
+	if err := os.MkdirAll(gemDir, 0o700); err != nil {
+		t.Fatalf(".gemini 디렉터리 생성 실패: %v", err)
+	}
+	gemMD := filepath.Join(gemDir, "GEMINI.md")
+	if err := os.WriteFile(gemMD, []byte("# User Notes\n"), 0o600); err != nil {
+		t.Fatalf("GEMINI.md 생성 실패: %v", err)
+	}
+
+	cfg := &Config{}
+	files := cfg.CollectBootstrapFiles()
+	content := string(files["~/.gemini/GEMINI.md"])
+	if !strings.Contains(content, "example.com") || !strings.Contains(content, "screenshots") {
+		t.Fatalf("부트스트랩 파일에 스크린샷 픽스처 위생 지침이 누락되었습니다: %q", content)
+	}
+	if len(content) > MaxBootstrapFileSize {
+		t.Fatalf("부트스트랩 파일 크기가 상한(%d)을 초과함: %d", MaxBootstrapFileSize, len(content))
+	}
+}

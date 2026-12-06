@@ -106,6 +106,7 @@ type ConversationSummary struct {
 	Hidden         bool   `json:"hidden,omitempty"`
 	IsAgentChat    bool   `json:"is_agent_chat,omitempty"`
 	HasUnread      bool   `json:"has_unread,omitempty"`
+	InProgress     bool   `json:"in_progress,omitempty"`
 	TimestampUnix  int64  `json:"timestamp_unix"`
 	BotID          string `json:"bot_id,omitempty"`
 	ProjectID      string `json:"project_id,omitempty"`
@@ -1223,11 +1224,19 @@ func EncodeProcessQueryFrames(metadata []byte, p ChatQueryParams) (frame1, frame
 
 // RemoteToolActivity는 에이전트 태스크 실행 중 서버가 보고하는 도구 호출 진행 상태다.
 type RemoteToolActivity struct {
-	ID          string `json:"id,omitempty"`
-	Name        string `json:"name"`
-	Action      string `json:"action,omitempty"`
-	Summary     string `json:"summary,omitempty"`
-	Explanation string `json:"explanation,omitempty"`
+	ID            string `json:"id,omitempty"`
+	Name          string `json:"name"`
+	Action        string `json:"action,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+	Explanation   string `json:"explanation,omitempty"`
+	Namespace     string `json:"namespace,omitempty"`
+	ToolName      string `json:"tool_name,omitempty"`
+	PolicyBlocked bool   `json:"policy_blocked,omitempty"`
+}
+
+// IsClientTool은 이 도구 활동이 로컬 PC 원격 도구(client 네임스페이스)인지 반환한다.
+func (a RemoteToolActivity) IsClientTool() bool {
+	return a.Namespace == "client"
 }
 
 // ChatStreamChunk는 ProcessQuery 스트림에서 디코딩된 단일 응답 이벤트다.
@@ -1392,14 +1401,23 @@ func dedupToolActivities(in []RemoteToolActivity) []RemoteToolActivity {
 	if len(in) <= 1 {
 		return in
 	}
-	seen := make(map[string]struct{}, len(in))
+	seen := make(map[string]int, len(in))
 	out := make([]RemoteToolActivity, 0, len(in))
 	for _, a := range in {
 		key := a.ID + "\x00" + a.Name + "\x00" + a.Action + "\x00" + a.Summary + "\x00" + a.Explanation
-		if _, exists := seen[key]; exists {
+		if idx, exists := seen[key]; exists {
+			if out[idx].Namespace == "" && a.Namespace != "" {
+				out[idx].Namespace = a.Namespace
+			}
+			if out[idx].ToolName == "" && a.ToolName != "" {
+				out[idx].ToolName = a.ToolName
+			}
+			if a.PolicyBlocked {
+				out[idx].PolicyBlocked = true
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(out)
 		out = append(out, a)
 	}
 	return out
@@ -1484,6 +1502,19 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 							act.Action = string(tf.Bytes)
 						case 5:
 							act.Name = strings.TrimSpace(string(tf.Bytes))
+						case 8: // 도구 식별 서브메시지 (1: namespace, 2: raw_tool_name)
+							sub, _ := ParseFields(tf.Bytes)
+							for _, sf := range sub {
+								if sf.WireType != WireBytes {
+									continue
+								}
+								switch sf.Num {
+								case 1:
+									act.Namespace = strings.TrimSpace(string(sf.Bytes))
+								case 2:
+									act.ToolName = strings.TrimSpace(string(sf.Bytes))
+								}
+							}
 						case 9:
 							if act.ID == "" {
 								act.ID = string(tf.Bytes)

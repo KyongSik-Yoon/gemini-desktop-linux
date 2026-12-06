@@ -10,20 +10,35 @@ import (
 	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/localapi"
+	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
 )
 
-const maxRecentToolEvents = 30
+const (
+	maxRecentToolEvents          = 30
+	maxObservedSessions          = 64
+	maxObservedCallIDsPerSession = 256
+)
+
+type observedSession struct {
+	callIDs   map[string]struct{}
+	callOrder []string
+}
 
 // RemoteStatus는 현재 이 PC 원격 제어 데몬의 실시간 상태 스냅샷을 반환한다.
 func (d *Daemon) RemoteStatus() localapi.RemoteStatusSnapshot {
 	d.sessionMu.Lock()
 	sessions := make([]string, 0, len(d.activeSessions))
-	for rk := range d.activeSessions {
+	var runningSessions []string
+	for rk, entry := range d.activeSessions {
 		sessions = append(sessions, rk)
+		if entry != nil && !entry.isIdle && (entry.inToolCall || entry.turnActive) {
+			runningSessions = append(runningSessions, rk)
+		}
 	}
 	d.sessionMu.Unlock()
 	sort.Strings(sessions)
+	sort.Strings(runningSessions)
 
 	d.statusMu.RLock()
 	curTool := d.currentTool
@@ -60,6 +75,7 @@ func (d *Daemon) RemoteStatus() localapi.RemoteStatusSnapshot {
 		RemoteEnabled:     enabled,
 		PunctualConnected: punctualConnected,
 		ActiveSessions:    sessions,
+		RunningSessions:   runningSessions,
 		CurrentTool:       curTool,
 		CurrentToolArgs:   curArgs,
 		ToolCount:         toolCount,
@@ -88,12 +104,97 @@ func (d *Daemon) SubscribeRemoteEvents() (<-chan robin.ToolExecEvent, func()) {
 	return ch, unsub
 }
 
+func (d *Daemon) recordObservedSessionLocked(sessionID, callID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	if d.observedSessions == nil {
+		d.observedSessions = make(map[string]*observedSession)
+	}
+	obs, exists := d.observedSessions[sessionID]
+	if !exists {
+		if len(d.observedSessionOrder) >= maxObservedSessions {
+			evict := d.observedSessionOrder[0]
+			d.observedSessionOrder = d.observedSessionOrder[1:]
+			delete(d.observedSessions, evict)
+		}
+		obs = &observedSession{
+			callIDs: make(map[string]struct{}),
+		}
+		d.observedSessions[sessionID] = obs
+		d.observedSessionOrder = append(d.observedSessionOrder, sessionID)
+	}
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return
+	}
+	if _, seen := obs.callIDs[callID]; seen {
+		return
+	}
+	if len(obs.callOrder) >= maxObservedCallIDsPerSession {
+		evictCall := obs.callOrder[0]
+		obs.callOrder = obs.callOrder[1:]
+		delete(obs.callIDs, evictCall)
+	}
+	obs.callIDs[callID] = struct{}{}
+	obs.callOrder = append(obs.callOrder, callID)
+}
+
+// AnnotateToolActivities는 데몬이 실제로 연결·관찰한 세션에서 PC로 도착하지 않은
+// client:* 도구 호출에 PolicyBlocked = true를 마킹한다.
+// 관찰하지 않은 세션(재시작 이전 과거 대화·다른 기기), 비-client 도구, ID가 비어 있는 항목은 건드리지 않는다.
+func (d *Daemon) AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity) {
+	convID = strings.TrimSpace(convID)
+	if convID == "" || len(acts) == 0 {
+		return
+	}
+	d.statusMu.RLock()
+	obs := d.observedSessions[convID]
+	if obs == nil {
+		d.statusMu.RUnlock()
+		return
+	}
+	for i := range acts {
+		if !acts[i].IsClientTool() || acts[i].ID == "" {
+			continue
+		}
+		if _, received := obs.callIDs[acts[i].ID]; !received {
+			acts[i].PolicyBlocked = true
+		}
+	}
+	d.statusMu.RUnlock()
+}
+
 func (d *Daemon) recordToolEvent(ev robin.ToolExecEvent) {
 	if ev.TimestampUnix == 0 {
 		ev.TimestampUnix = time.Now().Unix()
 	}
 
+	if sid := strings.TrimSpace(ev.SessionID); sid != "" {
+		switch ev.Phase {
+		case "started":
+			d.sessionMu.Lock()
+			if entry := d.activeSessions[sid]; entry != nil {
+				entry.isIdle = false
+				entry.turnActive = true
+			}
+			d.sessionMu.Unlock()
+		case "turn_completed", "session_ended":
+			d.sessionMu.Lock()
+			if entry := d.activeSessions[sid]; entry != nil {
+				entry.turnActive = false
+				entry.inToolCall = false
+			}
+			d.sessionMu.Unlock()
+		}
+	}
+
 	d.statusMu.Lock()
+	switch ev.Phase {
+	case "session_connected", "started", "finished", "error", "turn_completed":
+		d.recordObservedSessionLocked(ev.SessionID, ev.CallID)
+	}
 	switch ev.Phase {
 	case "started":
 		d.currentTool = ev.ToolName

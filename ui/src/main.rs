@@ -14,7 +14,7 @@ mod theme;
 mod tray;
 
 use capture::VoiceRecorder;
-use i18n::{LanguagePref, Locale, t};
+use i18n::{LanguagePref, Locale, pick, t};
 use iced::widget::{
     button, canvas, container, image, markdown, mouse_area, operation, row, space, stack,
     text_editor,
@@ -425,6 +425,11 @@ pub(crate) struct App {
     pub(crate) recording_seconds: u32,
 
     pub(crate) loading_history: bool,
+    pub(crate) refreshing_conversation: bool,
+    last_conv_refresh_at: Option<Instant>,
+    preserve_scroll_on_turns_load: bool,
+    remote_in_progress_convs: HashSet<String>,
+    pub(crate) in_progress_pulse_phase: u8,
     conv_load_seq: u64,
     stream_seq: u64,
     pub(crate) is_streaming: bool,
@@ -665,6 +670,8 @@ pub(crate) enum Message {
     RemoveAttachment(usize),
     SendPrompt,
     RegenerateLast,
+    RefreshActiveConversation,
+    PulseTick,
     StreamReceived(u64, StreamEvent),
     AbortStream,
     AbortFinished(Result<(), String>),
@@ -830,6 +837,11 @@ impl App {
             voice_stopping: false,
             recording_seconds: 0,
             loading_history: false,
+            refreshing_conversation: false,
+            last_conv_refresh_at: None,
+            preserve_scroll_on_turns_load: false,
+            remote_in_progress_convs: HashSet::new(),
+            in_progress_pulse_phase: 0,
             conv_load_seq: 0,
             stream_seq: 0,
             is_streaming: false,
@@ -1026,6 +1038,8 @@ impl App {
         self.chat_scrolled_up = false;
         self.branching_msg_idx = None;
         self.loading_history = false;
+        self.refreshing_conversation = false;
+        self.preserve_scroll_on_turns_load = false;
         self.error_banner = None;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
     }
@@ -1083,10 +1097,15 @@ impl App {
                             matches!(
                                 key,
                                 keyboard::Key::Character(ch)
-                                    if matches!(ch.as_str(), "n" | "N" | "o" | "O" | "b" | "B" | "k" | "K" | "q" | "Q" | ",")
+                                    if matches!(ch.as_str(), "n" | "N" | "o" | "O" | "b" | "B" | "k" | "K" | "q" | "Q" | "r" | "R" | ",")
                             )
                         } else {
-                            matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                            matches!(
+                                key,
+                                keyboard::Key::Named(
+                                    keyboard::key::Named::Escape | keyboard::key::Named::F5
+                                )
+                            )
                         }
                     }
                     _ => false,
@@ -1123,6 +1142,11 @@ impl App {
             subs.push(time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
 
+        // 진행 중인 대화가 1건 이상이고 창이 표시 중일 때만 저빈도(700ms) 펄스 타이머를 구동한다.
+        if self.main_window.is_some() && self.has_any_in_progress_conversation() {
+            subs.push(time::every(Duration::from_millis(700)).map(|_| Message::PulseTick));
+        }
+
         // 창이 표시 중이고 System 테마 모드일 때만 3초 간격 Omarchy 테마 변경을 감시한다.
         // 트레이 숨김 중에는 주기 깨어남을 0으로 유지하고, 창을 다시 열 때 즉시 1회 동기화한다.
         if self.main_window.is_some() && self.theme_mode == ThemeMode::System {
@@ -1138,6 +1162,37 @@ impl App {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), 3));
+    }
+
+    pub(crate) fn is_conv_summary_in_progress(&self, c: &ConversationSummary) -> bool {
+        c.in_progress
+            || (self.is_streaming
+                && self.active_conv_id.as_deref() == Some(c.conversation_id.as_str()))
+            || self
+                .remote_in_progress_convs
+                .contains(c.conversation_id.as_str())
+    }
+
+    pub(crate) fn has_any_in_progress_conversation(&self) -> bool {
+        self.is_streaming
+            || !self.remote_in_progress_convs.is_empty()
+            || self.conversations.iter().any(|c| c.in_progress)
+    }
+
+    fn sync_remote_in_progress_from_status(&mut self, running: &[String]) {
+        self.remote_in_progress_convs.clear();
+        for id in running {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                self.remote_in_progress_convs.insert(trimmed.to_string());
+            }
+        }
+        for c in &mut self.conversations {
+            if c.in_progress && !self.remote_in_progress_convs.contains(c.conversation_id.as_str())
+            {
+                c.in_progress = false;
+            }
+        }
     }
 
     pub(crate) fn picker_models(&self) -> Vec<&BardModeOption> {
@@ -1231,6 +1286,37 @@ impl App {
         self.conv_list_seq = self.conv_list_seq.wrapping_add(1);
         self.loading_more_conversations = false;
         Task::perform(ipc::list_conversations(60), Message::ConversationsLoaded)
+    }
+
+    fn refresh_active_conversation(&mut self, include_sidebar: bool) -> Task<Message> {
+        if self.is_streaming
+            || self.refreshing_conversation
+            || self.loading_history
+            || self.active_section != ActiveSection::Chat
+        {
+            return Task::none();
+        }
+        let Some(conv_id) = self.active_conv_id.clone() else {
+            return if include_sidebar {
+                self.reload_conversations()
+            } else {
+                Task::none()
+            };
+        };
+        self.refreshing_conversation = true;
+        self.last_conv_refresh_at = Some(Instant::now());
+        self.preserve_scroll_on_turns_load = true;
+        self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
+        let seq = self.conv_load_seq;
+        let id_for_cb = conv_id.clone();
+        let turns_task = Task::perform(ipc::list_turns(conv_id, 50), move |res| {
+            Message::TurnsLoaded(seq, id_for_cb, res)
+        });
+        if include_sidebar {
+            Task::batch([self.reload_conversations(), turns_task])
+        } else {
+            turns_task
+        }
     }
 
     fn refresh_all_data(&mut self, include_recovery_init: bool) -> Task<Message> {
@@ -1415,17 +1501,25 @@ impl App {
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_else(|| path.display().to_string());
                         self.attached_files.push(path);
-                        self.show_toast(if self.locale.is_en() {
-                            format!("Attached file: {name}")
-                        } else {
-                            format!("파일 첨부됨: {name}")
-                        });
+                        self.show_toast(format!(
+                            "{}: {name}",
+                            pick(
+                                self.locale,
+                                "파일 첨부됨",
+                                "Attached file",
+                                "ファイルを添付しました",
+                                "已附加文件",
+                            )
+                        ));
                     }
                     Task::none()
                 }
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key, modifiers, ..
                 }) => {
+                    if is_refresh_shortcut(&key, modifiers) {
+                        return self.update_inner(Message::RefreshActiveConversation);
+                    }
                     if modifiers.control() {
                         if let keyboard::Key::Character(ref ch) = key {
                             match ch.as_str() {
@@ -1525,10 +1619,19 @@ impl App {
             Message::HealthLoaded(Err(e)) => {
                 self.daemon_connected = false;
                 self.daemon_label = t(self.locale, "데몬 미연결").into();
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("{e}\nStart the daemon with `systemctl --user start gemini-remote.service`.")
-                } else {
-                    format!("{e}\n`systemctl --user start gemini-remote.service`로 데몬을 시작하세요.")
+                self.error_banner = Some(match self.locale {
+                    Locale::Ko => format!(
+                        "{e}\n`systemctl --user start gemini-remote.service`로 데몬을 시작하세요."
+                    ),
+                    Locale::En => format!(
+                        "{e}\nStart the daemon with `systemctl --user start gemini-remote.service`."
+                    ),
+                    Locale::Ja => format!(
+                        "{e}\n`systemctl --user start gemini-remote.service` でデーモンを起動してください。"
+                    ),
+                    Locale::Zh => format!(
+                        "{e}\n请运行 `systemctl --user start gemini-remote.service` 启动守护进程。"
+                    ),
                 });
                 Task::none()
             }
@@ -1576,6 +1679,7 @@ impl App {
             Message::DevicesLoaded(Err(_)) => Task::none(),
             Message::RemoteStatusLoaded(Ok(snap)) => {
                 let device_name = snap.device_name.clone();
+                self.sync_remote_in_progress_from_status(&snap.running_sessions);
                 self.remote_status = snap;
                 self.ensure_selected_device();
                 self.recover_daemon_if_disconnected(&device_name)
@@ -1584,6 +1688,7 @@ impl App {
             Message::RemoteEventReceived(ev) => match ev {
                 RemoteEvent::Status(snap) => {
                     let device_name = snap.device_name.clone();
+                    self.sync_remote_in_progress_from_status(&snap.running_sessions);
                     self.remote_status = snap;
                     self.ensure_selected_device();
                     self.recover_daemon_if_disconnected(&device_name)
@@ -1591,14 +1696,35 @@ impl App {
                 RemoteEvent::Tool(tool_ev) => {
                     if tool_ev.phase == "status_changed" {
                         if tool_ev.tool_name == "conversations_updated" {
-                            return self.reload_conversations();
+                            let reload_list = self.reload_conversations();
+                            if should_auto_refresh_conversation(
+                                self.active_conv_id.as_deref(),
+                                &tool_ev.session_id,
+                                self.active_section == ActiveSection::Chat,
+                                self.is_streaming,
+                                self.refreshing_conversation || self.loading_history,
+                                self.last_conv_refresh_at,
+                                Instant::now(),
+                                AUTO_REFRESH_COOLDOWN,
+                            ) {
+                                return Task::batch([
+                                    reload_list,
+                                    self.refresh_active_conversation(false),
+                                ]);
+                            }
+                            return reload_list;
                         }
                         if let Some(task_name) = tool_ev.tool_name.strip_prefix("scheduled_task:") {
-                            self.show_toast(if self.locale.is_en() {
-                                format!("Scheduled task finished: {task_name}")
-                            } else {
-                                format!("예약 작업 완료: {task_name}")
-                            });
+                            self.show_toast(format!(
+                                "{}: {task_name}",
+                                pick(
+                                    self.locale,
+                                    "예약 작업 완료",
+                                    "Scheduled task finished",
+                                    "スケジュールタスク完了",
+                                    "定时任务已完成",
+                                )
+                            ));
                             return Task::batch([
                                 self.reload_conversations(),
                                 Task::perform(ipc::list_schedules(), Message::SchedulesLoaded),
@@ -1606,14 +1732,38 @@ impl App {
                         }
                         return Task::none();
                     }
+                    let is_turn_completed = tool_ev.phase == "turn_completed";
+                    let turn_session_id = if is_turn_completed {
+                        tool_ev.session_id.clone()
+                    } else {
+                        String::new()
+                    };
                     match tool_ev.phase.as_str() {
                         "started" | "start" => {
                             self.remote_status.current_tool = tool_ev.tool_name.clone();
                             self.remote_status.current_tool_args = tool_ev.args_brief.clone();
+                            if !tool_ev.session_id.is_empty()
+                                && tool_ev.tool_name != "remote_session"
+                            {
+                                self.remote_in_progress_convs
+                                    .insert(tool_ev.session_id.clone());
+                            }
                         }
-                        "finished" | "done" | "error" | "session_ended" | "turn_completed" => {
+                        "finished" | "done" | "error" => {
                             self.remote_status.current_tool.clear();
                             self.remote_status.current_tool_args.clear();
+                        }
+                        "session_ended" | "turn_completed" => {
+                            self.remote_status.current_tool.clear();
+                            self.remote_status.current_tool_args.clear();
+                            if !tool_ev.session_id.is_empty() {
+                                self.remote_in_progress_convs.remove(&tool_ev.session_id);
+                                for c in &mut self.conversations {
+                                    if c.conversation_id == tool_ev.session_id {
+                                        c.in_progress = false;
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -1622,6 +1772,23 @@ impl App {
                     if self.remote_status.recent_events.len() > MAX_RECENT_TOOL_EVENTS {
                         let excess = self.remote_status.recent_events.len() - MAX_RECENT_TOOL_EVENTS;
                         self.remote_status.recent_events.drain(..excess);
+                    }
+                    if is_turn_completed
+                        && should_auto_refresh_conversation(
+                            self.active_conv_id.as_deref(),
+                            &turn_session_id,
+                            self.active_section == ActiveSection::Chat,
+                            self.is_streaming,
+                            self.refreshing_conversation || self.loading_history,
+                            self.last_conv_refresh_at,
+                            Instant::now(),
+                            AUTO_REFRESH_COOLDOWN,
+                        )
+                    {
+                        return Task::batch([
+                            self.reload_conversations(),
+                            self.refresh_active_conversation(false),
+                        ]);
                     }
                     Task::none()
                 }
@@ -1675,7 +1842,10 @@ impl App {
                 if self.remote_busy {
                     return Task::none();
                 }
-                Task::perform(filepicker::pick_folder(), Message::RemoteFolderPicked)
+                Task::perform(
+                    filepicker::pick_folder(self.locale),
+                    Message::RemoteFolderPicked,
+                )
             }
             Message::RemoteFolderPicked(Ok(Some(path))) => {
                 self.remote_busy = true;
@@ -1687,11 +1857,16 @@ impl App {
             }
             Message::RemoteFolderPicked(Ok(None)) => Task::none(),
             Message::RemoteFolderPicked(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to select folder: {e}")
-                } else {
-                    format!("폴더 선택 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "폴더 선택 실패",
+                        "Failed to select folder",
+                        "フォルダの選択に失敗",
+                        "选择文件夹失败",
+                    )
+                ));
                 Task::none()
             }
             Message::FolderDraftChanged(val) => {
@@ -1729,11 +1904,16 @@ impl App {
             }
             Message::RemoteActionDone(_, Err(e)) => {
                 self.remote_busy = false;
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to update remote control: {e}")
-                } else {
-                    format!("원격 제어 변경 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "원격 제어 변경 실패",
+                        "Failed to update remote control",
+                        "リモート制御の変更に失敗",
+                        "更新远程控制失败",
+                    )
+                ));
                 Task::none()
             }
             Message::NotebooksLoaded(Ok(res)) => {
@@ -1833,11 +2013,16 @@ impl App {
             Message::PreferencesLoaded(Err(_)) => Task::none(),
             Message::PreferencesSaved(Ok(_)) => Task::none(),
             Message::PreferencesSaved(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to save preferences: {e}")
-                } else {
-                    format!("환경설정 저장 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "환경설정 저장 실패",
+                        "Failed to save preferences",
+                        "環境設定の保存に失敗",
+                        "保存偏好设置失败",
+                    )
+                ));
                 Task::none()
             }
             Message::UsageLoaded(Ok(u)) => {
@@ -1862,11 +2047,16 @@ impl App {
             }
             Message::SkillsLoaded(Err(e)) => {
                 self.skills_loading = false;
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to load server skills: {e}")
-                } else {
-                    format!("서버 스킬 조회 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "서버 스킬 조회 실패",
+                        "Failed to load server skills",
+                        "サーバースキルの取得に失敗",
+                        "加载云端技能失败",
+                    )
+                ));
                 Task::none()
             }
             Message::ToggleSkillEnabled(idx) => {
@@ -1915,11 +2105,16 @@ impl App {
                 if let Some(sk) = self.skills.iter_mut().find(|s| s.skill_id == skill_id) {
                     sk.enabled = prev;
                 }
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to toggle skill: {e}")
-                } else {
-                    format!("스킬 상태 변경 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "스킬 상태 변경 실패",
+                        "Failed to toggle skill",
+                        "スキル状態の変更に失敗",
+                        "切换技能状态失败",
+                    )
+                ));
                 Task::none()
             }
             Message::RefreshAll => {
@@ -2168,11 +2363,16 @@ impl App {
                     return Task::none();
                 }
                 self.search_loading = false;
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Conversation search failed: {e}")
-                } else {
-                    format!("대화 검색 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "대화 검색 실패",
+                        "Conversation search failed",
+                        "会話の検索に失敗",
+                        "对话搜索失败",
+                    )
+                ));
                 Task::none()
             }
             Message::OpenSettingsModal => {
@@ -2282,11 +2482,7 @@ impl App {
                 let next = AppTheme::load_with_mode(mode, self.system_dark_fallback);
                 self.set_palette(next);
                 let lbl = mode.label_for(self.locale);
-                self.show_toast(if self.locale.is_en() {
-                    format!("Theme: {lbl}")
-                } else {
-                    format!("테마: {lbl}")
-                });
+                self.show_toast(format!("{}: {lbl}", t(self.locale, "테마")));
                 Task::perform(
                     ipc::save_preferences(serde_json::json!({ "theme_mode": mode.as_str() })),
                     Message::PreferencesSaved,
@@ -2296,11 +2492,7 @@ impl App {
                 self.language_pref = pref;
                 self.locale = pref.resolve();
                 let lbl = pref.label(self.locale);
-                self.show_toast(if self.locale.is_en() {
-                    format!("Language: {lbl}")
-                } else {
-                    format!("언어: {lbl}")
-                });
+                self.show_toast(format!("{}: {lbl}", t(self.locale, "언어")));
                 Task::perform(
                     ipc::save_preferences(serde_json::json!({ "language": pref.as_str() })),
                     Message::PreferencesSaved,
@@ -2373,11 +2565,7 @@ impl App {
                         _ => "보통",
                     },
                 );
-                self.show_toast(if self.locale.is_en() {
-                    format!("Thinking level: {label}")
-                } else {
-                    format!("사고 수준: {label}")
-                });
+                self.show_toast(format!("{}: {label}", t(self.locale, "사고 수준")));
                 Task::perform(
                     ipc::save_preferences(serde_json::json!({ "thinking_level": lv })),
                     Message::PreferencesSaved,
@@ -2405,11 +2593,16 @@ impl App {
                 self.tools_menu_open = false;
                 if let Some(lbl) = feature_mode_label(self.selected_feature_mode) {
                     let loc_lbl = t(self.locale, lbl);
-                    self.show_toast(if self.locale.is_en() {
-                        format!("Tool enabled: {loc_lbl}")
-                    } else {
-                        format!("도구 활성화: {loc_lbl}")
-                    });
+                    self.show_toast(format!(
+                        "{}: {loc_lbl}",
+                        pick(
+                            self.locale,
+                            "도구 활성화",
+                            "Tool enabled",
+                            "ツールを有効化",
+                            "已启用工具",
+                        )
+                    ));
                 }
                 Task::none()
             }
@@ -2440,11 +2633,16 @@ impl App {
             }
             Message::ConversationsLoaded(Err(e)) => {
                 self.loading_more_conversations = false;
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to load conversations: {e}")
-                } else {
-                    format!("대화 목록 조회 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "대화 목록 조회 실패",
+                        "Failed to load conversations",
+                        "会話一覧の取得に失敗",
+                        "加载对话列表失败",
+                    )
+                ));
                 Task::none()
             }
             Message::LoadMoreConversations => {
@@ -2484,11 +2682,16 @@ impl App {
                     return Task::none();
                 }
                 self.loading_more_conversations = false;
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to load older chats: {e}")
-                } else {
-                    format!("이전 대화 추가 조회 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "이전 대화 추가 조회 실패",
+                        "Failed to load older chats",
+                        "以前の会話の読み込みに失敗",
+                        "加载更多历史对话失败",
+                    )
+                ));
                 Task::none()
             }
             Message::NewChat => {
@@ -2544,14 +2747,25 @@ impl App {
                     load_task
                 }
             }
+            Message::RefreshActiveConversation => self.refresh_active_conversation(true),
+            Message::PulseTick => {
+                self.in_progress_pulse_phase = (self.in_progress_pulse_phase + 1) % 4;
+                Task::none()
+            }
             Message::TurnsLoaded(seq, conv_id, Ok(res)) => {
                 if seq != self.conv_load_seq
                     || self.is_streaming
                     || self.active_conv_id.as_deref() != Some(conv_id.as_str())
                 {
+                    if seq == self.conv_load_seq {
+                        self.refreshing_conversation = false;
+                        self.preserve_scroll_on_turns_load = false;
+                    }
                     return Task::none();
                 }
                 self.loading_history = false;
+                self.refreshing_conversation = false;
+                let preserve_scroll = std::mem::take(&mut self.preserve_scroll_on_turns_load);
                 let mut turns: Vec<ConversationTurn> = res.turns;
                 if turns.len() > 1
                     && turns[0].timestamp_unix > turns[turns.len() - 1].timestamp_unix
@@ -2560,7 +2774,11 @@ impl App {
                 }
                 self.messages.clear();
                 self.message_feedback.clear();
-                let mut scroll_task = Self::scroll_to_bottom();
+                let mut scroll_task = if preserve_scroll && self.chat_scrolled_up {
+                    Task::none()
+                } else {
+                    Self::scroll_to_bottom()
+                };
 
                 for t in &turns {
                     if !t.user_text.is_empty() || !t.user_attachments.is_empty() {
@@ -2629,11 +2847,18 @@ impl App {
                     && self.active_conv_id.as_deref() == Some(conv_id.as_str())
                 {
                     self.loading_history = false;
-                    self.error_banner = Some(if self.locale.is_en() {
-                        format!("Failed to load conversation history: {e}")
-                    } else {
-                        format!("대화 이력 조회 실패: {e}")
-                    });
+                    self.refreshing_conversation = false;
+                    self.preserve_scroll_on_turns_load = false;
+                    self.error_banner = Some(format!(
+                        "{}: {e}",
+                        pick(
+                            self.locale,
+                            "대화 이력 조회 실패",
+                            "Failed to load conversation history",
+                            "会話履歴の取得に失敗",
+                            "加载对话历史失败",
+                        )
+                    ));
                 }
                 Task::none()
             }
@@ -2681,11 +2906,16 @@ impl App {
                 Task::none()
             }
             Message::ConversationRenamed(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to rename chat: {e}")
-                } else {
-                    format!("제목 변경 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "제목 변경 실패",
+                        "Failed to rename chat",
+                        "タイトルの変更に失敗",
+                        "重命名对话失败",
+                    )
+                ));
                 Task::none()
             }
             Message::TogglePinConversation(conv_id, next_pinned) => {
@@ -2718,11 +2948,16 @@ impl App {
                 Task::none()
             }
             Message::ConversationPinned(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to update pin status: {e}")
-                } else {
-                    format!("고정 상태 변경 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "고정 상태 변경 실패",
+                        "Failed to update pin status",
+                        "固定状態の変更に失敗",
+                        "更新置顶状态失败",
+                    )
+                ));
                 Task::none()
             }
             Message::ToggleUnreadConversation(conv_id, unread) => {
@@ -2750,11 +2985,16 @@ impl App {
                 Task::none()
             }
             Message::ConversationUnreadUpdated(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to update read status: {e}")
-                } else {
-                    format!("읽음 상태 변경 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "읽음 상태 변경 실패",
+                        "Failed to update read status",
+                        "既読状態の変更に失敗",
+                        "更新已读状态失败",
+                    )
+                ));
                 Task::none()
             }
             Message::ConversationUnreadSynced(cid, res) => {
@@ -2790,19 +3030,29 @@ impl App {
             }
             Message::ConversationShared(Ok(res)) => {
                 let url = res.url;
-                self.show_toast(if self.locale.is_en() {
-                    format!("Share link copied: {url}")
-                } else {
-                    format!("공유 링크 복사됨: {url}")
-                });
+                self.show_toast(format!(
+                    "{}: {url}",
+                    pick(
+                        self.locale,
+                        "공유 링크 복사됨",
+                        "Share link copied",
+                        "共有リンクをコピーしました",
+                        "已复制分享链接",
+                    )
+                ));
                 clipboard::write(url)
             }
             Message::ConversationShared(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to share chat: {e}")
-                } else {
-                    format!("대화 공유 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "대화 공유 실패",
+                        "Failed to share chat",
+                        "チャットの共有に失敗",
+                        "分享对话失败",
+                    )
+                ));
                 Task::none()
             }
             Message::BranchConversation(idx) => {
@@ -2842,11 +3092,16 @@ impl App {
             }
             Message::ConversationBranched(Err(e)) => {
                 self.branching_msg_idx = None;
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to branch chat: {e}")
-                } else {
-                    format!("새 채팅 분기 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "새 채팅 분기 실패",
+                        "Failed to branch chat",
+                        "新しいチャットへの分岐に失敗",
+                        "创建对话分支失败",
+                    )
+                ));
                 Task::none()
             }
             Message::AddConvToNotebook(conv_id, nb_id) => {
@@ -2862,11 +3117,16 @@ impl App {
                 Task::perform(ipc::list_notebooks(), Message::NotebooksLoaded)
             }
             Message::ConvAddedToNotebook(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to add to notebook: {e}")
-                } else {
-                    format!("노트북 추가 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "노트북 추가 실패",
+                        "Failed to add to notebook",
+                        "ノートブックへの追加に失敗",
+                        "添加到笔记本失败",
+                    )
+                ));
                 Task::none()
             }
             Message::DeleteConversation(conv_id) => {
@@ -2889,11 +3149,16 @@ impl App {
                 task
             }
             Message::ConversationDeleted(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to delete chat: {e}")
-                } else {
-                    format!("대화 삭제 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "대화 삭제 실패",
+                        "Failed to delete chat",
+                        "チャットの削除に失敗",
+                        "删除对话失败",
+                    )
+                ));
                 Task::none()
             }
             Message::SendFeedback(idx, positive) => {
@@ -2931,11 +3196,16 @@ impl App {
                         self.message_feedback.remove(&idx);
                     }
                 }
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to send feedback: {e}")
-                } else {
-                    format!("피드백 전송 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "피드백 전송 실패",
+                        "Failed to send feedback",
+                        "フィードバックの送信に失敗",
+                        "发送反馈失败",
+                    )
+                ));
                 Task::none()
             }
 
@@ -2976,7 +3246,10 @@ impl App {
                 Task::none()
             }
             Message::AddNotebookSource => {
-                Task::perform(filepicker::pick_files(), Message::NotebookSourcesPicked)
+                Task::perform(
+                    filepicker::pick_files(self.locale),
+                    Message::NotebookSourcesPicked,
+                )
             }
             Message::NotebookSourcesPicked(Ok(paths)) => {
                 for p in paths {
@@ -2988,11 +3261,16 @@ impl App {
                 Task::none()
             }
             Message::NotebookSourcesPicked(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to pick source files: {e}")
-                } else {
-                    format!("소스 파일 선택 오류: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "소스 파일 선택 오류",
+                        "Failed to pick source files",
+                        "ソースファイルの選択エラー",
+                        "选择源文件失败",
+                    )
+                ));
                 Task::none()
             }
             Message::RemoveNotebookSource(idx) => {
@@ -3014,11 +3292,16 @@ impl App {
                 Task::none()
             }
             Message::NotebookSaved(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to save notebook: {e}")
-                } else {
-                    format!("노트북 저장 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "노트북 저장 실패",
+                        "Failed to save notebook",
+                        "ノートブックの保存に失敗",
+                        "保存笔记本失败",
+                    )
+                ));
                 Task::none()
             }
             Message::DeleteNotebook(id) => {
@@ -3034,11 +3317,16 @@ impl App {
                 Task::none()
             }
             Message::NotebookDeleted(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to delete notebook: {e}")
-                } else {
-                    format!("노트북 삭제 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "노트북 삭제 실패",
+                        "Failed to delete notebook",
+                        "ノートブックの削除に失敗",
+                        "删除笔记本失败",
+                    )
+                ));
                 Task::none()
             }
             Message::ChatWithNotebook => {
@@ -3061,34 +3349,51 @@ impl App {
                 self.attached_files = files;
                 let nb_title = t(self.locale, &nb.title);
                 let prompt = if notes.is_empty() {
-                    if self.locale.is_en() {
-                        format!(
-                            "[Notebook: {}] Analyze the attached source materials and summarize the key points.",
-                            nb_title
-                        )
-                    } else {
-                        format!(
+                    match self.locale {
+                        Locale::Ko => format!(
                             "[노트북: {}] 첨부된 소스 자료를 분석하고 핵심 내용을 요약해 주세요.",
                             nb_title
-                        )
+                        ),
+                        Locale::En => format!(
+                            "[Notebook: {}] Analyze the attached source materials and summarize the key points.",
+                            nb_title
+                        ),
+                        Locale::Ja => format!(
+                            "[ノートブック: {}] 添付されたソース資料を分析し、要点をまとめてください。",
+                            nb_title
+                        ),
+                        Locale::Zh => format!(
+                            "[笔记本: {}] 请分析附带的来源资料并总结要点。",
+                            nb_title
+                        ),
                     }
-                } else if self.locale.is_en() {
-                    format!(
-                        "[Notebook: {}]\nNotes context:\n{}\n\nSummarize the key points from these notes and attached sources and get ready for questions.",
-                        nb_title, notes
-                    )
                 } else {
-                    format!(
-                        "[노트북: {}]\n메모 컨텍스트:\n{}\n\n위 메모와 첨부 소스를 바탕으로 핵심을 정리하고 질문할 준비를 해 주세요.",
-                        nb_title, notes
-                    )
+                    match self.locale {
+                        Locale::Ko => format!(
+                            "[노트북: {}]\n메모 컨텍스트:\n{}\n\n위 메모와 첨부 소스를 바탕으로 핵심을 정리하고 질문할 준비를 해 주세요.",
+                            nb_title, notes
+                        ),
+                        Locale::En => format!(
+                            "[Notebook: {}]\nNotes context:\n{}\n\nSummarize the key points from these notes and attached sources and get ready for questions.",
+                            nb_title, notes
+                        ),
+                        Locale::Ja => format!(
+                            "[ノートブック: {}]\nメモコンテキスト:\n{}\n\n上記のメモと添付ソースをもとに要点を整理し、質問に答えられるよう準備してください。",
+                            nb_title, notes
+                        ),
+                        Locale::Zh => format!(
+                            "[笔记本: {}]\n笔记上下文:\n{}\n\n请根据以上笔记和附带来源整理要点，并准备好回答后续问题。",
+                            nb_title, notes
+                        ),
+                    }
                 };
                 self.composer = text_editor::Content::with_text(&prompt);
                 self.composer_has_text = !prompt.trim().is_empty();
-                self.show_toast(if self.locale.is_en() {
-                    format!("Connected sources from notebook '{}' to chat", nb_title)
-                } else {
-                    format!("노트북 '{}' 소스가 채팅에 연결되었습니다", nb_title)
+                self.show_toast(match self.locale {
+                    Locale::Ko => format!("노트북 '{}' 소스가 채팅에 연결되었습니다", nb_title),
+                    Locale::En => format!("Connected sources from notebook '{}' to chat", nb_title),
+                    Locale::Ja => format!("ノートブック「{}」のソースをチャットに接続しました", nb_title),
+                    Locale::Zh => format!("已将笔记本“{}”的来源连接到对话", nb_title),
                 });
                 Task::none()
             }
@@ -3138,19 +3443,29 @@ impl App {
                 Message::RecommendedScheduleAdded,
             ),
             Message::RecommendedScheduleAdded(Ok(title)) => {
-                self.show_toast(if self.locale.is_en() {
-                    format!("Added recommended schedule: {title}")
-                } else {
-                    format!("추천 예약 추가됨: {title}")
-                });
+                self.show_toast(format!(
+                    "{}: {title}",
+                    pick(
+                        self.locale,
+                        "추천 예약 추가됨",
+                        "Added recommended schedule",
+                        "おすすめスケジュールを追加しました",
+                        "已添加推荐定时任务",
+                    )
+                ));
                 Task::perform(ipc::list_schedules(), Message::SchedulesLoaded)
             }
             Message::RecommendedScheduleAdded(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to add recommended schedule: {e}")
-                } else {
-                    format!("추천 예약 추가 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "추천 예약 추가 실패",
+                        "Failed to add recommended schedule",
+                        "おすすめスケジュールの追加に失敗",
+                        "添加推荐定时任务失败",
+                    )
+                ));
                 Task::none()
             }
             Message::CreateSchedule => {
@@ -3184,11 +3499,16 @@ impl App {
                 Task::none()
             }
             Message::ScheduleCreated(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to create schedule: {e}")
-                } else {
-                    format!("예약 생성 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "예약 생성 실패",
+                        "Failed to create schedule",
+                        "スケジュールの作成に失敗",
+                        "创建定时任务失败",
+                    )
+                ));
                 Task::none()
             }
             Message::ToggleScheduleEnabled(id, enabled) => {
@@ -3203,11 +3523,16 @@ impl App {
                 Task::none()
             }
             Message::SchedulePatched(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to update schedule: {e}")
-                } else {
-                    format!("예약 변경 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "예약 변경 실패",
+                        "Failed to update schedule",
+                        "スケジュールの変更に失敗",
+                        "更新定时任务失败",
+                    )
+                ));
                 Task::none()
             }
             Message::DeleteSchedule(id) => {
@@ -3219,11 +3544,16 @@ impl App {
                 Task::none()
             }
             Message::ScheduleDeleted(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to delete schedule: {e}")
-                } else {
-                    format!("예약 삭제 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "예약 삭제 실패",
+                        "Failed to delete schedule",
+                        "スケジュールの削除に失敗",
+                        "删除定时任务失败",
+                    )
+                ));
                 Task::none()
             }
             Message::RunScheduleNow(id) => {
@@ -3240,11 +3570,16 @@ impl App {
                 } else {
                     res.title.as_str()
                 };
-                self.show_toast(if self.locale.is_en() {
-                    format!("Schedule run complete: {title_str}")
-                } else {
-                    format!("예약 실행 완료: {title_str}")
-                });
+                self.show_toast(format!(
+                    "{}: {title_str}",
+                    pick(
+                        self.locale,
+                        "예약 실행 완료",
+                        "Schedule run complete",
+                        "スケジュール実行完了",
+                        "定时任务执行完成",
+                    )
+                ));
                 Task::batch([
                     Task::perform(ipc::list_schedules(), Message::SchedulesLoaded),
                     self.reload_conversations(),
@@ -3252,11 +3587,16 @@ impl App {
             }
             Message::ScheduleRunFinished(_id, Err(e)) => {
                 self.running_schedule_id = None;
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to run schedule: {e}")
-                } else {
-                    format!("예약 즉시 실행 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "예약 즉시 실행 실패",
+                        "Failed to run schedule",
+                        "スケジュールの即時実行に失敗",
+                        "立即运行定时任务失败",
+                    )
+                ));
                 Task::none()
             }
 
@@ -3318,16 +3658,23 @@ impl App {
                 self.reset_chat_state(true);
                 self.selected_feature_mode = FEATURE_MODE_IMAGE;
                 let style_label = t(self.locale, &self.image_style);
-                let full_prompt = if self.locale.is_en() {
-                    format!(
-                        "Generate a high-quality image based on the following description.\n- Style: {}\n- Aspect ratio: {}\n- Description: {}",
-                        style_label, self.image_aspect, raw
-                    )
-                } else {
-                    format!(
+                let full_prompt = match self.locale {
+                    Locale::Ko => format!(
                         "다음 설명으로 고품질 이미지를 생성해 주세요.\n- 스타일: {}\n- 화면 비율: {}\n- 설명: {}",
                         style_label, self.image_aspect, raw
-                    )
+                    ),
+                    Locale::En => format!(
+                        "Generate a high-quality image based on the following description.\n- Style: {}\n- Aspect ratio: {}\n- Description: {}",
+                        style_label, self.image_aspect, raw
+                    ),
+                    Locale::Ja => format!(
+                        "以下の説明をもとに高画質な画像を生成してください。\n- スタイル: {}\n- アスペクト比: {}\n- 説明: {}",
+                        style_label, self.image_aspect, raw
+                    ),
+                    Locale::Zh => format!(
+                        "请根据以下描述生成高质量图片。\n- 风格: {}\n- 宽高比: {}\n- 描述: {}",
+                        style_label, self.image_aspect, raw
+                    ),
                 };
                 self.dispatch_prompt(full_prompt, Vec::new())
             }
@@ -3368,16 +3715,23 @@ impl App {
                 self.reset_chat_state(true);
                 self.selected_feature_mode = FEATURE_MODE_VIDEO;
                 let dur_label = t(self.locale, &self.video_duration);
-                let full_prompt = if self.locale.is_en() {
-                    format!(
-                        "Generate a video for the following scene.\n- Aspect ratio: {}\n- Duration: {}\n- Scene: {}",
-                        self.video_aspect, dur_label, raw
-                    )
-                } else {
-                    format!(
+                let full_prompt = match self.locale {
+                    Locale::Ko => format!(
                         "다음 장면으로 동영상을 생성해 주세요.\n- 화면 비율: {}\n- 길이: {}\n- 장면 설명: {}",
                         self.video_aspect, dur_label, raw
-                    )
+                    ),
+                    Locale::En => format!(
+                        "Generate a video for the following scene.\n- Aspect ratio: {}\n- Duration: {}\n- Scene: {}",
+                        self.video_aspect, dur_label, raw
+                    ),
+                    Locale::Ja => format!(
+                        "以下のシーンで動画を生成してください。\n- アスペクト比: {}\n- 長さ: {}\n- シーン説明: {}",
+                        self.video_aspect, dur_label, raw
+                    ),
+                    Locale::Zh => format!(
+                        "请根据以下场景生成视频。\n- 宽高比: {}\n- 时长: {}\n- 场景描述: {}",
+                        self.video_aspect, dur_label, raw
+                    ),
                 };
                 self.dispatch_prompt(full_prompt, Vec::new())
             }
@@ -3480,24 +3834,25 @@ impl App {
                 Task::none()
             }
             Message::CanvasHtmlOpened(Ok(_)) => {
-                self.show_toast(if self.locale.is_en() {
-                    "Opened Canvas HTML in browser"
-                } else {
-                    "브라우저에서 Canvas HTML을 열었습니다"
-                });
+                self.show_toast(t(self.locale, "브라우저에서 Canvas HTML을 열었습니다"));
                 Task::none()
             }
             Message::CanvasHtmlOpened(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Failed to launch Canvas HTML: {e}")
-                } else {
-                    format!("Canvas HTML 실행 실패: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "Canvas HTML 실행 실패",
+                        "Failed to launch Canvas HTML",
+                        "Canvas HTML の起動に失敗",
+                        "打开 Canvas HTML 失败",
+                    )
+                ));
                 Task::none()
             }
             Message::OpenFilePicker => {
                 self.model_menu_open = false;
-                Task::perform(filepicker::pick_files(), Message::FilesPicked)
+                Task::perform(filepicker::pick_files(self.locale), Message::FilesPicked)
             }
             Message::FilesPicked(Ok(paths)) => {
                 let mut added = 0usize;
@@ -3513,27 +3868,38 @@ impl App {
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_else(|| last.display().to_string());
-                        self.show_toast(if self.locale.is_en() {
-                            format!("Attached file: {name}")
-                        } else {
-                            format!("파일 첨부됨: {name}")
-                        });
+                        self.show_toast(format!(
+                            "{}: {name}",
+                            pick(
+                                self.locale,
+                                "파일 첨부됨",
+                                "Attached file",
+                                "ファイルを添付しました",
+                                "已附加文件",
+                            )
+                        ));
                     }
                 } else if added > 1 {
-                    self.show_toast(if self.locale.is_en() {
-                        format!("Attached {added} files")
-                    } else {
-                        format!("파일 {added}개 첨부됨")
+                    self.show_toast(match self.locale {
+                        Locale::Ko => format!("파일 {added}개 첨부됨"),
+                        Locale::En => format!("Attached {added} files"),
+                        Locale::Ja => format!("ファイルを {added}件 添付しました"),
+                        Locale::Zh => format!("已附加 {added} 个文件"),
                     });
                 }
                 Task::none()
             }
             Message::FilesPicked(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("File picker error: {e}")
-                } else {
-                    format!("파일 선택기 오류: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "파일 선택기 오류",
+                        "File picker error",
+                        "ファイル選択エラー",
+                        "文件选择器错误",
+                    )
+                ));
                 Task::none()
             }
             Message::StartScreenCapture => {
@@ -3749,11 +4115,16 @@ impl App {
                         self.stream_abort_handle = None;
                         self.stream_had_attachments = false;
                         self.cleanup_stream_temp_files();
-                        self.error_banner = Some(if self.locale.is_en() {
-                            format!("Streaming error: {err}")
-                        } else {
-                            format!("스트리밍 오류: {err}")
-                        });
+                        self.error_banner = Some(format!(
+                            "{}: {err}",
+                            pick(
+                                self.locale,
+                                "스트리밍 오류",
+                                "Streaming error",
+                                "ストリーミングエラー",
+                                "流式传输错误",
+                            )
+                        ));
                         Task::none()
                     }
                 }
@@ -3778,11 +4149,16 @@ impl App {
                 Task::none()
             }
             Message::AbortFinished(Err(e)) => {
-                self.error_banner = Some(if self.locale.is_en() {
-                    format!("Stop request warning: {e}")
-                } else {
-                    format!("중단 요청 경고: {e}")
-                });
+                self.error_banner = Some(format!(
+                    "{}: {e}",
+                    pick(
+                        self.locale,
+                        "중단 요청 경고",
+                        "Stop request warning",
+                        "停止リクエストの警告",
+                        "停止请求警告",
+                    )
+                ));
                 Task::none()
             }
             Message::AbortFinished(Ok(())) => {
@@ -3977,10 +4353,11 @@ impl App {
         let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
         if is_task && !target_device_name.is_empty() {
             model_msg.target_device_name = target_device_name.clone();
-            model_msg.status_text = if self.locale.is_en() {
-                format!("Sending remote task to {target_device_name}...")
-            } else {
-                format!("{target_device_name}에 원격 태스크를 전달하는 중...")
+            model_msg.status_text = match self.locale {
+                Locale::Ko => format!("{target_device_name}에 원격 태스크를 전달하는 중..."),
+                Locale::En => format!("Sending remote task to {target_device_name}..."),
+                Locale::Ja => format!("{target_device_name} にリモートタスクを送信中..."),
+                Locale::Zh => format!("正在向 {target_device_name} 发送远程任务..."),
             };
         }
         self.messages.push(model_msg);
@@ -4549,24 +4926,51 @@ pub(crate) fn format_reset_time(reset_unix: i64, loc: Locale) -> String {
     }
     let hours = diff / 3600;
     let mins = (diff % 3600) / 60;
-    if loc.is_en() {
-        if hours >= 24 {
-            let days = hours / 24;
-            let rem_h = hours % 24;
-            format!("Resets in about {days}d {rem_h}h")
-        } else if hours > 0 {
-            format!("Resets in about {hours}h {mins}m")
-        } else {
-            format!("Resets in about {}m", mins.max(1))
+    match loc {
+        Locale::Ko => {
+            if hours >= 24 {
+                let days = hours / 24;
+                let rem_h = hours % 24;
+                format!("약 {days}일 {rem_h}시간 후 초기화")
+            } else if hours > 0 {
+                format!("약 {hours}시간 {mins}분 후 초기화")
+            } else {
+                format!("약 {}분 후 초기화", mins.max(1))
+            }
         }
-    } else if hours >= 24 {
-        let days = hours / 24;
-        let rem_h = hours % 24;
-        format!("약 {days}일 {rem_h}시간 후 초기화")
-    } else if hours > 0 {
-        format!("약 {hours}시간 {mins}분 후 초기화")
-    } else {
-        format!("약 {}분 후 초기화", mins.max(1))
+        Locale::En => {
+            if hours >= 24 {
+                let days = hours / 24;
+                let rem_h = hours % 24;
+                format!("Resets in about {days}d {rem_h}h")
+            } else if hours > 0 {
+                format!("Resets in about {hours}h {mins}m")
+            } else {
+                format!("Resets in about {}m", mins.max(1))
+            }
+        }
+        Locale::Ja => {
+            if hours >= 24 {
+                let days = hours / 24;
+                let rem_h = hours % 24;
+                format!("約 {days}日 {rem_h}時間後にリセット")
+            } else if hours > 0 {
+                format!("約 {hours}時間 {mins}分後にリセット")
+            } else {
+                format!("約 {}分後にリセット", mins.max(1))
+            }
+        }
+        Locale::Zh => {
+            if hours >= 24 {
+                let days = hours / 24;
+                let rem_h = hours % 24;
+                format!("约 {days} 天 {rem_h} 小时后重置")
+            } else if hours > 0 {
+                format!("约 {hours} 小时 {mins} 分钟后重置")
+            } else {
+                format!("约 {} 分钟后重置", mins.max(1))
+            }
+        }
     }
 }
 
@@ -4814,52 +5218,97 @@ pub(crate) fn format_turn_timestamp(unix_secs: i64, tz_offset_secs: i64, loc: Lo
     let today_day = local_day_number(now_unix, tz_offset_secs);
     let (now_year, _, _) = civil_from_days(today_day);
 
-    if loc.is_en() {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let (ampm, h12) = if hour24 == 0 {
-            ("AM", 12)
-        } else if hour24 < 12 {
-            ("AM", hour24)
-        } else if hour24 == 12 {
-            ("PM", 12)
-        } else {
-            ("PM", hour24 - 12)
-        };
-        let date_part = if day == today_day {
-            "Today".to_string()
-        } else if day + 1 == today_day {
-            "Yesterday".to_string()
-        } else {
-            let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
-            if year == now_year {
-                format!("{mon} {dom}")
+    match loc {
+        Locale::En => {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let (ampm, h12) = if hour24 == 0 {
+                ("AM", 12)
+            } else if hour24 < 12 {
+                ("AM", hour24)
+            } else if hour24 == 12 {
+                ("PM", 12)
             } else {
-                format!("{mon} {dom}, {year}")
-            }
-        };
-        format!("{date_part} · {h12}:{minute:02} {ampm}")
-    } else {
-        let (ampm, h12) = if hour24 == 0 {
-            ("오전", 12)
-        } else if hour24 < 12 {
-            ("오전", hour24)
-        } else if hour24 == 12 {
-            ("오후", 12)
-        } else {
-            ("오후", hour24 - 12)
-        };
-        let date_part = if day == today_day {
-            "오늘".to_string()
-        } else if day + 1 == today_day {
-            "어제".to_string()
-        } else if year == now_year {
-            format!("{month}월 {dom}일")
-        } else {
-            format!("{year}년 {month}월 {dom}일")
-        };
-        format!("{date_part} · {ampm} {h12}:{minute:02}")
+                ("PM", hour24 - 12)
+            };
+            let date_part = if day == today_day {
+                "Today".to_string()
+            } else if day + 1 == today_day {
+                "Yesterday".to_string()
+            } else {
+                let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+                if year == now_year {
+                    format!("{mon} {dom}")
+                } else {
+                    format!("{mon} {dom}, {year}")
+                }
+            };
+            format!("{date_part} · {h12}:{minute:02} {ampm}")
+        }
+        Locale::Ko => {
+            let (ampm, h12) = if hour24 == 0 {
+                ("오전", 12)
+            } else if hour24 < 12 {
+                ("오전", hour24)
+            } else if hour24 == 12 {
+                ("오후", 12)
+            } else {
+                ("오후", hour24 - 12)
+            };
+            let date_part = if day == today_day {
+                "오늘".to_string()
+            } else if day + 1 == today_day {
+                "어제".to_string()
+            } else if year == now_year {
+                format!("{month}월 {dom}일")
+            } else {
+                format!("{year}년 {month}월 {dom}일")
+            };
+            format!("{date_part} · {ampm} {h12}:{minute:02}")
+        }
+        Locale::Ja => {
+            let (ampm, h12) = if hour24 == 0 {
+                ("午前", 12)
+            } else if hour24 < 12 {
+                ("午前", hour24)
+            } else if hour24 == 12 {
+                ("午後", 12)
+            } else {
+                ("午後", hour24 - 12)
+            };
+            let date_part = if day == today_day {
+                "今日".to_string()
+            } else if day + 1 == today_day {
+                "昨日".to_string()
+            } else if year == now_year {
+                format!("{month}月{dom}日")
+            } else {
+                format!("{year}年{month}月{dom}日")
+            };
+            format!("{date_part} · {ampm} {h12}:{minute:02}")
+        }
+        Locale::Zh => {
+            let (ampm, h12) = if hour24 == 0 {
+                ("上午", 12)
+            } else if hour24 < 12 {
+                ("上午", hour24)
+            } else if hour24 == 12 {
+                ("下午", 12)
+            } else {
+                ("下午", hour24 - 12)
+            };
+            let date_part = if day == today_day {
+                "今天".to_string()
+            } else if day + 1 == today_day {
+                "昨天".to_string()
+            } else if year == now_year {
+                format!("{month}月{dom}日")
+            } else {
+                format!("{year}年{month}月{dom}日")
+            };
+            format!("{date_part} · {ampm} {h12}:{minute:02}")
+        }
     }
 }
 
@@ -4884,6 +5333,42 @@ fn watch_omarchy_theme() -> impl iced::futures::Stream<Item = String> {
             }
         },
     )
+}
+
+const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_millis(800);
+
+fn is_refresh_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    if modifiers.control() {
+        matches!(key, keyboard::Key::Character(ch) if matches!(ch.as_str(), "r" | "R"))
+    } else {
+        matches!(key, keyboard::Key::Named(keyboard::key::Named::F5))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_auto_refresh_conversation(
+    active_conv_id: Option<&str>,
+    event_session_id: &str,
+    in_chat_section: bool,
+    is_streaming: bool,
+    refreshing_in_flight: bool,
+    last_refresh: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    if !in_chat_section || is_streaming || refreshing_in_flight {
+        return false;
+    }
+    let session_id = event_session_id.trim();
+    if session_id.is_empty() || active_conv_id != Some(session_id) {
+        return false;
+    }
+    if let Some(prev) = last_refresh
+        && now.saturating_duration_since(prev) < cooldown
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -5122,8 +5607,12 @@ mod url_safety_tests {
         let ts = 1_710_480_600i64;
         let ko = format_turn_timestamp(ts, 32_400, Locale::Ko);
         let en = format_turn_timestamp(ts, 32_400, Locale::En);
+        let ja = format_turn_timestamp(ts, 32_400, Locale::Ja);
+        let zh = format_turn_timestamp(ts, 32_400, Locale::Zh);
         assert!(ko.contains("2024년 3월 15일") && ko.contains("오후 2:30"), "ko={ko}");
         assert!(en.contains("Mar 15, 2024") && en.contains("2:30 PM"), "en={en}");
+        assert!(ja.contains("2024年3月15日") && ja.contains("午後 2:30"), "ja={ja}");
+        assert!(zh.contains("2024年3月15日") && zh.contains("下午 2:30"), "zh={zh}");
     }
 
     #[test]
@@ -5227,6 +5716,7 @@ mod url_safety_tests {
             pinned: false,
             is_agent_chat: false,
             has_unread: false,
+            in_progress: false,
             timestamp_unix: 100,
             bot_id: String::new(),
             project_id: String::new(),
@@ -5725,5 +6215,270 @@ mod url_safety_tests {
         let _ = app.update(Message::SetImageStyle("파스텔".into()));
         assert!(!app.image_style_open);
         assert_eq!(app.image_style, "파스텔");
+    }
+
+    #[test]
+    fn remote_tool_activity_deserializes_policy_blocked_and_legacy_json() {
+        let legacy: crate::ipc::RemoteToolActivity =
+            serde_json::from_str(r#"{"id":"t1","name":"view_file","summary":"a.go"}"#).unwrap();
+        assert_eq!(legacy.id, "t1");
+        assert!(!legacy.policy_blocked);
+        assert!(legacy.namespace.is_empty());
+        assert!(legacy.tool_name.is_empty());
+
+        let blocked: crate::ipc::RemoteToolActivity = serde_json::from_str(
+            r#"{"id":"t2","name":"파일 쓰기","namespace":"client","tool_name":"write_to_file","policy_blocked":true}"#,
+        )
+        .unwrap();
+        assert_eq!(blocked.namespace, "client");
+        assert_eq!(blocked.tool_name, "write_to_file");
+        assert!(blocked.policy_blocked);
+    }
+
+    #[test]
+    fn refresh_shortcut_and_auto_refresh_guards() {
+        use iced::keyboard;
+        use std::time::{Duration, Instant};
+
+        assert!(super::is_refresh_shortcut(
+            &keyboard::Key::Character("r".into()),
+            keyboard::Modifiers::CTRL,
+        ));
+        assert!(super::is_refresh_shortcut(
+            &keyboard::Key::Character("R".into()),
+            keyboard::Modifiers::CTRL,
+        ));
+        assert!(super::is_refresh_shortcut(
+            &keyboard::Key::Named(keyboard::key::Named::F5),
+            keyboard::Modifiers::empty(),
+        ));
+        assert!(!super::is_refresh_shortcut(
+            &keyboard::Key::Character("r".into()),
+            keyboard::Modifiers::empty(),
+        ));
+
+        let now = Instant::now();
+        let cooldown = Duration::from_millis(800);
+        // 일치 세션 + 비스트리밍 + 유휴 -> 자동 갱신 허용
+        assert!(super::should_auto_refresh_conversation(
+            Some("c_1"),
+            "c_1",
+            true,
+            false,
+            false,
+            None,
+            now,
+            cooldown,
+        ));
+        // 다른 대화방 -> 차단
+        assert!(!super::should_auto_refresh_conversation(
+            Some("c_1"),
+            "c_2",
+            true,
+            false,
+            false,
+            None,
+            now,
+            cooldown,
+        ));
+        // 빈 session_id -> 차단
+        assert!(!super::should_auto_refresh_conversation(
+            Some("c_1"),
+            "",
+            true,
+            false,
+            false,
+            None,
+            now,
+            cooldown,
+        ));
+        // 스트리밍 중 -> 차단
+        assert!(!super::should_auto_refresh_conversation(
+            Some("c_1"),
+            "c_1",
+            true,
+            true,
+            false,
+            None,
+            now,
+            cooldown,
+        ));
+        // 이미 새로고침 진행 중(in-flight) -> 차단
+        assert!(!super::should_auto_refresh_conversation(
+            Some("c_1"),
+            "c_1",
+            true,
+            false,
+            true,
+            None,
+            now,
+            cooldown,
+        ));
+        // 쿨다운 이내 연속 이벤트 -> 차단
+        assert!(!super::should_auto_refresh_conversation(
+            Some("c_1"),
+            "c_1",
+            true,
+            false,
+            false,
+            Some(now - Duration::from_millis(200)),
+            now,
+            cooldown,
+        ));
+        // 쿨다운 경과 후 -> 허용
+        assert!(super::should_auto_refresh_conversation(
+            Some("c_1"),
+            "c_1",
+            true,
+            false,
+            false,
+            Some(now - Duration::from_secs(2)),
+            now,
+            cooldown,
+        ));
+    }
+
+    #[test]
+    fn manual_and_sse_refresh_state_transitions_respect_streaming_guard() {
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_live".into());
+        app.is_streaming = true;
+
+        // 스트리밍 중에는 수동 새로고침이 무시되어야 한다.
+        let _ = app.update(Message::RefreshActiveConversation);
+        assert!(!app.refreshing_conversation);
+
+        // 스트리밍 중에는 SSE conversations_updated / turn_completed도 무시되어야 한다.
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_live".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(!app.refreshing_conversation);
+
+        // 스트리밍 종료 후 일치하는 turn_completed 수신 시 자동 새로고침 시작
+        app.is_streaming = false;
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_live".into(),
+                tool_name: "remote_session".into(),
+                phase: "turn_completed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.refreshing_conversation);
+        assert!(app.preserve_scroll_on_turns_load);
+
+        // 번역 키 검증 (한/영)
+        assert_eq!(
+            crate::i18n::t(Locale::Ko, "서버 정책으로 차단됨 · PC 미도착"),
+            "서버 정책으로 차단됨 · PC 미도착"
+        );
+        assert_eq!(
+            crate::i18n::t(Locale::En, "서버 정책으로 차단됨 · PC 미도착"),
+            "Blocked by server policy · Not received on PC"
+        );
+        assert_eq!(
+            crate::i18n::t(Locale::En, "대화 새로고침 (Ctrl+R)"),
+            "Refresh conversation (Ctrl+R)"
+        );
+    }
+
+    #[test]
+    fn sidebar_in_progress_transitions_and_pulse_timer_guard() {
+        let (mut app, _) = App::new(true);
+        app.conversations = vec![
+            crate::ipc::ConversationSummary {
+                conversation_id: "c_dummy_1".into(),
+                title: "Sample chat 1".into(),
+                has_unread: true,
+                ..Default::default()
+            },
+            crate::ipc::ConversationSummary {
+                conversation_id: "c_dummy_2".into(),
+                title: "Sample chat 2".into(),
+                ..Default::default()
+            },
+        ];
+
+        // 1) 초기 유휴 상태: 진행 중 대화 0건 -> 펄스 타이머 비활성 조건
+        assert!(!app.has_any_in_progress_conversation());
+        assert!(!app.is_conv_summary_in_progress(&app.conversations[0]));
+        assert!(!app.is_conv_summary_in_progress(&app.conversations[1]));
+
+        // 2) 유휴 세션(active_sessions에만 있고 running_sessions에는 없음)은 오탐 금지
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Status(
+            crate::ipc::RemoteStatusSnapshot {
+                active_sessions: vec!["c_dummy_1".into()],
+                running_sessions: vec![],
+                ..Default::default()
+            },
+        )));
+        assert!(!app.has_any_in_progress_conversation());
+        assert!(!app.is_conv_summary_in_progress(&app.conversations[0]));
+
+        // 3) 원격 도구 started 이벤트 수신 시 진행 중으로 전이 + 펄스 타이머 활성 조건 충족
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_dummy_1".into(),
+                tool_name: "view_file".into(),
+                phase: "started".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.has_any_in_progress_conversation());
+        assert!(app.is_conv_summary_in_progress(&app.conversations[0]));
+        assert!(!app.is_conv_summary_in_progress(&app.conversations[1]));
+
+        // ConvFilter::InProgress에 원격 실행 중인 대화방도 포함되어야 함
+        app.conv_filter = crate::ConvFilter::InProgress;
+        let filtered = app.filtered_conversations();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].conversation_id, "c_dummy_1");
+
+        // 4) PulseTick이 4단계(0->1->2->3->0)로 순환
+        assert_eq!(app.in_progress_pulse_phase, 0);
+        let _ = app.update(Message::PulseTick);
+        assert_eq!(app.in_progress_pulse_phase, 1);
+        let _ = app.update(Message::PulseTick);
+        assert_eq!(app.in_progress_pulse_phase, 2);
+        let _ = app.update(Message::PulseTick);
+        assert_eq!(app.in_progress_pulse_phase, 3);
+        let _ = app.update(Message::PulseTick);
+        assert_eq!(app.in_progress_pulse_phase, 0);
+
+        // 5) 단일 도구 finished만으로는 턴이 아직 끝나지 않았으므로 진행 중 유지
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_dummy_1".into(),
+                tool_name: "view_file".into(),
+                phase: "finished".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.is_conv_summary_in_progress(&app.conversations[0]));
+
+        // 6) turn_completed 수신 시 즉시 해제 + 펄스 타이머 비활성 조건 복귀
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_dummy_1".into(),
+                tool_name: "remote_session".into(),
+                phase: "turn_completed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(!app.is_conv_summary_in_progress(&app.conversations[0]));
+        assert!(!app.has_any_in_progress_conversation());
+
+        // 7) 로컬 UI 스트리밍 중인 대화방도 진행 중으로 표시
+        app.active_conv_id = Some("c_dummy_2".into());
+        app.is_streaming = true;
+        assert!(app.has_any_in_progress_conversation());
+        assert!(app.is_conv_summary_in_progress(&app.conversations[1]));
+        app.is_streaming = false;
+        assert!(!app.has_any_in_progress_conversation());
     }
 }
