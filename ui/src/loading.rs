@@ -3,10 +3,10 @@
 //! `window::frames()` 구독으로 갱신해 유휴 리소스 0 원칙을 지킨다.
 
 use crate::theme::{AppTheme, font_medium, mix};
-use crate::{CONTENT_MAX_WIDTH, Message, card_style};
+use crate::{Message, card_style};
 use iced::gradient::Linear;
 use iced::widget::{column, container, row, space, stack, text};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Gradient, Length, Padding, Radians};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Gradient, Length, Radians};
 
 /// 쉬머 한 주기(초). 느긋하지만 멈춰 보이지 않는 리듬.
 pub(crate) const CYCLE_SECS: f32 = 1.45;
@@ -281,88 +281,24 @@ pub(crate) fn inline_button<'a>(
     .into()
 }
 
-/// 대화 이력 로딩 스켈레톤(실제 채팅 레이아웃 1:1 — 우측 사용자 말풍선 + 좌측 Gemini 응답 2턴).
-pub(crate) fn chat_history(pal: &AppTheme, phase: f32) -> Element<'static, Message> {
-    let bg_user = pal.bg_user_bubble;
-
-    let user_bubble = |stagger: f32, w1: f32, w2: Option<f32>| -> Element<'static, Message> {
-        let mut lines = column![bar(pal, phase, stagger, Length::Fixed(w1), 12.0, 5.0)].spacing(8);
-        if let Some(w) = w2 {
-            lines = lines.push(bar(pal, phase, stagger + 0.04, Length::Fixed(w), 12.0, 5.0));
-        }
-        row![
-            space::horizontal(),
-            container(lines)
-                .padding([13, 16])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(bg_user)),
-                    border: Border {
-                        radius: iced::border::Radius {
-                            top_left: 18.0,
-                            top_right: 18.0,
-                            bottom_left: 18.0,
-                            bottom_right: 6.0,
-                        },
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                }),
-        ]
-        .width(Fill)
-        .into()
-    };
-
-    let assistant_turn = |stagger: f32, widths: &[(u16, u16)]| -> Element<'static, Message> {
-        let mut lines = column![].spacing(10).width(Fill);
-        for (i, (num, den)) in widths.iter().enumerate() {
-            lines = lines.push(frac_bar(
-                pal,
-                phase,
-                stagger + 0.04 + i as f32 * 0.035,
-                *num,
-                *den,
-                12.5,
-                5.0,
-            ));
-        }
-        row![
-            circle(pal, phase, stagger, 26.0),
-            column![
-                bar(pal, phase, stagger + 0.02, Length::Fixed(108.0), 11.0, 4.0),
-                lines,
-            ]
-            .spacing(12)
-            .width(Fill),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Start)
-        .width(Fill)
-        .into()
-    };
-
-    let turns = column![
-        user_bubble(0.0, 230.0, None),
-        assistant_turn(0.08, &[(10, 10), (9, 10), (10, 10), (7, 10)]),
-        user_bubble(0.24, 290.0, Some(165.0)),
-        assistant_turn(0.32, &[(10, 10), (8, 10), (6, 10)]),
-    ]
-    .spacing(26)
-    .width(Fill);
-
+/// 대화 이력 로딩처럼 본문 길이를 미리 단정하기 어려운 화면의 중앙 미니 스피너 + 문구.
+pub(crate) fn centered_spinner<'a>(
+    pal: &AppTheme,
+    phase: f32,
+    label: &'a str,
+) -> Element<'a, Message> {
+    let text_secondary = pal.text_secondary;
     container(
-        container(turns)
-            .max_width(CONTENT_MAX_WIDTH)
-            .width(Fill)
-            .padding(Padding {
-                top: 26.0,
-                right: 24.0,
-                bottom: 24.0,
-                left: 24.0,
-            }),
+        column![
+            spinner(pal, phase, 7.5),
+            text(label).size(13.5).color(text_secondary),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center),
     )
     .width(Fill)
     .height(Fill)
-    .center_x(Fill)
+    .center(Fill)
     .into()
 }
 
@@ -812,7 +748,7 @@ mod tests {
                 let _ = spinner_colored(&pal, pal.accent_fg, phase, 4.5);
                 let _ = inline(&pal, phase, "불러오는 중...", 13.0, pal.text_secondary);
                 let _ = inline_button(&pal, phase, "처리 중...", 12.5, pal.accent);
-                let _ = chat_history(&pal, phase);
+                let _ = centered_spinner(&pal, phase, "대화 이력을 불러오는 중...");
                 let _ = sidebar_conversations(&pal, phase);
                 let _ = library(&pal, phase);
                 let _ = image_tile(&pal, phase, 0.1, 164.0, 12.0);

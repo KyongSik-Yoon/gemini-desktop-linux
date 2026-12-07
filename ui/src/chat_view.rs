@@ -62,7 +62,7 @@ impl App {
         // 홈·섹션에서는 임시 채팅 아이콘을 배치한다.
         let in_active_conv = self.active_section == ActiveSection::Chat
             && self.active_conv_id.is_some()
-            && !self.messages.is_empty();
+            && (!self.messages.is_empty() || self.loading_history);
 
         let right_top_btn: Element<'_, Message> = if in_active_conv {
             let can_refresh =
@@ -264,7 +264,15 @@ impl App {
             ActiveSection::Gem(bot_id) => self.view_gem_landing(bot_id),
             ActiveSection::Chat => {
                 if self.loading_history {
-                    crate::loading::chat_history(pal, self.loading_phase)
+                    let loading_area = crate::loading::centered_spinner(
+                        pal,
+                        self.loading_phase,
+                        t(loc, "대화 이력을 불러오는 중..."),
+                    );
+                    column![loading_area, self.view_chat_composer_dock()]
+                        .width(Fill)
+                        .height(Fill)
+                        .into()
                 } else if self.messages.is_empty() {
                     self.view_welcome()
                 } else {
@@ -635,15 +643,23 @@ impl App {
         }
         let chat_area: Element<'_, Message> = chat_stack.into();
 
-        let composer_dock = container(
+        column![chat_area, self.view_chat_composer_dock()]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn view_chat_composer_dock(&self) -> Element<'_, Message> {
+        let pal = &self.palette;
+        container(
             column![
                 self.view_composer(false),
                 text(t(
                     self.locale,
                     "Gemini는 실수를 할 수 있으므로 다시 한번 확인하세요.",
                 ))
-                    .size(11)
-                    .color(pal.text_muted),
+                .size(11)
+                .color(pal.text_muted),
             ]
             .spacing(7)
             .align_x(Alignment::Center)
@@ -657,12 +673,8 @@ impl App {
             left: 24.0,
         })
         .center_x(Fill)
-        .width(Fill);
-
-        column![chat_area, composer_dock]
-            .width(Fill)
-            .height(Fill)
-            .into()
+        .width(Fill)
+        .into()
     }
 
     /// 원본과 동일한 라운드 카드 입력창: `Gemini에게 물어보기`, 좌측 `+`·`화면 공유`, 우측 `모델 ⌄`·`마이크/전송`.
