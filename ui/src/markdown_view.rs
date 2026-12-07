@@ -57,6 +57,7 @@ pub(crate) struct RenderContext<'a> {
     pub(crate) image_cache: &'a HashMap<String, image::Handle>,
     pub(crate) failed_images: &'a HashSet<String>,
     pub(crate) inflight_images: &'a HashSet<String>,
+    pub(crate) loading_phase: f32,
 }
 
 /// 마크다운 원문을 일반 마크다운·커스텀 GFM 표·생성 이미지·Canvas 플레이스홀더 블록으로 분할 보관한다.
@@ -2204,33 +2205,11 @@ impl<'p> GeminiMarkdownViewer<'p> {
             })
             .into()
         } else if ctx.inflight_images.contains(&cache_key) {
-            container(
-                row![
-                    Icon::Image.view(18.0, text_secondary),
-                    text(t(loc, "이미지 불러오는 중..."))
-                        .size(13)
-                        .color(text_secondary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+            crate::loading::markdown_image(
+                self.palette,
+                ctx.loading_phase,
+                t(loc, "이미지 불러오는 중..."),
             )
-            .width(Fill)
-            .height(Length::Fixed(180.0))
-            .center(Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bg_thought)),
-                border: Border {
-                    radius: iced::border::Radius {
-                        top_left: 13.0,
-                        top_right: 13.0,
-                        bottom_right: 0.0,
-                        bottom_left: 0.0,
-                    },
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            })
-            .into()
         } else {
             let retry_key = cache_key.clone();
             let unloaded_msg = crate::i18n::pick(

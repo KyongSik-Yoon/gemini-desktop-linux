@@ -124,6 +124,10 @@ impl App {
         let show_files = self.library_filter == "file";
 
         if self.library_items.is_empty() {
+            if self.library_loading {
+                body = body.push(crate::loading::library(pal, self.loading_phase));
+                return self.wrap_section_page(body);
+            }
             body = body.push(
                 container(
                     column![
@@ -240,9 +244,10 @@ impl App {
             ]
             .spacing(10);
 
-            for chunk in media.chunks(4) {
+            for (chunk_idx, chunk) in media.chunks(4).enumerate() {
                 let mut r = row![].spacing(6).width(Fill);
-                for it in chunk {
+                for (item_idx, it) in chunk.iter().enumerate() {
+                    let tile_stagger = ((chunk_idx * 4 + item_idx) % 8) as f32 * 0.04;
                     let thumb: Element<'_, Message> = if let Some(h) =
                         self.library_image_cache.get(&it.id)
                     {
@@ -272,6 +277,8 @@ impl App {
                         .height(Length::Fixed(164.0))
                         .center(Fill)
                         .into()
+                    } else if self.inflight_image_keys.contains(&it.id) {
+                        crate::loading::image_tile(pal, self.loading_phase, tile_stagger, 164.0, 0.0)
                     } else {
                         container(
                             column![
@@ -739,9 +746,10 @@ impl App {
             .spacing(10)
             .width(Fill);
 
-            for chunk in recent_imgs.chunks(4) {
+            for (chunk_idx, chunk) in recent_imgs.chunks(4).enumerate() {
                 let mut r = row![].spacing(8).width(Fill);
-                for it in chunk {
+                for (item_idx, it) in chunk.iter().enumerate() {
+                    let tile_stagger = ((chunk_idx * 4 + item_idx) % 8) as f32 * 0.04;
                     let preview_el: Element<'_, Message> = if let Some(h) =
                         self.library_image_cache.get(&it.id)
                     {
@@ -763,6 +771,8 @@ impl App {
                         .height(Length::Fixed(130.0))
                         .center(Fill)
                         .into()
+                    } else if self.inflight_image_keys.contains(&it.id) {
+                        crate::loading::image_tile(pal, self.loading_phase, tile_stagger, 130.0, 0.0)
                     } else {
                         container(Icon::Image.view(20.0, text_muted))
                             .width(Fill)
@@ -1086,19 +1096,28 @@ impl App {
         .spacing(8);
 
         if visible_schedules.is_empty() {
-            active_section = active_section.push(
-                container(
-                    text(t(
-                        loc,
-                        "표시할 예약 작업이 없습니다. 아래 추천 예약을 추가하거나 직접 만들어 보세요.",
-                    ))
-                    .size(13)
-                    .color(text_secondary),
-                )
-                .padding(20)
-                .width(Fill)
-                .style(move |_| group_card_style(bg_composer, border_subtle)),
-            );
+            if self.schedules_loading && self.schedules.is_empty() {
+                active_section = active_section.push(crate::loading::schedules_list(
+                    pal,
+                    self.loading_phase,
+                    3,
+                    0.0,
+                ));
+            } else {
+                active_section = active_section.push(
+                    container(
+                        text(t(
+                            loc,
+                            "표시할 예약 작업이 없습니다. 아래 추천 예약을 추가하거나 직접 만들어 보세요.",
+                        ))
+                        .size(13)
+                        .color(text_secondary),
+                    )
+                    .padding(20)
+                    .width(Fill)
+                    .style(move |_| group_card_style(bg_composer, border_subtle)),
+                );
+            }
         } else {
             let mut rows_col = column![].spacing(0);
             for (idx, s) in visible_schedules.iter().enumerate() {
@@ -1117,25 +1136,33 @@ impl App {
                 };
                 let is_running = self.running_schedule_id.as_deref() == Some(s.id.as_str());
 
-                let mut right_btns = row![
-                    button(
-                        row![
-                            Icon::Play.view(12.0, accent),
-                            text(if is_running {
-                                t(loc, "실행 중...")
-                            } else {
-                                t(loc, "지금 실행")
-                            })
+                let run_btn_content: Element<'_, Message> = if is_running {
+                    crate::loading::inline_button(
+                        pal,
+                        self.loading_phase,
+                        t(loc, "실행 중..."),
+                        12.0,
+                        accent,
+                    )
+                } else {
+                    row![
+                        Icon::Play.view(12.0, accent),
+                        text(t(loc, "지금 실행"))
                             .size(12)
                             .font(font_medium())
                             .color(accent),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press_maybe((!is_running).then_some(Message::RunScheduleNow(s.id.clone())))
-                    .padding([5, 10])
-                    .style(move |_, status| ghost_btn_style(status, accent_soft, accent, 10.0)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                let mut right_btns = row![
+                    button(run_btn_content)
+                        .on_press_maybe(
+                            (!is_running).then_some(Message::RunScheduleNow(s.id.clone()))
+                        )
+                        .padding([5, 10])
+                        .style(move |_, status| ghost_btn_style(status, accent_soft, accent, 10.0)),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center);
@@ -1228,11 +1255,25 @@ impl App {
         .spacing(8);
 
         if self.recommended_schedules.is_empty() {
-            rec_section = rec_section.push(
-                text(t(loc, "서버 추천 예약 목록을 불러오는 중입니다."))
-                    .size(12.5)
-                    .color(text_muted),
-            );
+            if self.schedules_loading {
+                rec_section = rec_section.push(crate::loading::schedules_list(
+                    pal,
+                    self.loading_phase,
+                    3,
+                    0.20,
+                ));
+            } else {
+                rec_section = rec_section.push(
+                    container(
+                        text(t(loc, "표시할 추천 예약이 없습니다."))
+                            .size(12.5)
+                            .color(text_muted),
+                    )
+                    .padding(18)
+                    .width(Fill)
+                    .style(move |_| group_card_style(bg_composer, border_subtle)),
+                );
+            }
         } else {
             let mut rec_rows = column![].spacing(0);
             for (idx, rec) in self.recommended_schedules.iter().enumerate() {
@@ -1605,7 +1646,22 @@ impl App {
 
         // 3열 대형 카드 그리드 (공식 앱 1:1)
         let mut grid = column![].spacing(14);
-        for chunk in self.notebooks.chunks(3) {
+        if self.notebooks.is_empty() && self.notebooks_loading {
+            grid = grid.push(crate::loading::notebooks_grid(pal, self.loading_phase));
+        } else if self.notebooks.is_empty() && !self.notebook_editor_open {
+            grid = grid.push(
+                container(
+                    text(t(loc, "표시할 노트북이 없습니다."))
+                        .size(13.5)
+                        .color(text_secondary),
+                )
+                .padding(28)
+                .width(Fill)
+                .center_x(Fill)
+                .style(move |_| card_style(bg_composer, border_subtle)),
+            );
+        } else {
+            for chunk in self.notebooks.chunks(3) {
             let mut r = row![].spacing(14).width(Fill);
             for nb in chunk {
                 let selected = self.notebook_editor_open
@@ -1700,10 +1756,11 @@ impl App {
                     }),
                 );
             }
-            for _ in chunk.len()..3 {
-                r = r.push(space::horizontal().width(Fill));
+                for _ in chunk.len()..3 {
+                    r = r.push(space::horizontal().width(Fill));
+                }
+                grid = grid.push(r);
             }
-            grid = grid.push(r);
         }
 
         let mut page = column![header].spacing(18);
@@ -1956,16 +2013,20 @@ impl App {
 
         let mut grid = column![].spacing(12);
         if self.bots.is_empty() {
-            grid = grid.push(
-                container(
-                    text(t(loc, "사용 가능한 Gem 목록을 불러오는 중입니다..."))
-                        .size(13.5)
-                        .color(text_secondary),
-                )
-                .padding(24)
-                .width(Fill)
-                .style(move |_| card_style(bg_composer, border_subtle)),
-            );
+            if self.bots_loading {
+                grid = grid.push(crate::loading::gems_grid(pal, self.loading_phase));
+            } else {
+                grid = grid.push(
+                    container(
+                        text(t(loc, "표시할 Gem이 없습니다."))
+                            .size(13.5)
+                            .color(text_secondary),
+                    )
+                    .padding(24)
+                    .width(Fill)
+                    .style(move |_| card_style(bg_composer, border_subtle)),
+                );
+            }
         } else {
             for pair in self.bots.chunks(2) {
                 let mut r = row![].spacing(12).width(Fill);
@@ -2062,6 +2123,12 @@ impl App {
         let text_secondary = pal.text_secondary;
 
         let Some(bot) = self.find_bot(bot_id) else {
+            if self.bots_loading {
+                return self.wrap_section_page(column![crate::loading::gem_landing(
+                    pal,
+                    self.loading_phase
+                )]);
+            }
             return self.wrap_section_page(column![
                 text(t(loc, "선택한 Gem을 찾을 수 없습니다."))
                     .size(15)
@@ -3215,10 +3282,12 @@ impl App {
                     );
                 }
             }
+        } else if self.usage_loading {
+            rows_col = rows_col.push(crate::loading::usage_limits(pal, self.loading_phase));
         } else {
             rows_col = rows_col.push(
                 container(
-                    text(t(loc, "불러오는 중..."))
+                    text(t(loc, "사용량 한도 정보를 불러올 수 없습니다."))
                         .size(13.5)
                         .color(text_secondary),
                 )

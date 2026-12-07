@@ -315,38 +315,53 @@ impl App {
             left: 0.0,
         });
         if filtered.is_empty() {
-            conv_col = conv_col.push(
-                container(
-                    text(t(loc, "표시할 대화가 없습니다"))
-                        .size(12)
-                        .color(text_muted),
-                )
-                .padding([12, 10]),
-            );
+            if self.conversations_loading && self.conversations.is_empty() {
+                conv_col = conv_col.push(crate::loading::sidebar_conversations(
+                    pal,
+                    self.loading_phase,
+                ));
+            } else {
+                conv_col = conv_col.push(
+                    container(
+                        text(t(loc, "표시할 대화가 없습니다"))
+                            .size(12)
+                            .color(text_muted),
+                    )
+                    .padding([12, 10]),
+                );
+            }
         } else {
             for c in filtered {
                 conv_col = conv_col.push(self.view_conv_item(c));
             }
             if self.conversations_next_page_token.is_some() {
-                let load_lbl = if self.loading_more_conversations {
-                    t(loc, "불러오는 중...")
+                let load_content: Element<'_, Message> = if self.loading_more_conversations {
+                    crate::loading::inline_button(
+                        pal,
+                        self.loading_phase,
+                        t(loc, "불러오는 중..."),
+                        12.0,
+                        text_secondary,
+                    )
                 } else {
-                    t(loc, "이전 대화 더 불러오기")
+                    text(t(loc, "이전 대화 더 불러오기"))
+                        .size(12)
+                        .font(font_medium())
+                        .color(text_secondary)
+                        .into()
                 };
                 conv_col = conv_col.push(
                     container(
-                        button(
-                            text(load_lbl)
-                                .size(12)
-                                .font(font_medium())
-                                .color(text_secondary),
-                        )
-                        .on_press(Message::LoadMoreConversations)
-                        .width(Fill)
-                        .padding([7, 10])
-                        .style(move |_, status| {
-                            ghost_btn_style(status, bg_hover, text_secondary, 12.0)
-                        }),
+                        button(load_content)
+                            .on_press_maybe(
+                                (!self.loading_more_conversations)
+                                    .then_some(Message::LoadMoreConversations),
+                            )
+                            .width(Fill)
+                            .padding([7, 10])
+                            .style(move |_, status| {
+                                ghost_btn_style(status, bg_hover, text_secondary, 12.0)
+                            }),
                     )
                     .padding(Padding {
                         top: 6.0,
@@ -433,45 +448,68 @@ impl App {
         } else {
             t(loc, "Gemini 사용자")
         };
-        let tier_label = if !self.profile.tier.is_empty() {
-            self.profile.tier.as_str()
-        } else if self.daemon_connected {
-            t(loc, "연결됨")
-        } else {
-            t(loc, "오프라인")
-        };
-        let (remote_dot_color, remote_status_label) = if !self.remote_status.current_tool.is_empty()
-        {
-            let tool = truncate_single_line(&self.remote_status.current_tool, 10);
-            (
-                accent,
-                match loc {
-                    crate::i18n::Locale::Ko => format!("실행 중: {tool}"),
-                    crate::i18n::Locale::En => format!("Running: {tool}"),
-                    crate::i18n::Locale::Ja => format!("実行中: {tool}"),
-                    crate::i18n::Locale::Zh => format!("运行中: {tool}"),
-                },
+        let status_row: Element<'_, Message> = if self.daemon_connecting {
+            crate::loading::inline(
+                pal,
+                self.loading_phase,
+                t(loc, "데몬 연결 중..."),
+                11.0,
+                text_secondary,
             )
-        } else if self.remote_status.remote_enabled && self.remote_status.punctual_connected {
-            (pal.success, t(loc, "원격 연결됨").to_string())
-        } else if self.remote_status.remote_enabled {
-            (text_muted, t(loc, "원격 대기").to_string())
-        } else if self.daemon_connected {
-            (text_muted, t(loc, "원격 꺼짐").to_string())
         } else {
-            (pal.danger, t(loc, "데몬 끊김").to_string())
+            let tier_label = if !self.profile.tier.is_empty() {
+                self.profile.tier.as_str()
+            } else if self.daemon_connected {
+                t(loc, "연결됨")
+            } else {
+                t(loc, "오프라인")
+            };
+            let (remote_dot_color, remote_status_label) =
+                if !self.remote_status.current_tool.is_empty() {
+                    let tool = truncate_single_line(&self.remote_status.current_tool, 10);
+                    (
+                        accent,
+                        match loc {
+                            crate::i18n::Locale::Ko => format!("실행 중: {tool}"),
+                            crate::i18n::Locale::En => format!("Running: {tool}"),
+                            crate::i18n::Locale::Ja => format!("実行中: {tool}"),
+                            crate::i18n::Locale::Zh => format!("运行中: {tool}"),
+                        },
+                    )
+                } else if self.remote_status.remote_enabled && self.remote_status.punctual_connected
+                {
+                    (pal.success, t(loc, "원격 연결됨").to_string())
+                } else if self.remote_status.remote_enabled {
+                    (text_muted, t(loc, "원격 대기").to_string())
+                } else if self.daemon_connected {
+                    (text_muted, t(loc, "원격 꺼짐").to_string())
+                } else {
+                    (pal.danger, t(loc, "데몬 끊김").to_string())
+                };
+            let remote_dot = container(space::horizontal())
+                .width(Length::Fixed(7.0))
+                .height(Length::Fixed(7.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(remote_dot_color)),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                });
+            row![
+                text(tier_label).size(11.0).color(text_secondary),
+                text("·").size(11.0).color(text_muted),
+                remote_dot,
+                text(remote_status_label)
+                    .size(11.0)
+                    .color(text_secondary)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
         };
-        let remote_dot = container(space::horizontal())
-            .width(Length::Fixed(7.0))
-            .height(Length::Fixed(7.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(remote_dot_color)),
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            });
 
         let profile_trigger = button(
             row![
@@ -485,17 +523,7 @@ impl App {
                         .font(font_medium())
                         .color(text_strong)
                         .wrapping(text::Wrapping::None),
-                    row![
-                        text(tier_label).size(11.0).color(text_secondary),
-                        text("·").size(11.0).color(text_muted),
-                        remote_dot,
-                        text(remote_status_label)
-                            .size(11.0)
-                            .color(text_secondary)
-                            .wrapping(text::Wrapping::None),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
+                    status_row,
                 ]
                 .spacing(2),
             ]

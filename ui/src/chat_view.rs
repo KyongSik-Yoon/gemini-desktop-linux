@@ -77,8 +77,13 @@ impl App {
             } else {
                 t(loc, "대화 새로고침 (Ctrl+R)")
             };
+            let refresh_inner: Element<'_, Message> = if self.refreshing_conversation {
+                crate::loading::spinner(pal, self.loading_phase, 4.0)
+            } else {
+                Icon::Refresh.view(17.5, refresh_fg).into()
+            };
             let refresh_btn = tooltip(
-                button(container(Icon::Refresh.view(17.5, refresh_fg)).center(Fill))
+                button(container(refresh_inner).center(Fill))
                     .on_press_maybe(can_refresh.then_some(Message::RefreshActiveConversation))
                     .width(Length::Fixed(36.0))
                     .height(Length::Fixed(36.0))
@@ -169,6 +174,9 @@ impl App {
 
         // 본문 영역 조립
         let mut body = column![top_bar].width(Fill).height(Fill);
+        if self.is_main_content_loading() {
+            body = body.push(crate::loading::top_bar(pal, self.loading_phase));
+        }
 
         if self.file_hovering {
             body = body.push(
@@ -256,13 +264,7 @@ impl App {
             ActiveSection::Gem(bot_id) => self.view_gem_landing(bot_id),
             ActiveSection::Chat => {
                 if self.loading_history {
-                    container(
-                        text(t(loc, "대화 이력을 불러오는 중..."))
-                            .size(14)
-                            .color(text_secondary),
-                    )
-                    .center(Fill)
-                    .into()
+                    crate::loading::chat_history(pal, self.loading_phase)
                 } else if self.messages.is_empty() {
                     self.view_welcome()
                 } else {
@@ -790,22 +792,27 @@ impl App {
             .height(Length::Fixed(34.0))
             .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 17.0));
 
-        let screen_label = if self.screen_capturing {
-            t(loc, "캡처 중...")
+        let screen_btn_content: Element<'_, Message> = if self.screen_capturing {
+            crate::loading::inline_button(
+                pal,
+                self.loading_phase,
+                t(loc, "캡처 중..."),
+                13.0,
+                text_primary,
+            )
         } else {
-            t(loc, "화면 공유")
-        };
-        let screen_btn = button(
             row![
                 Icon::ScreenShare.view(16.0, text_primary),
-                text(screen_label)
+                text(t(loc, "화면 공유"))
                     .size(13)
                     .font(font_medium())
                     .color(text_primary),
             ]
             .spacing(6)
-            .align_y(Alignment::Center),
-        )
+            .align_y(Alignment::Center)
+            .into()
+        };
+        let screen_btn = button(screen_btn_content)
         .on_press(Message::StartScreenCapture)
         .padding([6, 13])
         .style(move |_, status| {
@@ -1390,17 +1397,21 @@ impl App {
                     }
 
                     if !msg.thoughts.is_empty() {
+                        let is_thinking_live =
+                            !msg.thoughts_expanded && is_streaming_here && msg.raw_text.is_empty();
                         let toggle_label = if msg.thoughts_expanded {
                             t(loc, "사고 과정 숨기기")
-                        } else if is_streaming_here && msg.raw_text.is_empty() {
+                        } else if is_thinking_live {
                             t(loc, "생각하는 중...")
                         } else {
                             t(loc, "사고 과정 표시")
                         };
-                        let toggle_icon = if msg.thoughts_expanded {
-                            Icon::ChevronUp.view(14.0, text_secondary)
+                        let toggle_icon: Element<'_, Message> = if is_thinking_live {
+                            crate::loading::spinner(pal, self.loading_phase, 4.0)
+                        } else if msg.thoughts_expanded {
+                            Icon::ChevronUp.view(14.0, text_secondary).into()
                         } else {
-                            Icon::ChevronDown.view(14.0, text_secondary)
+                            Icon::ChevronDown.view(14.0, text_secondary).into()
                         };
                         header = header.push(
                             button(
@@ -1790,11 +1801,13 @@ impl App {
                     } else {
                         t(loc, "생각하는 중...")
                     };
-                    content = content.push(
-                        text(waiting_msg)
-                            .size(14)
-                            .color(text_secondary),
-                    );
+                    content = content.push(crate::loading::inline(
+                        pal,
+                        self.loading_phase,
+                        waiting_msg,
+                        14.0,
+                        text_secondary,
+                    ));
                 } else if has_body {
                     if !msg.raw_text.is_empty()
                         || !msg.generated_images.is_empty()
@@ -1814,6 +1827,7 @@ impl App {
                                 image_cache: &self.library_image_cache,
                                 failed_images: &self.failed_image_keys,
                                 inflight_images: &self.inflight_image_keys,
+                                loading_phase: self.loading_phase,
                             },
                         );
                         content = content.push(md_view);
@@ -2059,19 +2073,24 @@ impl App {
                         );
                         if !self.temporary_chat {
                             let is_branching = self.branching_msg_idx == Some(idx);
-                            let mut branch_btn = button(
+                            let branch_content: Element<'_, Message> = if is_branching {
+                                crate::loading::inline_button(
+                                    pal,
+                                    self.loading_phase,
+                                    t(loc, "분기 중..."),
+                                    12.0,
+                                    accent,
+                                )
+                            } else {
                                 row![
-                                    Icon::Branch.view(
-                                        13.0,
-                                        if is_branching { accent } else { text_secondary },
-                                    ),
-                                    text(t(loc, if is_branching { "분기 중..." } else { "분기" }))
-                                        .size(12)
-                                        .color(if is_branching { accent } else { text_secondary }),
+                                    Icon::Branch.view(13.0, text_secondary),
+                                    text(t(loc, "분기")).size(12).color(text_secondary),
                                 ]
                                 .spacing(5)
-                                .align_y(Alignment::Center),
-                            )
+                                .align_y(Alignment::Center)
+                                .into()
+                            };
+                            let mut branch_btn = button(branch_content)
                             .padding([4, 10])
                             .style(move |_, status| {
                                 ghost_btn_style(

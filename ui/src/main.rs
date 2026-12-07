@@ -5,6 +5,7 @@ mod glow;
 mod i18n;
 mod icons;
 mod ipc;
+mod loading;
 mod markdown_view;
 mod modals;
 mod pages;
@@ -292,6 +293,7 @@ pub(crate) struct App {
 
     // 데몬 · 계정 프로필 · 등록 기기 · 원격 제어 상태
     pub(crate) daemon_connected: bool,
+    pub(crate) daemon_connecting: bool,
     pub(crate) daemon_label: String,
     pub(crate) profile: UserProfile,
     pub(crate) avatar_handle: Option<image::Handle>,
@@ -303,6 +305,7 @@ pub(crate) struct App {
     pub(crate) remote_busy: bool,
     pub(crate) folder_input_draft: String,
     pub(crate) usage_info: Option<UsageInfo>,
+    pub(crate) usage_loading: bool,
     pub(crate) quota_info: Option<GeminiQuotaResult>,
     pub(crate) skills: Vec<RemoteSkill>,
     pub(crate) skills_loading: bool,
@@ -343,6 +346,7 @@ pub(crate) struct App {
     // 모델 선택기 · 사고 수준 · 도구/기능 모드 · 맞춤설정
     pub(crate) mode_picker_title: String,
     pub(crate) models: Vec<BardModeOption>,
+    pub(crate) models_loading: bool,
     pub(crate) selected_model_id: Option<String>,
     pub(crate) model_menu_open: bool,
     pub(crate) thinking_level: i32,
@@ -357,13 +361,16 @@ pub(crate) struct App {
 
     // Gems / 노트북 / 예약 / 라이브러리
     pub(crate) bots: Vec<BotSummary>,
+    pub(crate) bots_loading: bool,
     pub(crate) active_bot_id: Option<String>,
     pub(crate) notebooks: Vec<Notebook>,
+    pub(crate) notebooks_loading: bool,
     pub(crate) editing_notebook: Notebook,
     pub(crate) notebook_editor_open: bool,
     pub(crate) notebook_notes_editor: text_editor::Content,
     pub(crate) schedules: Vec<ScheduledTask>,
     pub(crate) recommended_schedules: Vec<RecommendedSchedule>,
+    pub(crate) schedules_loading: bool,
     pub(crate) sched_filter: String,
     pub(crate) sched_options_open: bool,
     pub(crate) sched_title_draft: String,
@@ -372,6 +379,7 @@ pub(crate) struct App {
     pub(crate) sched_time_draft: String,
     pub(crate) running_schedule_id: Option<String>,
     pub(crate) library_items: Vec<LibraryEntry>,
+    pub(crate) library_loading: bool,
     pub(crate) library_filter: String,
     pub(crate) library_image_cache: HashMap<String, image::Handle>,
     library_image_sizes: HashMap<String, usize>,
@@ -395,6 +403,7 @@ pub(crate) struct App {
 
     // 대화 상태
     pub(crate) conversations: Vec<ConversationSummary>,
+    pub(crate) conversations_loading: bool,
     pub(crate) conversations_next_page_token: Option<String>,
     pub(crate) loading_more_conversations: bool,
     conv_list_seq: u64,
@@ -426,6 +435,9 @@ pub(crate) struct App {
 
     pub(crate) loading_history: bool,
     pub(crate) refreshing_conversation: bool,
+    pub(crate) loading_phase: f32,
+    loading_origin: Option<Instant>,
+    loading_last_frame: Option<Instant>,
     last_conv_refresh_at: Option<Instant>,
     preserve_scroll_on_turns_load: bool,
     remote_in_progress_convs: HashSet<String>,
@@ -458,6 +470,7 @@ pub(crate) struct App {
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Tick,
+    LoadingFrame(Instant),
     OmarchyThemeChanged(String),
     SystemThemeChanged(iced::theme::Mode),
     RuntimeEvent(Event),
@@ -719,6 +732,7 @@ impl App {
             locale,
             system_dark_fallback: false,
             daemon_connected: false,
+            daemon_connecting: true,
             daemon_label: t(locale, "데몬 연결 중...").into(),
             profile: UserProfile::default(),
             avatar_handle: None,
@@ -730,6 +744,7 @@ impl App {
             remote_busy: false,
             folder_input_draft: String::new(),
             usage_info: None,
+            usage_loading: true,
             quota_info: None,
             skills: Vec::new(),
             skills_loading: false,
@@ -766,6 +781,7 @@ impl App {
             local_tz_offset_secs: detect_local_tz_offset_secs(),
             mode_picker_title: String::new(),
             models: Vec::new(),
+            models_loading: true,
             selected_model_id: None,
             model_menu_open: false,
             thinking_level: THINKING_MEDIUM,
@@ -778,13 +794,16 @@ impl App {
             personalize_search: String::new(),
             mention_query: None,
             bots: Vec::new(),
+            bots_loading: true,
             active_bot_id: None,
             notebooks: Vec::new(),
+            notebooks_loading: true,
             editing_notebook: Notebook::default(),
             notebook_editor_open: false,
             notebook_notes_editor: text_editor::Content::new(),
             schedules: Vec::new(),
             recommended_schedules: Vec::new(),
+            schedules_loading: true,
             sched_filter: "all".into(),
             sched_options_open: false,
             sched_title_draft: String::new(),
@@ -793,6 +812,7 @@ impl App {
             sched_time_draft: "09:00".into(),
             running_schedule_id: None,
             library_items: Vec::new(),
+            library_loading: false,
             library_filter: "all".into(),
             library_image_cache: HashMap::new(),
             library_image_sizes: HashMap::new(),
@@ -812,6 +832,7 @@ impl App {
             video_category: "all".into(),
             video_selected_template: None,
             conversations: Vec::new(),
+            conversations_loading: true,
             conversations_next_page_token: None,
             loading_more_conversations: false,
             conv_list_seq: 0,
@@ -838,6 +859,9 @@ impl App {
             recording_seconds: 0,
             loading_history: false,
             refreshing_conversation: false,
+            loading_phase: loading::STATIC_PHASE,
+            loading_origin: None,
+            loading_last_frame: None,
             last_conv_refresh_at: None,
             preserve_scroll_on_turns_load: false,
             remote_in_progress_convs: HashSet::new(),
@@ -1153,7 +1177,135 @@ impl App {
             subs.push(Subscription::run(watch_omarchy_theme).map(Message::OmarchyThemeChanged));
         }
 
+        // 화면에 로딩 위젯(스켈레톤·미니 스피너·진행선)이 실제로 떠 있을 때만 프레임 구독을 켠다.
+        if !cfg!(test) && self.is_loading_visible() {
+            subs.push(window::frames().map(Message::LoadingFrame));
+        }
+
         Subscription::batch(subs)
+    }
+
+    fn has_visible_chat_inflight_image(&self) -> bool {
+        if self.inflight_image_keys.is_empty() {
+            return false;
+        }
+        self.messages.iter().any(|msg| {
+            msg.generated_images.iter().any(|img| {
+                let key = markdown_view::generated_image_cache_key(&img.url);
+                self.inflight_image_keys.contains(&key)
+            })
+        })
+    }
+
+    fn has_visible_library_inflight_image(&self) -> bool {
+        if self.inflight_image_keys.is_empty()
+            || !matches!(self.library_filter.as_str(), "all" | "image")
+        {
+            return false;
+        }
+        self.library_items.iter().any(|it| {
+            matches!(it.kind.as_str(), "image" | "video" | "audio")
+                && self.inflight_image_keys.contains(&it.id)
+        })
+    }
+
+    fn has_visible_images_inflight_image(&self) -> bool {
+        if self.inflight_image_keys.is_empty() {
+            return false;
+        }
+        self.library_items
+            .iter()
+            .filter(|it| it.kind == "image")
+            .take(8)
+            .any(|it| self.inflight_image_keys.contains(&it.id))
+    }
+
+    fn is_streaming_waiting_indicator_visible(&self) -> bool {
+        if !self.is_streaming {
+            return false;
+        }
+        let Some(last) = self.messages.last() else {
+            return false;
+        };
+        if last.role != Role::Model {
+            return false;
+        }
+        let has_body = !last.raw_text.is_empty()
+            || !last.generated_images.is_empty()
+            || !last.artifacts.is_empty()
+            || last.follow_up.is_some()
+            || last.elicitations.is_some();
+        !has_body || (!last.thoughts.is_empty() && !last.thoughts_expanded && last.raw_text.is_empty())
+    }
+
+    /// 현재 활성 메인 섹션에서 상단 2px 진행선을 띄울 수준의 로딩이 진행 중인지 판별한다.
+    pub(crate) fn is_main_content_loading(&self) -> bool {
+        match &self.active_section {
+            ActiveSection::Chat => self.loading_history || self.refreshing_conversation,
+            ActiveSection::Library => self.library_loading && self.library_items.is_empty(),
+            ActiveSection::Schedules => {
+                self.schedules_loading
+                    && (self.schedules.is_empty() || self.recommended_schedules.is_empty())
+            }
+            ActiveSection::Notebooks => self.notebooks_loading && self.notebooks.is_empty(),
+            ActiveSection::GemsHub => self.bots_loading && self.bots.is_empty(),
+            ActiveSection::Gem(bot_id) => self.find_bot(bot_id).is_none() && self.bots_loading,
+            ActiveSection::UsageLimits => self.usage_loading && self.usage_info.is_none(),
+            ActiveSection::Personalize => {
+                self.personalize_tab == "skills" && self.skills_loading
+            }
+            ActiveSection::Images | ActiveSection::Student | ActiveSection::Videos => false,
+        }
+    }
+
+    /// 현재 화면에 로딩 UI(스켈레톤·미니 스피너·진행선)가 실제로 표시 중인지 판별한다.
+    /// 창이 트레이로 숨겨져 있거나 모든 로딩이 종료·오류 처리되면 즉시 false를 반환한다.
+    pub(crate) fn is_loading_visible(&self) -> bool {
+        if self.main_window.is_none() {
+            return false;
+        }
+        if self.sidebar_open {
+            if self.daemon_connecting {
+                return true;
+            }
+            if self.conversations_loading && self.conversations.is_empty() {
+                return true;
+            }
+            if self.loading_more_conversations
+                && self.conversations_next_page_token.is_some()
+                && !self.conversations.is_empty()
+            {
+                return true;
+            }
+        }
+        if self.search_modal_open && self.search_loading {
+            return true;
+        }
+        if self.settings_modal_open
+            && ((self.usage_loading && self.usage_info.is_none())
+                || self.skills_loading
+                || self.remote_busy)
+        {
+            return true;
+        }
+        if self.model_menu_open && self.models_loading && self.picker_models().is_empty() {
+            return true;
+        }
+        if self.is_main_content_loading() {
+            return true;
+        }
+        match &self.active_section {
+            ActiveSection::Chat => {
+                self.screen_capturing
+                    || self.branching_msg_idx.is_some()
+                    || self.is_streaming_waiting_indicator_visible()
+                    || self.has_visible_chat_inflight_image()
+            }
+            ActiveSection::Library => self.has_visible_library_inflight_image(),
+            ActiveSection::Images => self.has_visible_images_inflight_image(),
+            ActiveSection::Schedules => self.running_schedule_id.is_some(),
+            _ => false,
+        }
     }
 
     fn scroll_to_bottom() -> Task<Message> {
@@ -1284,6 +1436,7 @@ impl App {
 
     fn reload_conversations(&mut self) -> Task<Message> {
         self.conv_list_seq = self.conv_list_seq.wrapping_add(1);
+        self.conversations_loading = true;
         self.loading_more_conversations = false;
         Task::perform(ipc::list_conversations(60), Message::ConversationsLoaded)
     }
@@ -1321,6 +1474,12 @@ impl App {
 
     fn refresh_all_data(&mut self, include_recovery_init: bool) -> Task<Message> {
         self.error_banner = None;
+        self.usage_loading = true;
+        self.models_loading = true;
+        self.bots_loading = true;
+        self.notebooks_loading = true;
+        self.schedules_loading = true;
+        self.library_loading = true;
         let conv_task = self.reload_conversations();
         let mut tasks = vec![
             Task::perform(ipc::health(), Message::HealthLoaded),
@@ -1345,6 +1504,7 @@ impl App {
     }
 
     fn recover_daemon_if_disconnected(&mut self, device_name: &str) -> Task<Message> {
+        self.daemon_connecting = false;
         if self.daemon_connected {
             return Task::none();
         }
@@ -1599,6 +1759,7 @@ impl App {
                 _ => Task::none(),
             },
             Message::HealthLoaded(Ok(h)) => {
+                self.daemon_connecting = false;
                 self.daemon_connected = h.ok;
                 self.daemon_label = if h.ok {
                     h.device_name.clone()
@@ -1617,6 +1778,7 @@ impl App {
                 Task::none()
             }
             Message::HealthLoaded(Err(e)) => {
+                self.daemon_connecting = false;
                 self.daemon_connected = false;
                 self.daemon_label = t(self.locale, "데몬 미연결").into();
                 self.error_banner = Some(match self.locale {
@@ -1648,6 +1810,7 @@ impl App {
             }
             Message::AvatarLoaded(Err(_)) => Task::none(),
             Message::ModelsLoaded(Ok(res)) => {
+                self.models_loading = false;
                 self.mode_picker_title = res.mode_picker_title;
                 if self.profile.tier.is_empty() && !res.tier.is_empty() {
                     self.profile.tier = res.tier;
@@ -1665,12 +1828,19 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ModelsLoaded(Err(_)) => Task::none(),
+            Message::ModelsLoaded(Err(_)) => {
+                self.models_loading = false;
+                Task::none()
+            }
             Message::BotsLoaded(Ok(res)) => {
+                self.bots_loading = false;
                 self.bots = res.bots;
                 Task::none()
             }
-            Message::BotsLoaded(Err(_)) => Task::none(),
+            Message::BotsLoaded(Err(_)) => {
+                self.bots_loading = false;
+                Task::none()
+            }
             Message::DevicesLoaded(Ok(res)) => {
                 self.devices = res.devices;
                 self.ensure_selected_device();
@@ -1917,17 +2087,26 @@ impl App {
                 Task::none()
             }
             Message::NotebooksLoaded(Ok(res)) => {
+                self.notebooks_loading = false;
                 self.notebooks = res.notebooks;
                 Task::none()
             }
-            Message::NotebooksLoaded(Err(_)) => Task::none(),
+            Message::NotebooksLoaded(Err(_)) => {
+                self.notebooks_loading = false;
+                Task::none()
+            }
             Message::SchedulesLoaded(Ok(res)) => {
+                self.schedules_loading = false;
                 self.schedules = res.schedules;
                 self.recommended_schedules = res.recommended;
                 Task::none()
             }
-            Message::SchedulesLoaded(Err(_)) => Task::none(),
+            Message::SchedulesLoaded(Err(_)) => {
+                self.schedules_loading = false;
+                Task::none()
+            }
             Message::LibraryLoaded(Ok(res)) => {
+                self.library_loading = false;
                 self.library_items = res.items;
                 if self.main_window.is_some()
                     && matches!(
@@ -1940,7 +2119,10 @@ impl App {
                     Task::none()
                 }
             }
-            Message::LibraryLoaded(Err(_)) => Task::none(),
+            Message::LibraryLoaded(Err(_)) => {
+                self.library_loading = false;
+                Task::none()
+            }
             Message::LibraryImageLoaded(id, Ok(bytes)) => {
                 self.inflight_image_keys.remove(&id);
                 if self.main_window.is_none() {
@@ -2026,10 +2208,14 @@ impl App {
                 Task::none()
             }
             Message::UsageLoaded(Ok(u)) => {
+                self.usage_loading = false;
                 self.usage_info = Some(u);
                 Task::none()
             }
-            Message::UsageLoaded(Err(_)) => Task::none(),
+            Message::UsageLoaded(Err(_)) => {
+                self.usage_loading = false;
+                Task::none()
+            }
             Message::QuotaLoaded(Ok(q)) => {
                 self.quota_info = Some(q);
                 Task::none()
@@ -2212,21 +2398,32 @@ impl App {
                 }
                 self.active_section = sec.clone();
                 match sec {
-                    ActiveSection::Library | ActiveSection::Images => Task::batch([
-                        Task::perform(ipc::list_library(), Message::LibraryLoaded),
-                        self.preload_library_images(),
-                    ]),
+                    ActiveSection::Library | ActiveSection::Images => {
+                        self.library_loading = true;
+                        Task::batch([
+                            Task::perform(ipc::list_library(), Message::LibraryLoaded),
+                            self.preload_library_images(),
+                        ])
+                    }
                     ActiveSection::Schedules => {
+                        self.schedules_loading = true;
                         Task::perform(ipc::list_schedules(), Message::SchedulesLoaded)
                     }
                     ActiveSection::Notebooks => {
+                        self.notebooks_loading = true;
                         Task::perform(ipc::list_notebooks(), Message::NotebooksLoaded)
                     }
-                    ActiveSection::GemsHub => Task::perform(ipc::list_bots(), Message::BotsLoaded),
-                    ActiveSection::UsageLimits => Task::batch([
-                        Task::perform(ipc::get_usage(), Message::UsageLoaded),
-                        Task::perform(ipc::get_quota(), Message::QuotaLoaded),
-                    ]),
+                    ActiveSection::GemsHub => {
+                        self.bots_loading = true;
+                        Task::perform(ipc::list_bots(), Message::BotsLoaded)
+                    }
+                    ActiveSection::UsageLimits => {
+                        self.usage_loading = true;
+                        Task::batch([
+                            Task::perform(ipc::get_usage(), Message::UsageLoaded),
+                            Task::perform(ipc::get_quota(), Message::QuotaLoaded),
+                        ])
+                    }
                     ActiveSection::Personalize => {
                         if !self.skills_loaded && !self.skills_loading {
                             self.skills_loading = true;
@@ -2391,6 +2588,7 @@ impl App {
                 self.filter_menu_open = false;
                 self.conv_menu_target = None;
                 self.conv_menu_notebook_sub = false;
+                self.usage_loading = true;
                 let mut tasks = vec![
                     Task::perform(ipc::list_devices(), Message::DevicesLoaded),
                     Task::perform(ipc::get_remote_status(), Message::RemoteStatusLoaded),
@@ -2626,12 +2824,14 @@ impl App {
             Message::ConversationsLoaded(Ok(res)) => {
                 self.conv_list_seq = self.conv_list_seq.wrapping_add(1);
                 self.conversations = res.conversations;
+                self.conversations_loading = false;
                 self.conversations_next_page_token =
                     (!res.next_page_token.is_empty()).then_some(res.next_page_token);
                 self.loading_more_conversations = false;
                 Task::none()
             }
             Message::ConversationsLoaded(Err(e)) => {
+                self.conversations_loading = false;
                 self.loading_more_conversations = false;
                 self.error_banner = Some(format!(
                     "{}: {e}",
@@ -2750,6 +2950,19 @@ impl App {
             Message::RefreshActiveConversation => self.refresh_active_conversation(true),
             Message::PulseTick => {
                 self.in_progress_pulse_phase = (self.in_progress_pulse_phase + 1) % 4;
+                Task::none()
+            }
+            Message::LoadingFrame(now) => {
+                if self.loading_last_frame.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) > Duration::from_millis(500)
+                }) {
+                    self.loading_origin = Some(now);
+                }
+                self.loading_last_frame = Some(now);
+                let origin = *self.loading_origin.get_or_insert(now);
+                self.loading_phase =
+                    (now.saturating_duration_since(origin).as_secs_f32() / loading::CYCLE_SECS)
+                        .fract();
                 Task::none()
             }
             Message::TurnsLoaded(seq, conv_id, Ok(res)) => {
@@ -6480,5 +6693,260 @@ mod url_safety_tests {
         assert!(app.is_conv_summary_in_progress(&app.conversations[1]));
         app.is_streaming = false;
         assert!(!app.has_any_in_progress_conversation());
+    }
+
+    #[test]
+    fn 로딩_가시성_판별_및_완료_오류시_즉시_해제() {
+        use super::{
+            ActiveSection, BotsResponse, ChatMessage, GeneratedImage, HealthResponse, LibraryEntry,
+            LibraryResponse, ListConversationsResponse, ListSkillsResponse, ModelsResponse,
+            NotebooksResponse, Role, SchedulesResponse, UsageInfo, markdown_view,
+        };
+        use iced::window;
+
+        let (mut app, _) = App::new(true);
+        // 창이 트레이로 숨겨져 있으면 어떤 로딩 플래그가 켜져 있어도 프레임 구독 금지
+        assert!(app.daemon_connecting);
+        assert!(app.conversations_loading);
+        assert!(!app.is_loading_visible());
+
+        // 창을 열면 초기 데몬 연결·대화 목록 로딩 때문에 활성
+        let win_id = window::Id::unique();
+        app.main_window = Some(win_id);
+        assert!(app.is_loading_visible());
+
+        // 오류 응답이 와도 로딩 플래그는 즉시 해제되어 유휴 리소스 0으로 복귀
+        let _ = app.update(Message::HealthLoaded(Err("down".into())));
+        let _ = app.update(Message::ConversationsLoaded(Err("fail".into())));
+        assert!(!app.daemon_connecting);
+        assert!(!app.conversations_loading);
+        assert!(
+            !app.is_loading_visible(),
+            "초기 연결·목록 로딩 오류 후에는 애니메이션 구독이 즉시 꺼져야 함"
+        );
+
+        // 비활성 섹션의 로딩 플래그(bots/notebooks/schedules/usage/models)는 현재 Chat 화면에서 구독을 켜지 않음
+        assert!(app.bots_loading);
+        assert!(app.notebooks_loading);
+        assert!(app.schedules_loading);
+        assert!(app.usage_loading);
+        assert!(app.models_loading);
+        assert!(!app.is_loading_visible());
+
+        // 1) Chat 이력 로딩 + 새로고침
+        app.loading_history = true;
+        assert!(app.is_main_content_loading());
+        assert!(app.is_loading_visible());
+        app.loading_history = false;
+        app.refreshing_conversation = true;
+        assert!(app.is_main_content_loading());
+        assert!(app.is_loading_visible());
+        app.refreshing_conversation = false;
+        assert!(!app.is_loading_visible());
+
+        // 2) 스트리밍 본문 대기 중 -> 본문 도착 시 즉시 해제
+        app.is_streaming = true;
+        app.messages
+            .push(ChatMessage::model(String::new(), String::new(), String::new()));
+        assert!(app.is_loading_visible());
+        app.messages[0].raw_text = "첫 토큰".into();
+        assert!(!app.is_loading_visible());
+        app.is_streaming = false;
+
+        // 3) 채팅 내 생성 이미지 inflight -> 완료/오류 시 해제
+        let img_url = "https://example.com/gen.png".to_string();
+        let img_key = markdown_view::generated_image_cache_key(&img_url);
+        app.messages[0].generated_images.push(GeneratedImage {
+            url: img_url,
+            title: "t".into(),
+            placeholder_id: String::new(),
+        });
+        app.inflight_image_keys.insert(img_key.clone());
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::LibraryImageLoaded(img_key, Err("404".into())));
+        assert!(!app.is_loading_visible());
+
+        // 4) 섹션별 로딩 켜짐 및 응답(Ok/Err) 해제
+        let _ = app.update(Message::SwitchSection(ActiveSection::Library));
+        assert!(app.is_main_content_loading());
+        assert!(app.is_loading_visible());
+        let lib_img: LibraryEntry = serde_json::from_str(
+            r#"{"id":"img_1","kind":"image","title":"Img","url":"https://example.com/1.png"}"#,
+        )
+        .unwrap();
+        let _ = app.update(Message::LibraryLoaded(Ok(LibraryResponse {
+            items: vec![lib_img],
+        })));
+        // preload_library_images가 img_1을 inflight에 등록 -> 로딩 완료 시 해제
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::LibraryImageLoaded("img_1".into(), Err("err".into())));
+        assert!(!app.is_loading_visible());
+
+        let _ = app.update(Message::SwitchSection(ActiveSection::Schedules));
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::SchedulesLoaded(Ok(SchedulesResponse {
+            schedules: Vec::new(),
+            recommended: Vec::new(),
+        })));
+        assert!(!app.is_loading_visible());
+        app.running_schedule_id = Some("s1".into());
+        assert!(app.is_loading_visible());
+        app.running_schedule_id = None;
+        assert!(!app.is_loading_visible());
+
+        let _ = app.update(Message::SwitchSection(ActiveSection::Notebooks));
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::NotebooksLoaded(Ok(NotebooksResponse {
+            notebooks: Vec::new(),
+        })));
+        assert!(!app.is_loading_visible());
+
+        let _ = app.update(Message::SwitchSection(ActiveSection::GemsHub));
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::BotsLoaded(Ok(BotsResponse {
+            bots: Vec::new(),
+        })));
+        assert!(!app.is_loading_visible());
+
+        let _ = app.update(Message::SwitchSection(ActiveSection::UsageLimits));
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::UsageLoaded(Ok(UsageInfo::default())));
+        assert!(!app.is_loading_visible());
+
+        let _ = app.update(Message::SwitchSection(ActiveSection::Personalize));
+        let _ = app.update(Message::SetPersonalizeTab("skills".into()));
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::SkillsLoaded(Ok(ListSkillsResponse::default())));
+        assert!(!app.is_loading_visible());
+
+        // 5) 모델 팝오버·검색 모달·설정 모달
+        let _ = app.update(Message::SwitchSection(ActiveSection::Chat));
+        app.model_menu_open = true;
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::ModelsLoaded(Ok(ModelsResponse {
+            mode_picker_title: String::new(),
+            tier: String::new(),
+            models: Vec::new(),
+        })));
+        assert!(!app.is_loading_visible());
+        app.model_menu_open = false;
+
+        app.search_modal_open = true;
+        app.search_loading = true;
+        assert!(app.is_loading_visible());
+        app.search_modal_open = false;
+        assert!(!app.is_loading_visible());
+        app.search_loading = false;
+
+        app.settings_modal_open = true;
+        app.remote_busy = true;
+        assert!(app.is_loading_visible());
+        app.remote_busy = false;
+        assert!(!app.is_loading_visible());
+
+        // HealthLoaded(Ok) 정상 연결 확인
+        app.daemon_connecting = true;
+        assert!(app.is_loading_visible());
+        let _ = app.update(Message::HealthLoaded(Ok(HealthResponse {
+            ok: true,
+            device_name: "host".into(),
+            device_id: String::new(),
+        })));
+        assert!(!app.daemon_connecting);
+        assert!(!app.is_loading_visible());
+        let _ = app.update(Message::ConversationsLoaded(Ok(ListConversationsResponse {
+            conversations: Vec::new(),
+            next_page_token: String::new(),
+        })));
+        assert!(!app.is_loading_visible());
+        assert_eq!(app.messages[0].role, Role::Model);
+    }
+
+    #[test]
+    fn 로딩_프레임_위상_진행_및_중단후_재시작() {
+        use std::time::{Duration, Instant};
+
+        let (mut app, _) = App::new(true);
+        let t0 = Instant::now();
+
+        let _ = app.update(Message::LoadingFrame(t0));
+        assert!((app.loading_phase - 0.0).abs() < 1e-4);
+
+        let _ = app.update(Message::LoadingFrame(t0 + Duration::from_millis(400)));
+        assert!(
+            app.loading_phase > 0.25 && app.loading_phase < 0.30,
+            "400ms 경과 위상={}",
+            app.loading_phase
+        );
+
+        // 500ms 이상 멈췄다 재개되면 주기를 0부터 새로 시작
+        let _ = app.update(Message::LoadingFrame(t0 + Duration::from_millis(1200)));
+        assert!(
+            (app.loading_phase - 0.0).abs() < 1e-4,
+            "500ms 이상 공백 후 재개 시 위상이 0으로 초기화되어야 함"
+        );
+    }
+
+    #[test]
+    fn 로딩_상태별_전체_뷰_라이트_다크_렌더_검증() {
+        use super::{ActiveSection, AppTheme, ChatMessage, ThemeMode};
+        use iced::window;
+
+        let win_id = window::Id::unique();
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let (mut app, _) = App::new(true);
+            app.main_window = Some(win_id);
+            app.set_palette(AppTheme::load_with_mode(mode, mode == ThemeMode::Dark));
+            app.loading_phase = 0.42;
+
+            // 초기 연결 중 + 사이드바 목록 로딩 + 채팅 이력 스켈레톤
+            app.loading_history = true;
+            let _ = app.view(win_id);
+
+            // 스트리밍 대기 미니 스피너
+            app.loading_history = false;
+            app.is_streaming = true;
+            app.messages
+                .push(ChatMessage::model(String::new(), String::new(), String::new()));
+            let _ = app.view(win_id);
+            app.is_streaming = false;
+
+            // 각 대형 섹션 스켈레톤
+            for sec in [
+                ActiveSection::Library,
+                ActiveSection::Schedules,
+                ActiveSection::Notebooks,
+                ActiveSection::GemsHub,
+                ActiveSection::Gem("missing_bot".into()),
+                ActiveSection::UsageLimits,
+                ActiveSection::Personalize,
+            ] {
+                app.active_section = sec;
+                app.library_loading = true;
+                app.schedules_loading = true;
+                app.notebooks_loading = true;
+                app.bots_loading = true;
+                app.usage_loading = true;
+                app.personalize_tab = "skills".into();
+                app.skills_loading = true;
+                let _ = app.view(win_id);
+            }
+
+            // 검색 모달 · 설정 모달 · 모델 팝오버 로딩 렌더
+            app.active_section = ActiveSection::Chat;
+            app.search_modal_open = true;
+            app.search_loading = true;
+            let _ = app.view(win_id);
+            app.search_modal_open = false;
+
+            app.settings_modal_open = true;
+            app.remote_busy = true;
+            let _ = app.view(win_id);
+            app.settings_modal_open = false;
+
+            app.model_menu_open = true;
+            app.models_loading = true;
+            let _ = app.view(win_id);
+        }
     }
 }

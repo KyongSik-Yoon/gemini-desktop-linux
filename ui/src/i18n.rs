@@ -1080,6 +1080,31 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "加载更多历史对话",
         ),
         "불러오는 중..." => ("Loading...", "読み込み中...", "正在加载..."),
+        "사용 가능한 모델이 없습니다." => (
+            "No available models.",
+            "利用可能なモデルがありません。",
+            "暂无可用模型。",
+        ),
+        "표시할 Gem이 없습니다." => (
+            "No Gems available.",
+            "表示できる Gem がありません。",
+            "暂无可用的 Gem。",
+        ),
+        "표시할 추천 예약이 없습니다." => (
+            "No recommended schedules available.",
+            "表示できるおすすめスケジュールがありません。",
+            "暂无推荐定时任务。",
+        ),
+        "표시할 노트북이 없습니다." => (
+            "No notebooks yet.",
+            "ノートブックがありません。",
+            "暂无笔记本。",
+        ),
+        "사용량 한도 정보를 불러올 수 없습니다." => (
+            "Unable to load usage limits.",
+            "使用量上限情報を読み込めませんでした。",
+            "无法加载使用限额信息。",
+        ),
         "이미지 썸네일 로드 실패" => (
             "Failed to load thumbnail",
             "サムネイルの読み込みに失敗",

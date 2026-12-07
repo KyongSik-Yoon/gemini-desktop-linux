@@ -60,23 +60,30 @@ impl App {
                 selection: bg_active,
             });
 
+        let search_btn_content: Element<'_, Message> = if self.search_loading {
+            crate::loading::inline_button(
+                pal,
+                self.loading_phase,
+                t(loc, "검색 중..."),
+                12.5,
+                accent,
+            )
+        } else {
+            text(t(loc, "본문 검색"))
+                .size(12.5)
+                .font(font_medium())
+                .color(accent)
+                .into()
+        };
+
         let top_bar = container(
             row![
                 Icon::Search.view(17.0, text_secondary),
                 search_in,
-                button(
-                    text(if self.search_loading {
-                        t(loc, "검색 중...")
-                    } else {
-                        t(loc, "본문 검색")
-                    })
-                    .size(12.5)
-                    .font(font_medium())
-                    .color(accent),
-                )
-                .on_press(Message::SubmitServerSearch)
-                .padding([6, 11])
-                .style(move |_, status| ghost_btn_style(status, accent_soft, accent, 12.0)),
+                button(search_btn_content)
+                    .on_press(Message::SubmitServerSearch)
+                    .padding([6, 11])
+                    .style(move |_, status| ghost_btn_style(status, accent_soft, accent, 12.0)),
                 button(container(Icon::Close.view(15.0, text_secondary)).center(Fill))
                     .on_press(Message::CloseSearchModal)
                     .padding(0)
@@ -99,7 +106,19 @@ impl App {
 
         let mut results = column![].spacing(4);
 
-        if !self.search_hits.is_empty() {
+        if self.search_loading && self.search_hits.is_empty() {
+            results = results
+                .push(
+                    container(
+                        text(t(loc, "서버 전체 본문 검색 결과"))
+                            .size(11.5)
+                            .font(font_semibold())
+                            .color(accent),
+                    )
+                    .padding([6, 8]),
+                )
+                .push(crate::loading::search_hits(pal, self.loading_phase));
+        } else if !self.search_hits.is_empty() {
             results = results.push(
                 container(
                     text(t(loc, "서버 전체 본문 검색 결과"))
@@ -206,7 +225,13 @@ impl App {
             ))
             .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(text_primary, status));
 
-        let card = container(column![top_bar, scroll].spacing(10))
+        let mut card_col = column![top_bar].spacing(10);
+        if self.search_loading {
+            card_col = card_col.push(crate::loading::top_bar(pal, self.loading_phase));
+        }
+        card_col = card_col.push(scroll);
+
+        let card = container(card_col)
             .width(Length::Fixed(560.0))
             .padding(14)
             .style(move |_| container::Style {
@@ -421,6 +446,7 @@ impl App {
                     image_cache: &self.library_image_cache,
                     failed_images: &self.failed_image_keys,
                     inflight_images: &self.inflight_image_keys,
+                    loading_phase: self.loading_phase,
                 },
             );
             let scroll_fg = self.palette.text_primary;
@@ -999,9 +1025,11 @@ impl App {
                         .wrapping(text::Wrapping::WordOrGlyph),
                 );
             }
+        } else if self.usage_loading {
+            usage_col = usage_col.push(crate::loading::usage_card_compact(pal, self.loading_phase));
         } else {
             usage_col = usage_col.push(
-                text(t(loc, "사용량 한도 정보를 불러오는 중..."))
+                text(t(loc, "사용량 한도 정보를 불러올 수 없습니다."))
                     .size(12)
                     .color(text_muted),
             );
@@ -1218,20 +1246,29 @@ impl App {
             ..container::Style::default()
         });
 
-        let toggle_label = if self.remote_busy {
-            t(loc, "처리 중...")
-        } else if rs.remote_enabled {
-            t(loc, "원격 제어 끄기")
-        } else {
-            t(loc, "원격 제어 켜기")
-        };
         let is_enabled = rs.remote_enabled;
-        let toggle_btn = button(
+        let toggle_fg = if is_enabled { text_primary } else { accent_fg };
+        let toggle_content: Element<'_, Message> = if self.remote_busy {
+            crate::loading::inline_button(
+                pal,
+                self.loading_phase,
+                t(loc, "처리 중..."),
+                12.5,
+                toggle_fg,
+            )
+        } else {
+            let toggle_label = if is_enabled {
+                t(loc, "원격 제어 끄기")
+            } else {
+                t(loc, "원격 제어 켜기")
+            };
             text(toggle_label)
                 .size(12.5)
                 .font(font_medium())
-                .color(if is_enabled { text_primary } else { accent_fg }),
-        )
+                .color(toggle_fg)
+                .into()
+        };
+        let toggle_btn = button(toggle_content)
         .on_press_maybe((!self.remote_busy).then_some(Message::ToggleRemoteEnabled))
         .padding([6, 12])
         .style(move |_, status| {
@@ -1849,28 +1886,34 @@ impl App {
             );
         }
 
-        header = header.push(space::horizontal()).push(
-            button(
-                row![
-                    Icon::Refresh.view(12.5, text_secondary),
-                    text(t(loc, "동기화")).size(11.5).color(text_secondary),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
+        let sync_btn_content: Element<'_, Message> = if self.skills_loading {
+            crate::loading::inline_button(
+                pal,
+                self.loading_phase,
+                t(loc, "동기화"),
+                11.5,
+                text_secondary,
             )
-            .on_press(Message::RefreshSkills)
-            .padding([4, 9])
-            .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 8.0)),
+        } else {
+            row![
+                Icon::Refresh.view(12.5, text_secondary),
+                text(t(loc, "동기화")).size(11.5).color(text_secondary),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        header = header.push(space::horizontal()).push(
+            button(sync_btn_content)
+                .on_press_maybe((!self.skills_loading).then_some(Message::RefreshSkills))
+                .padding([4, 9])
+                .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 8.0)),
         );
 
         let mut col = column![header].spacing(8);
 
         if self.skills_loading && self.skills.is_empty() {
-            col = col.push(
-                text(t(loc, "서버 스킬을 불러오는 중..."))
-                    .size(12)
-                    .color(text_muted),
-            );
+            col = col.push(crate::loading::skills_list(pal, self.loading_phase));
         } else if self.skills.is_empty() {
             col = col.push(
                 text(t(loc, "등록된 서버 스킬이 없습니다."))

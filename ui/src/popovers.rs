@@ -328,14 +328,21 @@ impl App {
         let mut list = column![].spacing(2);
         let models = self.picker_models();
         if models.is_empty() {
-            list = list.push(
-                container(
-                    text(t(loc, "사용 가능한 모델을 불러오는 중..."))
-                        .size(13)
-                        .color(text_secondary),
+            let empty_el: Element<'_, Message> = if self.models_loading {
+                crate::loading::inline(
+                    pal,
+                    self.loading_phase,
+                    t(loc, "사용 가능한 모델을 불러오는 중..."),
+                    13.0,
+                    text_secondary,
                 )
-                .padding([10, 12]),
-            );
+            } else {
+                text(t(loc, "사용 가능한 모델이 없습니다."))
+                    .size(13)
+                    .color(text_secondary)
+                    .into()
+            };
+            list = list.push(container(empty_el).padding([10, 12]));
         } else {
             for m in models {
                 let is_selected = active_id == Some(m.id.as_str());
