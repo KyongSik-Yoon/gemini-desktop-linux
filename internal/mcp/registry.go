@@ -249,13 +249,19 @@ func (r *Registry) Execute(ctx context.Context, serverID, toolName string, args 
 	}
 }
 
-func (r *Registry) resolveGitRepoPath(args map[string]any) (string, error) {
+func (r *Registry) resolveGitRepoPath(toolName string, args map[string]any) (string, error) {
 	folders := r.cfg.CloneConnectedFolders()
 	if len(folders) == 0 {
 		return "", fmt.Errorf("연결된 폴더(ConnectedFolders)가 설정되지 않아 git 도구를 실행할 수 없습니다")
 	}
 	repo := ""
-	for _, k := range []string{"repo_path", "repository", "path", "working_directory"} {
+	// git_log/git_show에서는 "path"가 파일/디렉터리 필터 파라미터(1.153 공식 스키마)로 쓰이므로
+	// repo_path 별칭에서 제외해 충돌을 방지한다.
+	repoKeys := []string{"repo_path", "repository", "working_directory"}
+	if toolName != "git_log" && toolName != "git_show" {
+		repoKeys = append(repoKeys, "path")
+	}
+	for _, k := range repoKeys {
 		if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
 			repo = strings.TrimSpace(v)
 			break
@@ -301,8 +307,23 @@ func validateGitRefArg(name, val string) (string, error) {
 	return trimmed, nil
 }
 
+func validateGitPathFilter(val string) (string, error) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.IndexByte(val, 0) != -1 || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(val, "-") {
+		return "", fmt.Errorf("유효하지 않은 path 파라미터입니다: %q", val)
+	}
+	cleaned := filepath.Clean(trimmed)
+	if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("저장소 밖을 가리키는 path 파라미터는 허용되지 않습니다: %q", val)
+	}
+	return cleaned, nil
+}
+
 func (r *Registry) execGitTool(ctx context.Context, toolName string, args map[string]any) (map[string]any, error) {
-	repo, err := r.resolveGitRepoPath(args)
+	repo, err := r.resolveGitRepoPath(toolName, args)
 	if err != nil {
 		return nil, err
 	}
@@ -343,34 +364,59 @@ func (r *Registry) execGitTool(ctx context.Context, toolName string, args map[st
 		return runGit("diff")
 	case "git_log":
 		limit := 15
-		switch n := args["max_count"].(type) {
-		case float64:
-			if n > 0 {
-				limit = int(n)
-			}
-		case int:
-			if n > 0 {
-				limit = n
-			}
-		case int64:
-			if n > 0 {
-				limit = int(n)
+		for _, k := range []string{"limit", "max_count"} {
+			switch n := args[k].(type) {
+			case float64:
+				if n > 0 {
+					limit = int(n)
+				}
+			case int:
+				if n > 0 {
+					limit = n
+				}
+			case int64:
+				if n > 0 {
+					limit = int(n)
+				}
 			}
 		}
 		if limit > maxGitLogCount {
 			limit = maxGitLogCount
 		}
-		return runGit("log", "-n", fmt.Sprintf("%d", limit), "--oneline", "--decorate")
-	case "git_show":
-		rev := "HEAD"
-		if v, ok := args["revision"].(string); ok && strings.TrimSpace(v) != "" {
-			cleanRev, err := validateGitRefArg("revision", v)
+		gitArgs := []string{"log", "-n", fmt.Sprintf("%d", limit), "--oneline", "--decorate"}
+		if rawPath, ok := args["path"].(string); ok && strings.TrimSpace(rawPath) != "" {
+			cleanPath, err := validateGitPathFilter(rawPath)
 			if err != nil {
 				return nil, err
 			}
-			rev = cleanRev
+			gitArgs = append(gitArgs, "--", cleanPath)
 		}
-		return runGit("show", rev)
+		return runGit(gitArgs...)
+	case "git_show":
+		rev := "HEAD"
+		for _, k := range []string{"commit", "revision"} {
+			if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
+				cleanRev, err := validateGitRefArg(k, v)
+				if err != nil {
+					return nil, err
+				}
+				rev = cleanRev
+				break
+			}
+		}
+		gitArgs := []string{"show", rev}
+		if rawPath, ok := args["path"].(string); ok && strings.TrimSpace(rawPath) != "" {
+			// 공식 git_mcp_server 1.153 규칙: <rev>:<path> 객체 조회와 path 필터 동시 사용 금지
+			if strings.Contains(rev, ":") {
+				return nil, fmt.Errorf("cannot combine path %q with object %q; pass a commit ref with path, or omit path when using <rev>:<path>", rawPath, rev)
+			}
+			cleanPath, err := validateGitPathFilter(rawPath)
+			if err != nil {
+				return nil, err
+			}
+			gitArgs = append(gitArgs, "--", cleanPath)
+		}
+		return runGit(gitArgs...)
 	case "git_branch":
 		return runGit("branch", "-a")
 	case "git_checkout":
@@ -1078,19 +1124,23 @@ func gitToolDeclarations() []proto.FunctionDecl {
 			Parameters: &proto.SchemaDef{
 				Type: proto.TypeObject,
 				Properties: map[string]*proto.SchemaDef{
-					"repo_path": {Type: proto.TypeString, Description: "Repository path"},
-					"max_count": {Type: proto.TypeInteger, Description: "Maximum number of commits"},
+					"repo_path": {Type: proto.TypeString, Description: "Absolute path to the git repository root"},
+					"limit":     {Type: proto.TypeInteger, Description: "Maximum number of commits to return (default 15)"},
+					"max_count": {Type: proto.TypeInteger, Description: "Alias of limit"},
+					"path":      {Type: proto.TypeString, Description: "Optional file or directory path to filter commits"},
 				},
 			},
 		},
 		{
 			Name:        "git_show",
-			Description: "Show commit details.",
+			Description: "Show commit details or object content.",
 			Parameters: &proto.SchemaDef{
 				Type: proto.TypeObject,
 				Properties: map[string]*proto.SchemaDef{
-					"repo_path": {Type: proto.TypeString, Description: "Repository path"},
-					"revision":  {Type: proto.TypeString, Description: "Commit revision"},
+					"repo_path": {Type: proto.TypeString, Description: "Absolute path to the git repository root"},
+					"commit":    {Type: proto.TypeString, Description: "Commit hash, ref, or <rev>:<path> object to show (default HEAD)"},
+					"revision":  {Type: proto.TypeString, Description: "Alias of commit"},
+					"path":      {Type: proto.TypeString, Description: "Optional file or directory path to restrict commit output to"},
 				},
 			},
 		},

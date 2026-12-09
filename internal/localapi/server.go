@@ -48,6 +48,7 @@ type Server struct {
 	recommendedCache ttlCache[[]proto.RecommendedSchedule]
 	libraryCache     ttlCache[[]proto.AppArtifact]
 	skillsCache      ttlCache[*proto.ListSkillsResult]
+	importsCache     ttlCache[[]proto.ImportEntry]
 }
 
 func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Server {
@@ -66,6 +67,8 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 	mux.HandleFunc("GET /v1/quota", s.handleCheckGeminiQuota)
 	mux.HandleFunc("GET /v1/skills", s.handleListSkills)
 	mux.HandleFunc("PATCH /v1/skills/{id}", s.handleSetSkillEnabled)
+	mux.HandleFunc("GET /v1/imports", s.handleListImports)
+	mux.HandleFunc("DELETE /v1/imports/{id}", s.handleDeleteImport)
 	mux.HandleFunc("GET /v1/preferences", s.handleGetPreferences)
 	mux.HandleFunc("PATCH /v1/preferences", s.handlePatchPreferences)
 	mux.HandleFunc("GET /v1/models", s.handleGetModels)
@@ -79,6 +82,7 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 	mux.HandleFunc("DELETE /v1/remote/folders", s.handleRemoveRemoteFolder)
 	mux.HandleFunc("GET /v1/conversations", s.handleListConversations)
 	mux.HandleFunc("GET /v1/conversations/search", s.handleSearchConversations)
+	mux.HandleFunc("POST /v1/conversations/batch-pin", s.handleBatchPinConversations)
 	mux.HandleFunc("GET /v1/conversations/{id}/turns", s.handleListTurns)
 	mux.HandleFunc("POST /v1/conversations/{id}/share", s.handleShareConversation)
 	mux.HandleFunc("POST /v1/conversations/{id}/branch", s.handleBranchConversation)
@@ -1366,4 +1370,75 @@ func (s *Server) handleCheckGeminiQuota(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handleBatchPinConversations는 여러 대화방을 한 번에 고정하거나 고정 해제한다(1.153).
+func (s *Server) handleBatchPinConversations(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
+	var body struct {
+		ConversationIDs []string `json:"conversation_ids"`
+		Pinned          bool     `json:"pinned"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if len(body.ConversationIDs) == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("conversation_ids가 필요합니다"))
+		return
+	}
+	if err := s.robinCli.BatchPinConversations(r.Context(), body.ConversationIDs, body.Pinned); err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"count":  len(body.ConversationIDs),
+		"pinned": body.Pinned,
+	})
+}
+
+// handleListImports는 외부 AI 대화 가져오기 이력 목록을 조회한다(20초 TTL 캐시 + singleflight).
+func (s *Server) handleListImports(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	var (
+		entries []proto.ImportEntry
+		err     error
+	)
+	if forceRefresh {
+		entries, err = s.robinCli.ListImports(r.Context())
+	} else {
+		entries, err = s.importsCache.GetOrDo(r.Context(), 20*time.Second, s.robinCli.ListImports)
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	if entries == nil {
+		entries = []proto.ImportEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+// handleDeleteImport는 특정 외부 AI 가져오기 기록을 삭제하고 캐시를 무효화한다.
+func (s *Server) handleDeleteImport(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRobinClient(w) {
+		return
+	}
+	importID := strings.TrimSpace(r.PathValue("id"))
+	if importID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("import id가 필요합니다"))
+		return
+	}
+	if err := s.robinCli.DeleteImport(r.Context(), importID); err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	s.importsCache.Invalidate()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

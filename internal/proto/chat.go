@@ -307,11 +307,30 @@ type ConversationTurn struct {
 	Elicitations     *ElicitationsGroup   `json:"elicitations,omitempty"`
 	IsScheduledRun   bool                 `json:"is_scheduled_run,omitempty"`
 	ScheduledTitle   string               `json:"scheduled_title,omitempty"`
-	ModelAttribution  string               `json:"model_attribution,omitempty"`
-	BardModeID        string               `json:"bard_mode_id,omitempty"`
-	CompletenessState int32                `json:"completeness_state,omitempty"`
-	Aborted           bool                 `json:"aborted,omitempty"`
-	TimestampUnix     int64                `json:"timestamp_unix"`
+	ModelAttribution  string                  `json:"model_attribution,omitempty"`
+	ModelDisplayName  string                  `json:"model_display_name,omitempty"`
+	BardModeID        string                  `json:"bard_mode_id,omitempty"`
+	CompletenessState int32                   `json:"completeness_state,omitempty"`
+	MemorySaved       bool                    `json:"memory_saved,omitempty"`
+	SegmentBreaks     []ResponseSegmentBreak  `json:"segment_breaks,omitempty"`
+	CollapsedBrowsers []CollapsedBrowserBlock `json:"collapsed_browsers,omitempty"`
+	Aborted           bool                    `json:"aborted,omitempty"`
+	TimestampUnix     int64                   `json:"timestamp_unix"`
+}
+
+// ResponseSegmentBreak는 Gemini 1.153 ROBINBlockNode #67 응답 세그먼트 구분자다.
+type ResponseSegmentBreak struct {
+	PreviousSegmentID              string `json:"previous_segment_id,omitempty"`
+	PreviousCreatedTimestampMicros int64  `json:"previous_created_timestamp_micros,omitempty"`
+	NextSegmentID                  string `json:"next_segment_id,omitempty"`
+	NextCreatedTimestampMicros     int64  `json:"next_created_timestamp_micros,omitempty"`
+}
+
+// CollapsedBrowserBlock은 Gemini 1.153 ROBINBlockNode #66 접힌 브라우저 작업 요약 블록이다.
+type CollapsedBrowserBlock struct {
+	State          int32  `json:"state,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	RequestID      string `json:"request_id,omitempty"`
 }
 
 // ListConversationTurnsResult는 ListConversationTurns 응답 결과다.
@@ -423,6 +442,10 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 					t.ModelAttribution = string(s.Bytes)
 				case 18:
 					t.BardModeID = string(s.Bytes)
+				case 30:
+					if s.WireType == WireBytes {
+						t.ModelDisplayName = string(s.Bytes)
+					}
 				}
 			}
 			chosen := pickModelResponse(candidates, selectedID)
@@ -430,6 +453,13 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			t.ModelText = chosen.Text
 			t.Thoughts = chosen.Thoughts
 			t.CompletenessState = chosen.CompletenessState
+			t.MemorySaved = chosen.MemorySaved
+			if len(chosen.SegmentBreaks) > 0 {
+				t.SegmentBreaks = chosen.SegmentBreaks
+			}
+			if len(chosen.CollapsedBrowsers) > 0 {
+				t.CollapsedBrowsers = chosen.CollapsedBrowsers
+			}
 			if len(chosen.Artifacts) > 0 {
 				t.Artifacts = chosen.Artifacts
 			}
@@ -552,6 +582,9 @@ type decodedModelResponse struct {
 	FollowUp          *FollowUpPrompt
 	Elicitations      *ElicitationsGroup
 	CompletenessState int32
+	MemorySaved       bool
+	SegmentBreaks     []ResponseSegmentBreak
+	CollapsedBrowsers []CollapsedBrowserBlock
 }
 
 func parseXMLAttrs(raw string) map[string]string {
@@ -886,6 +919,16 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 			if f.WireType == WireBytes && len(f.Bytes) > 0 {
 				cleanText = string(f.Bytes)
 			}
+		case 5: // MessageTree (f1: repeated BlockNode)
+			if f.WireType == WireBytes {
+				sbs, cbs := decodeMessageTreeExtras(f.Bytes)
+				if len(sbs) > 0 {
+					out.SegmentBreaks = append(out.SegmentBreaks, sbs...)
+				}
+				if len(cbs) > 0 {
+					out.CollapsedBrowsers = append(out.CollapsedBrowsers, cbs...)
+				}
+			}
 		case 12: // Thoughts
 			tfs, _ := ParseFields(f.Bytes)
 			for _, tf := range tfs {
@@ -901,6 +944,8 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 			}
 		case 19:
 			out.CompletenessState = int32(f.Varint)
+		case 29: // is_memory_saved (1.153)
+			out.MemorySaved = f.Varint != 0
 		}
 	}
 
@@ -1255,11 +1300,15 @@ type ChatStreamChunk struct {
 	FollowUp          *FollowUpPrompt      `json:"follow_up,omitempty"`
 	Elicitations      *ElicitationsGroup   `json:"elicitations,omitempty"`
 	TargetDeviceName  string               `json:"target_device_name,omitempty"`
-	Title             string               `json:"title,omitempty"`
-	ModelAttribution  string               `json:"model,omitempty"`
-	BardModeID        string               `json:"bard_mode_id,omitempty"`
-	CompletenessState int32                `json:"completeness_state,omitempty"`
-	TreeCompleted     bool                 `json:"done"`
+	Title             string                  `json:"title,omitempty"`
+	ModelAttribution  string                  `json:"model,omitempty"`
+	ModelDisplayName  string                  `json:"model_display_name,omitempty"`
+	BardModeID        string                  `json:"bard_mode_id,omitempty"`
+	CompletenessState int32                   `json:"completeness_state,omitempty"`
+	MemorySaved       bool                    `json:"memory_saved,omitempty"`
+	SegmentBreaks     []ResponseSegmentBreak  `json:"segment_breaks,omitempty"`
+	CollapsedBrowsers []CollapsedBrowserBlock `json:"collapsed_browsers,omitempty"`
+	TreeCompleted     bool                    `json:"done"`
 }
 
 // DecodeProcessQueryResponseFrame은 ProcessQueryResponse 단일 프레임을 디코딩한다.
@@ -1342,6 +1391,13 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 				chunk.FollowUp = mr.FollowUp
 				chunk.Elicitations = mr.Elicitations
 				chunk.CompletenessState = mr.CompletenessState
+				chunk.MemorySaved = mr.MemorySaved
+				if len(mr.SegmentBreaks) > 0 {
+					chunk.SegmentBreaks = mr.SegmentBreaks
+				}
+				if len(mr.CollapsedBrowsers) > 0 {
+					chunk.CollapsedBrowsers = mr.CollapsedBrowsers
+				}
 			}
 		case 2: // ResponseIdentifiers
 			chunk.ConversationID, chunk.RequestID = decodeResponseIdentifiers(f.Bytes)
@@ -1368,6 +1424,10 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			chunk.BardModeID = string(f.Bytes)
 		case 30:
 			chunk.ModelAttribution = string(f.Bytes)
+		case 52: // model_display_name (1.153)
+			if f.WireType == WireBytes {
+				chunk.ModelDisplayName = string(f.Bytes)
+			}
 		case 34: // remote_device_target (SavedRemoteDeviceTarget)
 			if f.WireType == WireBytes {
 				rfs, _ := ParseFields(f.Bytes)

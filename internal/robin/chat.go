@@ -552,6 +552,18 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 			if ch.ModelAttribution != "" {
 				final.ModelAttribution = ch.ModelAttribution
 			}
+			if ch.ModelDisplayName != "" {
+				final.ModelDisplayName = ch.ModelDisplayName
+			}
+			if ch.MemorySaved {
+				final.MemorySaved = true
+			}
+			if len(ch.SegmentBreaks) > 0 {
+				final.SegmentBreaks = ch.SegmentBreaks
+			}
+			if len(ch.CollapsedBrowsers) > 0 {
+				final.CollapsedBrowsers = ch.CollapsedBrowsers
+			}
 			if ch.BardModeID != "" {
 				final.BardModeID = ch.BardModeID
 			}

@@ -24,6 +24,7 @@ import (
 type Notebook struct {
 	ID              string   `json:"id"`
 	Title           string   `json:"title"`
+	Emoji           string   `json:"emoji,omitempty"`
 	Description     string   `json:"description,omitempty"`
 	Sources         []string `json:"sources,omitempty"`
 	Notes           string   `json:"notes,omitempty"`

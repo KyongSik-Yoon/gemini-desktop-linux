@@ -143,6 +143,9 @@ func main() {
 	case "quota":
 		handleQuota(ctx, cfg, authMgr, os.Args[2:])
 
+	case "imports":
+		handleImports(ctx, cfg, authMgr, os.Args[2:])
+
 	case "ask":
 		handleAsk(ctx, cfg, authMgr, os.Args[2:])
 
@@ -572,6 +575,7 @@ func usageText() string {
   gemini-remote branch <conv_id> [req_id] [resp_id]  대화방의 특정 턴(기본 마지막 턴)에서 새 대화 분기
   gemini-remote skills [--json] [--enable id|--disable id]  서버 스킬 목록 조회 및 활성/비활성 전환
   gemini-remote quota [--json]              실시간 모델/사용량 쿼터 조회 (GetUsageInfo + CheckGeminiQuota)
+  gemini-remote imports [list|delete <id>] [--json]  외부 AI 대화 가져오기 이력 조회 및 삭제
   gemini-remote ask [--conv id] [--temp] [--thoughts] <질문>   실시간 스트리밍 단발 질문
   gemini-remote chat [--conv id] [--temp]   터미널 멀티턴 스트리밍 대화
   gemini-remote folders [list|add|remove]   허용 워크스페이스 폴더 조회/추가/제거
@@ -1030,5 +1034,57 @@ func handleQuota(ctx context.Context, cfg *config.Config, authMgr *auth.Manager,
 				fmt.Printf("    안내: %s\n", q.BannerText)
 			}
 		}
+	}
+}
+
+func handleImports(ctx context.Context, cfg *config.Config, authMgr *auth.Manager, args []string) {
+	sub := "list"
+	asJSON := false
+	targetID := ""
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		args = args[1:]
+	}
+	for _, a := range args {
+		if a == "--json" {
+			asJSON = true
+		} else if targetID == "" {
+			targetID = strings.TrimSpace(a)
+		}
+	}
+	robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+	switch sub {
+	case "list":
+		entries, err := robinCli.ListImports(ctx)
+		if err != nil {
+			fatalf("가져오기 목록 조회 실패: %v", err)
+		}
+		if asJSON {
+			b, _ := json.MarshalIndent(map[string]any{"entries": entries}, "", "  ")
+			fmt.Println(string(b))
+			return
+		}
+		if len(entries) == 0 {
+			fmt.Println("가져온 외부 AI 대화 이력이 없습니다.")
+			return
+		}
+		for i, e := range entries {
+			ts := "-"
+			if e.ImportTimestampUnix > 0 {
+				ts = time.Unix(e.ImportTimestampUnix, 0).Local().Format("2006-01-02 15:04")
+			}
+			fmt.Printf("[%2d] %-24s  status=%-11s  chats=%d  at=%s\n",
+				i+1, e.ID, e.StatusLabel, e.ConversationCount, ts)
+		}
+	case "delete":
+		if targetID == "" {
+			fatalf("사용법: gemini-remote imports delete <import_id>")
+		}
+		if err := robinCli.DeleteImport(ctx, targetID); err != nil {
+			fatalf("가져오기 기록 삭제 실패: %v", err)
+		}
+		fmt.Printf("가져오기 기록 삭제 완료: %s\n", targetID)
+	default:
+		fatalf("사용법: gemini-remote imports [list|delete <import_id>] [--json]")
 	}
 }

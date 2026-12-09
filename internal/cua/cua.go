@@ -13,9 +13,57 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+var cuaPaused atomic.Bool
+
+// TakeControl은 CUA 자동화 실행을 일시정지 상태로 전환해 사용자에게 제어권을 넘긴다.
+func TakeControl() {
+	cuaPaused.Store(true)
+}
+
+// GiveBack은 CUA 자동화 실행을 재개 가능한 상태로 복구한다.
+func GiveBack() {
+	cuaPaused.Store(false)
+}
+
+// IsControlPaused는 현재 사용자가 CUA 제어권을 가져간 일시정지 상태인지 반환한다.
+func IsControlPaused() bool {
+	return cuaPaused.Load()
+}
+
+// acquireIdleInhibit는 CUA 실행 중 Linux 화면 절전/잠금을 방지하는 systemd-inhibit 세션을 연다.
+// systemd-inhibit이 없거나 권한이 없는 환경에서는 no-op 해제 함수를 반환한다.
+func acquireIdleInhibit(ctx context.Context) func() {
+	bin, err := exec.LookPath("systemd-inhibit")
+	if err != nil {
+		return func() {}
+	}
+	inhibitCtx, cancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(inhibitCtx, bin,
+		"--what=idle",
+		"--who=gemini-remote",
+		"--why=Computer Use active",
+		"--mode=block",
+		"sleep", "120",
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			killProcessGroup(cmd)
+			_ = cmd.Wait()
+		})
+	}
+}
 
 const maxCUAOutputBytes = 256 * 1024
 
@@ -84,6 +132,12 @@ type ExecutionResult struct {
 // RunUIControl은 macOS Gemini.app의 CUAScriptRuntime과 호환되는 Python 환경을 구성해
 // Wayland(Hyprland: hyprctl + grim + wtype) 및 X11(xdotool + import)에서 GUI 자동화를 수행한다.
 func RunUIControl(ctx context.Context, code string, captureScreenshot bool) (*ExecutionResult, error) {
+	if IsControlPaused() {
+		return nil, fmt.Errorf("사용자가 제어권을 가져가 Computer Use가 일시정지 상태입니다 (GiveBack 호출 후 재개 가능)")
+	}
+	releaseInhibit := acquireIdleInhibit(ctx)
+	defer releaseInhibit()
+
 	tmpDir, err := os.MkdirTemp("", "gemini-cua-*")
 	if err != nil {
 		return nil, err

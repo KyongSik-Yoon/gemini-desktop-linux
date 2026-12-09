@@ -238,3 +238,23 @@ time.sleep(60)
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+func TestTakeControlAndGiveBack(t *testing.T) {
+	GiveBack()
+	defer GiveBack()
+
+	if IsControlPaused() {
+		t.Fatalf("초기 상태는 일시정지가 아니어야 함")
+	}
+	TakeControl()
+	if !IsControlPaused() {
+		t.Fatalf("TakeControl 이후 일시정지 상태여야 함")
+	}
+	if _, err := RunUIControl(context.Background(), `print("should_not_run")`, false); err == nil {
+		t.Fatalf("일시정지 상태에서 RunUIControl은 거부되어야 함")
+	}
+	GiveBack()
+	if IsControlPaused() {
+		t.Fatalf("GiveBack 이후 재개 상태여야 함")
+	}
+}

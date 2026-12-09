@@ -30,6 +30,9 @@ const (
 	PathListSkills               = "/assistant.mobile.robin.RobinService/ListSkills"
 	PathSetSkillEnabled          = "/assistant.mobile.robin.RobinService/SetSkillEnabled"
 	PathCheckGeminiQuota         = "/assistant.mobile.robin.RobinService/CheckGeminiQuota"
+	PathBatchPinConversations    = "/assistant.mobile.robin.RobinService/BatchPinConversations"
+	PathListImports              = "/assistant.mobile.robin.RobinService/ListImports"
+	PathDeleteImport             = "/assistant.mobile.robin.RobinService/DeleteImport"
 )
 
 // ListGeminiNotebooks는 서버에 저장된 사용자의 Gemini 노트북 목록을 조회한다.
@@ -284,6 +287,43 @@ func (c *Client) CheckGeminiQuota(ctx context.Context, contexts []proto.QuotaCon
 		return nil, err
 	}
 	return proto.DecodeCheckGeminiQuotaResponse(respBytes)
+}
+
+// BatchPinConversations는 여러 대화방을 한 번에 고정하거나 고정 해제한다(1.153).
+func (c *Client) BatchPinConversations(ctx context.Context, conversationIDs []string, pinned bool) error {
+	cleaned := make([]string, 0, len(conversationIDs))
+	for _, id := range conversationIDs {
+		if s := strings.TrimSpace(id); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	if len(cleaned) == 0 {
+		return fmt.Errorf("고정할 conversation_id 목록이 비어 있습니다")
+	}
+	reqBytes := proto.EncodeBatchPinConversationsRequest(c.buildChatMetadata(), cleaned, pinned)
+	_, err := c.invokeUnary(ctx, PathBatchPinConversations, reqBytes)
+	return err
+}
+
+// ListImports는 외부 AI 대화 가져오기 이력 목록을 조회한다(1.153).
+func (c *Client) ListImports(ctx context.Context) ([]proto.ImportEntry, error) {
+	reqBytes := proto.EncodeListImportsRequest(c.buildChatMetadata())
+	respBytes, err := c.invokeUnary(ctx, PathListImports, reqBytes)
+	if err != nil {
+		return nil, err
+	}
+	return proto.DecodeListImportsResponse(respBytes)
+}
+
+// DeleteImport는 특정 외부 AI 가져오기 기록과 해당 대화를 삭제한다(1.153).
+func (c *Client) DeleteImport(ctx context.Context, importID string) error {
+	id := strings.TrimSpace(importID)
+	if id == "" {
+		return fmt.Errorf("삭제할 import_id가 필요합니다")
+	}
+	reqBytes := proto.EncodeDeleteImportRequest(c.buildChatMetadata(), id)
+	_, err := c.invokeUnary(ctx, PathDeleteImport, reqBytes)
+	return err
 }
 
 func isAllowedGoogleImageHost(host string) bool {

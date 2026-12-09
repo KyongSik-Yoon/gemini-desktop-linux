@@ -116,4 +116,21 @@ func TestLocalAPIContractForRustIPC(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("Notebook emoji 영속 저장 계약", func(t *testing.T) {
+		body := []byte(`{"title":"테스트 노트북","emoji":"📚","sources":["https://example.com"]}`)
+		req := httptest.NewRequest(http.MethodPost, "/v1/notebooks", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.handleUpsertNotebook(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/notebooks HTTP %d: %s", rec.Code, rec.Body.String())
+		}
+		var saved map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil {
+			t.Fatalf("JSON 파싱 실패: %v", err)
+		}
+		if saved["emoji"] != "📚" {
+			t.Fatalf("notebook emoji 불일치: %+v", saved)
+		}
+	})
 }

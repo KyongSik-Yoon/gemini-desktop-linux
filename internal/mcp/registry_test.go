@@ -310,6 +310,9 @@ func TestGitToolSandboxAndOptionInjectionBlocked(t *testing.T) {
 		{"git_diff", map[string]any{"repo_path": ws, "target": " --no-index"}},
 		{"git_show", map[string]any{"repo_path": ws, "revision": "--output=/tmp/pwn"}},
 		{"git_show", map[string]any{"repo_path": ws, "revision": "-s"}},
+		{"git_show", map[string]any{"repo_path": ws, "commit": "HEAD:README.md", "path": "README.md"}},
+		{"git_log", map[string]any{"repo_path": ws, "path": "../outside"}},
+		{"git_log", map[string]any{"repo_path": ws, "path": "--all"}},
 		{"git_checkout", map[string]any{"repo_path": ws, "branch": "--force"}},
 		{"git_checkout", map[string]any{"repo_path": ws, "branch": "-b"}},
 	} {

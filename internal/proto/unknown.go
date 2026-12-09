@@ -114,6 +114,10 @@ var (
 		25: true, // bard_mode_id
 		30: true, // model_attribution_name
 		34: true, // remote_device_target (SavedRemoteDeviceTarget)
+		50: true, // response_timestamp_micros
+		51: true, // request_timestamp_micros
+		52: true, // model_display_name (1.153)
+		53: true, // reply_context (1.153)
 	}
 	knownClientSyncActionFields = map[uint32]bool{
 		1:  true, // RefreshConversation
