@@ -1256,6 +1256,63 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "허용" => ("Allow", "許可", "允许"),
         "폴더 선택기" => ("Folder picker", "フォルダ選択", "文件夹选择器"),
 
+        // Gemini 1.153 신규 UX 문자열
+        "디버그 정보" => ("Debug information", "デバッグ情報", "调试信息"),
+        "디버그 정보 복사" => ("Copy debug info", "デバッグ情報をコピー", "复制调试信息"),
+        "디버그 정보가 없습니다." => (
+            "No debug information available.",
+            "デバッグ情報はありません。",
+            "暂无调试信息。",
+        ),
+        "메모리에 저장됨" => ("Saved to memory", "メモリに保存済み", "已保存到记忆"),
+        "응답 세그먼트 구분" => ("Response segment", "応答セグメント区切り", "回复分段"),
+        "브라우저 작업 요약" => ("Browser activity", "ブラウザ操作サマリー", "浏览器任务摘要"),
+        "GIF로 애니메이션" => ("Animate", "GIFアニメ化", "生成GIF动图"),
+        "형식: 동영상" => ("Format: Video", "形式: 動画", "格式：视频"),
+        "형식: GIF" => ("Format: GIF", "形式: GIF", "格式：GIF"),
+        "메모리 가져오기" => ("Import memory", "メモリをインポート", "导入记忆"),
+        "타 AI 내보내기 프롬프트 복사" => (
+            "Copy export prompt",
+            "エクスポート用プロンプトをコピー",
+            "复制导出提示词",
+        ),
+        "외부 AI 응답을 여기에 붙여넣으세요..." => (
+            "Paste your info here…",
+            "他のAIからの応答をここに貼り付け…",
+            "在此粘贴外部 AI 的回复…",
+        ),
+        "메모리로 전송" => ("Add memory", "メモリを追加", "添加到记忆"),
+        "가져온 대화 이력" => ("Imported chats", "インポートしたチャット", "已导入的对话"),
+        "가져온 대화 이력이 없습니다." => (
+            "No imported chats yet.",
+            "インポート履歴はありません。",
+            "暂无已导入的对话记录。",
+        ),
+        "가져오기 기록을 삭제했습니다" => (
+            "Import deleted",
+            "インポート履歴を削除しました",
+            "已删除导入记录",
+        ),
+        "채팅에서 보기" => ("Show in chat", "チャットで表示", "在对话中查看"),
+        "아이콘 선택" => ("Choose icon", "アイコンを選択", "选择图标"),
+        "웹사이트/YouTube URL 입력..." => (
+            "Paste website or YouTube URL…",
+            "WebサイトやYouTubeのURLを入力…",
+            "粘贴网站或 YouTube 链接…",
+        ),
+        "URL 추가" => ("Add URL", "URLを追加", "添加链接"),
+        "참고 텍스트 붙여넣기..." => (
+            "Paste copied text source…",
+            "参考テキストを貼り付け…",
+            "粘贴文本来源…",
+        ),
+        "텍스트 추가" => ("Add text", "テキストを追加", "添加文本"),
+        "오프라인 — 클릭하여 재연결" => (
+            "Offline — click to reconnect",
+            "オフライン — クリックで再接続",
+            "离线 — 点击重新连接",
+        ),
+
         _ => return None,
     };
     Some(entry)

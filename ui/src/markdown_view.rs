@@ -2279,6 +2279,32 @@ impl<'p> GeminiMarkdownViewer<'p> {
                     .font(font_medium())
                     .color(text_primary),
                 space::horizontal(),
+                button(
+                    row![
+                        Icon::Video.view(12.5, text_secondary),
+                        text(t(loc, "GIF로 애니메이션")).size(12).color(text_secondary),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::AnimateGeneratedImage(ctx.message_idx, img_idx))
+                .padding([4, 9])
+                .style(move |_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: if hovered {
+                            Some(Background::Color(bg_hover))
+                        } else {
+                            None
+                        },
+                        text_color: text_secondary,
+                        border: Border {
+                            radius: 8.0.into(),
+                            ..Border::default()
+                        },
+                        ..button::Style::default()
+                    }
+                }),
                 button(text(t(loc, "원본 열기")).size(12).color(accent))
                     .on_press(Message::LinkClicked(open_url))
                     .padding([4, 10])

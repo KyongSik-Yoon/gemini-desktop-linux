@@ -1689,10 +1689,14 @@ impl App {
                     button(
                         column![
                             row![
-                                container(Icon::Notebook.view(
-                                    20.0,
-                                    if selected { accent } else { text_secondary }
-                                ))
+                                container(if nb.emoji.trim().is_empty() {
+                                    Element::from(Icon::Notebook.view(
+                                        20.0,
+                                        if selected { accent } else { text_secondary },
+                                    ))
+                                } else {
+                                    text(nb.emoji.trim()).size(19.0).into()
+                                })
                                 .width(Length::Fixed(38.0))
                                 .height(Length::Fixed(38.0))
                                 .center(Length::Fixed(38.0))
@@ -1843,6 +1847,105 @@ impl App {
                 .align_y(Alignment::Center),
             ]
             .spacing(6);
+
+            let mut emoji_row = row![
+                text(t(loc, "아이콘 선택"))
+                    .size(12)
+                    .font(font_medium())
+                    .color(text_secondary),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            for em in ["", "📓", "📚", "💡", "🔬", "💻", "🎨", "🧭", "📌"] {
+                let is_cur = self.editing_notebook.emoji.trim() == em;
+                let label = if em.is_empty() { "·" } else { em };
+                emoji_row = emoji_row.push(
+                    button(text(label).size(14))
+                        .on_press(Message::NotebookEmojiChanged(em.to_string()))
+                        .padding([3, 7])
+                        .style(move |_, status| {
+                            let h = matches!(status, button::Status::Hovered);
+                            button::Style {
+                                background: Some(Background::Color(if is_cur {
+                                    accent_soft
+                                } else if h {
+                                    bg_hover
+                                } else {
+                                    bg_chip
+                                })),
+                                text_color: text_primary,
+                                border: Border {
+                                    radius: 8.0.into(),
+                                    width: 1.0,
+                                    color: if is_cur { accent } else { border_subtle },
+                                },
+                                ..button::Style::default()
+                            }
+                        }),
+                );
+            }
+
+            let url_source_row = row![
+                text_input(
+                    t(loc, "웹사이트/YouTube URL 입력..."),
+                    &self.notebook_url_draft,
+                )
+                .on_input(Message::NotebookUrlDraftChanged)
+                .on_submit(Message::AddNotebookUrlSource)
+                .size(12.5)
+                .padding([7, 10])
+                .width(Fill)
+                .style(move |_, _| text_input::Style {
+                    background: Background::Color(bg_chip),
+                    border: Border {
+                        radius: 10.0.into(),
+                        width: 1.0,
+                        color: border_subtle,
+                    },
+                    icon: text_muted,
+                    placeholder: text_muted,
+                    value: text_primary,
+                    selection: accent_soft,
+                }),
+                button(text(t(loc, "URL 추가")).size(12).font(font_medium()).color(accent))
+                    .on_press(Message::AddNotebookUrlSource)
+                    .padding([7, 12])
+                    .style(move |_, status| ghost_btn_style(status, accent_soft, accent, 10.0)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let text_source_row = row![
+                text_input(
+                    t(loc, "참고 텍스트 붙여넣기..."),
+                    &self.notebook_text_draft,
+                )
+                .on_input(Message::NotebookTextDraftChanged)
+                .on_submit(Message::AddNotebookTextSource)
+                .size(12.5)
+                .padding([7, 10])
+                .width(Fill)
+                .style(move |_, _| text_input::Style {
+                    background: Background::Color(bg_chip),
+                    border: Border {
+                        radius: 10.0.into(),
+                        width: 1.0,
+                        color: border_subtle,
+                    },
+                    icon: text_muted,
+                    placeholder: text_muted,
+                    value: text_primary,
+                    selection: accent_soft,
+                }),
+                button(text(t(loc, "텍스트 추가")).size(12).font(font_medium()).color(accent))
+                    .on_press(Message::AddNotebookTextSource)
+                    .padding([7, 12])
+                    .style(move |_, status| ghost_btn_style(status, accent_soft, accent, 10.0)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            sources_col = sources_col.push(emoji_row).push(url_source_row).push(text_source_row);
 
             for (i, src) in self.editing_notebook.sources.iter().enumerate() {
                 sources_col = sources_col.push(
@@ -2554,12 +2657,27 @@ impl App {
             })
         };
 
+        let next_format = if self.video_format == "gif" {
+            "video"
+        } else {
+            "gif"
+        };
+        let format_label = if self.video_format == "gif" {
+            t(loc, "형식: GIF")
+        } else {
+            t(loc, "형식: 동영상")
+        };
+
         let bottom_pills = row![
             opt_pill(
                 t(loc, &self.video_duration).to_string(),
                 Message::SetVideoDuration(next_dur.into()),
             ),
             opt_pill(aspect_text, Message::SetVideoAspect(next_aspect.into())),
+            opt_pill(
+                format_label.to_string(),
+                Message::SetVideoFormat(next_format.into()),
+            ),
             opt_pill(
                 style_text.to_string(),
                 Message::SetVideoCategory(

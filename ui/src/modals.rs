@@ -334,6 +334,13 @@ impl App {
 
         header = header.push(space::horizontal());
 
+        header = header.push(
+            button(text(t(loc, "채팅에서 보기")).size(12).color(text_secondary))
+                .on_press(Message::ShowCanvasInChat)
+                .padding([5, 10])
+                .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 8.0)),
+        );
+
         if is_md_doc {
             let toggle_label = if preview.show_raw {
                 t(loc, "문서 보기")
@@ -1794,6 +1801,7 @@ impl App {
         });
 
         let skills_card = self.view_server_skills_card(bg_chip);
+        let import_card = self.view_import_memory_card(bg_chip);
         let settings_scroll_height = (self.window_height - 180.0).clamp(240.0, 740.0);
         let modal_scroll = scrollable(
             column![
@@ -1801,6 +1809,7 @@ impl App {
                 usage_card,
                 prefs_card,
                 skills_card,
+                import_card,
                 dev_col,
                 shortcuts
             ]
@@ -2040,6 +2049,344 @@ impl App {
                 },
                 ..container::Style::default()
             })
+            .into()
+    }
+
+    /// 외부 AI 메모리 가져오기 및 가져오기 대화 이력 카드 (Gemini 1.153 ImportExternalAI).
+    pub(crate) fn view_import_memory_card(&self, card_bg: Color) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let bg_composer = pal.bg_composer;
+        let bg_hover = pal.bg_hover;
+        let border_subtle = pal.border_subtle;
+        let text_primary = pal.text_primary;
+        let text_strong = pal.text_strong;
+        let text_secondary = pal.text_secondary;
+        let text_muted = pal.text_muted;
+        let accent = pal.accent;
+        let accent_soft = pal.accent_soft;
+        let accent_fg = pal.accent_fg;
+        let danger = pal.danger;
+
+        let header = row![
+            text(t(loc, "메모리 가져오기"))
+                .size(13)
+                .font(font_semibold())
+                .color(text_strong),
+            space::horizontal(),
+            button(
+                row![
+                    Icon::Copy.view(12.5, accent),
+                    text(t(loc, "타 AI 내보내기 프롬프트 복사"))
+                        .size(11.5)
+                        .font(font_medium())
+                        .color(accent),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::CopyImportPrompt)
+            .padding([4, 10])
+            .style(move |_, status| ghost_btn_style(status, accent_soft, accent, 8.0)),
+            button(
+                row![
+                    Icon::Refresh.view(12.0, text_secondary),
+                    text(t(loc, "새로고침")).size(11.5).color(text_secondary),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::RefreshImports)
+            .padding([4, 8])
+            .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 8.0)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let paste_in = text_input(
+            t(loc, "외부 AI 응답을 여기에 붙여넣으세요..."),
+            &self.import_memory_draft,
+        )
+        .on_input(Message::ImportMemoryDraftChanged)
+        .on_submit(Message::SubmitImportMemory)
+        .size(12.5)
+        .padding([7, 10])
+        .width(Fill)
+        .style(move |_, _| text_input::Style {
+            background: Background::Color(bg_composer),
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: border_subtle,
+            },
+            icon: text_muted,
+            placeholder: text_muted,
+            value: text_primary,
+            selection: accent_soft,
+        });
+
+        let paste_row = row![
+            paste_in,
+            button(
+                text(t(loc, "메모리로 전송"))
+                    .size(12)
+                    .font(font_medium())
+                    .color(accent_fg),
+            )
+            .on_press(Message::SubmitImportMemory)
+            .padding([7, 12])
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(accent)),
+                text_color: accent_fg,
+                border: Border {
+                    radius: 10.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut col = column![header, paste_row].spacing(10);
+
+        col = col.push(
+            text(t(loc, "가져온 대화 이력"))
+                .size(12)
+                .font(font_medium())
+                .color(text_secondary),
+        );
+
+        if self.imports_loading {
+            col = col.push(
+                text(t(loc, "불러오는 중..."))
+                    .size(11.5)
+                    .color(text_muted),
+            );
+        } else if self.import_entries.is_empty() {
+            col = col.push(
+                text(t(loc, "가져온 대화 이력이 없습니다."))
+                    .size(11.5)
+                    .color(text_muted),
+            );
+        } else {
+            for entry in &self.import_entries {
+                let busy = self.deleting_import_id.as_deref() == Some(entry.id.as_str());
+                let meta = format!(
+                    "{} · {} chats",
+                    entry.status_label, entry.conversation_count
+                );
+                let mut del_btn = button(
+                    text(t(loc, "삭제"))
+                        .size(11.5)
+                        .color(if busy { text_muted } else { danger }),
+                )
+                .padding([3, 8])
+                .style(move |_, status| ghost_btn_style(status, bg_hover, danger, 8.0));
+                if !busy {
+                    del_btn = del_btn.on_press(Message::DeleteImport(entry.id.clone()));
+                }
+                col = col.push(
+                    container(
+                        row![
+                            column![
+                                text(truncate_single_line(&entry.id, 34))
+                                    .size(12)
+                                    .font(font_medium())
+                                    .color(text_strong),
+                                text(meta).size(11).color(text_muted),
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            del_btn,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 10])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg_composer)),
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: 1.0,
+                            color: border_subtle,
+                        },
+                        ..container::Style::default()
+                    }),
+                );
+            }
+        }
+
+        container(col)
+            .padding(14)
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border {
+                    radius: 14.0.into(),
+                    width: 1.0,
+                    color: border_subtle,
+                },
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    /// 응답 디버그 정보 모달 (Gemini 1.153 DebugInfoSheetView).
+    pub(crate) fn view_debug_info_modal(&self, idx: usize) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let bg_popover = pal.bg_popover;
+        let bg_chip = pal.bg_chip;
+        let bg_hover = pal.bg_hover;
+        let border_subtle = pal.border_subtle;
+        let text_primary = pal.text_primary;
+        let text_strong = pal.text_strong;
+        let text_secondary = pal.text_secondary;
+        let text_muted = pal.text_muted;
+        let accent = pal.accent;
+
+        let backdrop = mouse_area(
+            container(space::horizontal())
+                .width(Fill)
+                .height(Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.30))),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::CloseDebugInfo);
+
+        let header = row![
+            text(t(loc, "디버그 정보"))
+                .size(16)
+                .font(font_semibold())
+                .color(text_strong),
+            space::horizontal(),
+            button(
+                row![
+                    Icon::Copy.view(13.0, accent),
+                    text(t(loc, "디버그 정보 복사"))
+                        .size(12)
+                        .font(font_medium())
+                        .color(accent),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::CopyDebugInfo(idx))
+            .padding([5, 10])
+            .style(move |_, status| ghost_btn_style(status, bg_hover, accent, 8.0)),
+            button(container(Icon::Close.view(15.0, text_secondary)).center(Fill))
+                .on_press(Message::CloseDebugInfo)
+                .padding(0)
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 14.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = if let Some(msg) = self.messages.get(idx) {
+            let conv_id = self.active_conv_id.as_deref().unwrap_or("-");
+            let rows: Vec<(&str, String)> = vec![
+                ("Conversation ID", conv_id.to_string()),
+                (
+                    "Request ID",
+                    if msg.request_id.is_empty() {
+                        "-".into()
+                    } else {
+                        msg.request_id.clone()
+                    },
+                ),
+                (
+                    "Response ID",
+                    if msg.response_id.is_empty() {
+                        "-".into()
+                    } else {
+                        msg.response_id.clone()
+                    },
+                ),
+                (
+                    "Model Display Name",
+                    if msg.model_display_name.is_empty() {
+                        "-".into()
+                    } else {
+                        msg.model_display_name.clone()
+                    },
+                ),
+                (
+                    "Model Attribution",
+                    if msg.model_name.is_empty() {
+                        "-".into()
+                    } else {
+                        msg.model_name.clone()
+                    },
+                ),
+                ("Memory Saved", msg.memory_saved.to_string()),
+                ("Tool Activities", msg.tool_activities.len().to_string()),
+                ("Artifacts", msg.artifacts.len().to_string()),
+                ("Segment Breaks", msg.segment_breaks.len().to_string()),
+                ("Collapsed Browsers", msg.collapsed_browsers.len().to_string()),
+                ("Body Chars", msg.raw_text.chars().count().to_string()),
+            ];
+            let mut list = column![].spacing(6);
+            for (k, v) in rows {
+                list = list.push(
+                    container(
+                        row![
+                            text(k)
+                                .size(12)
+                                .font(font_medium())
+                                .color(text_secondary)
+                                .width(Length::Fixed(150.0)),
+                            text(v).size(12).color(text_primary).width(Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg_chip)),
+                        border: Border {
+                            radius: 8.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+                );
+            }
+            list.into()
+        } else {
+            text(t(loc, "디버그 정보가 없습니다."))
+                .size(13)
+                .color(text_muted)
+                .into()
+        };
+
+        let card = container(column![header, body].spacing(12))
+            .width(Length::Fixed(520.0))
+            .padding(18)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg_popover)),
+                border: Border {
+                    radius: 18.0.into(),
+                    width: 1.0,
+                    color: border_subtle,
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
+                    offset: Vector::new(0.0, 10.0),
+                    blur_radius: 30.0,
+                },
+                ..container::Style::default()
+            });
+
+        stack![backdrop, container(card).center(Fill)]
+            .width(Fill)
+            .height(Fill)
             .into()
     }
 }

@@ -1975,6 +1975,87 @@ impl App {
                     }
                 }
 
+                if !msg.segment_breaks.is_empty() && !is_streaming_here {
+                    content = content.push(
+                        row![
+                            container(space::horizontal())
+                                .width(Fill)
+                                .height(Length::Fixed(1.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(border_subtle)),
+                                    ..container::Style::default()
+                                }),
+                            text(t(loc, "응답 세그먼트 구분"))
+                                .size(11.0)
+                                .color(text_muted),
+                            container(space::horizontal())
+                                .width(Fill)
+                                .height(Length::Fixed(1.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(border_subtle)),
+                                    ..container::Style::default()
+                                }),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Fill),
+                    );
+                }
+
+                if !msg.collapsed_browsers.is_empty() {
+                    let browser_count = msg.collapsed_browsers.len();
+                    let label = if browser_count == 1 {
+                        t(loc, "브라우저 작업 요약").to_string()
+                    } else {
+                        format!("{} ({browser_count})", t(loc, "브라우저 작업 요약"))
+                    };
+                    content = content.push(
+                        container(
+                            row![
+                                Icon::Research.view(13.0, accent),
+                                text(label).size(12.0).font(font_medium()).color(text_secondary),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([5, 11])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(bg_thought)),
+                            border: Border {
+                                radius: 10.0.into(),
+                                width: 1.0,
+                                color: border_subtle,
+                            },
+                            ..container::Style::default()
+                        }),
+                    );
+                }
+
+                if msg.memory_saved && !is_streaming_here {
+                    content = content.push(
+                        container(
+                            row![
+                                Icon::Sparkle.view(12.5, accent),
+                                text(t(loc, "메모리에 저장됨"))
+                                    .size(11.5)
+                                    .font(font_medium())
+                                    .color(accent),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([4, 10])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(accent_soft)),
+                            border: Border {
+                                radius: 10.0.into(),
+                                ..Border::default()
+                            },
+                            ..container::Style::default()
+                        }),
+                    );
+                }
+
                 if msg.aborted && !is_streaming_here {
                     let aborted_badge = container(
                         row![
@@ -2137,9 +2218,26 @@ impl App {
                         );
                     }
 
-                    if !msg.model_name.is_empty() {
+                    actions = actions.push(
+                        button(
+                            row![
+                                Icon::MoreVert.view(13.0, text_secondary),
+                                text(t(loc, "디버그 정보")).size(12).color(text_secondary),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::OpenDebugInfo(idx))
+                        .padding([4, 9])
+                        .style(move |_, status| {
+                            ghost_btn_style(status, bg_hover, text_secondary, 8.0)
+                        }),
+                    );
+
+                    let model_label = msg.display_model_label();
+                    if !model_label.is_empty() {
                         actions = actions.push(space::horizontal()).push(
-                            text(&msg.model_name)
+                            text(model_label)
                                 .size(11.5)
                                 .color(text_muted),
                         );

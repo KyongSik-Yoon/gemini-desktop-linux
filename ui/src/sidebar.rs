@@ -61,6 +61,52 @@ impl App {
         .spacing(2)
         .align_y(Alignment::Center);
 
+        let mut header_col = column![header].spacing(6).width(Fill);
+        if !self.daemon_connected && !self.daemon_connecting {
+            let danger = pal.danger;
+            let bg_chip = pal.bg_chip;
+            header_col = header_col.push(
+                button(
+                    row![
+                        container(space::horizontal())
+                            .width(Length::Fixed(7.0))
+                            .height(Length::Fixed(7.0))
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(danger)),
+                                border: Border {
+                                    radius: 4.0.into(),
+                                    ..Border::default()
+                                },
+                                ..container::Style::default()
+                            }),
+                        text(t(self.locale, "오프라인 — 클릭하여 재연결"))
+                            .size(11.5)
+                            .font(font_medium())
+                            .color(danger),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::RefreshAll)
+                .width(Fill)
+                .padding([5, 10])
+                .style(move |_, status| {
+                    let h = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if h { bg_hover } else { bg_chip })),
+                        text_color: danger,
+                        border: Border {
+                            radius: 12.0.into(),
+                            width: 1.0,
+                            color: danger,
+                        },
+                        ..button::Style::default()
+                    }
+                }),
+            );
+        }
+        let header = header_col;
+
         // 2. 메인 내비게이션 6개 항목 (새 채팅 / 라이브러리 / 이미지 / 예약 / 학생 / 더보기)
         let nav_row = |icon: Icon, label: &'static str, active: bool, msg: Message| {
             button(

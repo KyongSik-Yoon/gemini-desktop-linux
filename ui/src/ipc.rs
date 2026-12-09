@@ -337,6 +337,8 @@ pub struct Notebook {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub emoji: String,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub sources: Vec<String>,
@@ -669,6 +671,54 @@ pub struct ElicitationsGroup {
 }
 
 #[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ResponseSegmentBreak {
+    #[serde(default)]
+    pub previous_segment_id: String,
+    #[serde(default)]
+    pub previous_created_timestamp_micros: i64,
+    #[serde(default)]
+    pub next_segment_id: String,
+    #[serde(default)]
+    pub next_created_timestamp_micros: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct CollapsedBrowserBlock {
+    #[serde(default)]
+    pub state: i32,
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub request_id: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ImportEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub import_timestamp_unix: i64,
+    #[serde(default)]
+    pub conversation_ids: Vec<String>,
+    #[serde(default)]
+    pub conversation_count: usize,
+    #[serde(default)]
+    pub status: i32,
+    #[serde(default)]
+    pub status_label: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListImportsResponse {
+    #[serde(default)]
+    pub entries: Vec<ImportEntry>,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConversationTurn {
     #[serde(default)]
@@ -703,6 +753,14 @@ pub struct ConversationTurn {
     pub scheduled_title: String,
     #[serde(default)]
     pub model_attribution: String,
+    #[serde(default)]
+    pub model_display_name: String,
+    #[serde(default)]
+    pub memory_saved: bool,
+    #[serde(default)]
+    pub segment_breaks: Vec<ResponseSegmentBreak>,
+    #[serde(default)]
+    pub collapsed_browsers: Vec<CollapsedBrowserBlock>,
     #[serde(default)]
     pub aborted: bool,
     #[serde(default)]
@@ -812,6 +870,14 @@ pub struct ChatStreamChunk {
     pub title: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub model_display_name: String,
+    #[serde(default)]
+    pub memory_saved: bool,
+    #[serde(default)]
+    pub segment_breaks: Vec<ResponseSegmentBreak>,
+    #[serde(default)]
+    pub collapsed_browsers: Vec<CollapsedBrowserBlock>,
     #[serde(default)]
     pub done: bool,
 }
@@ -1341,6 +1407,40 @@ pub async fn abort_generation(conv_id: String, req_id: String) -> Result<(), Str
     Ok(())
 }
 
+/// 여러 대화방을 한 번에 고정하거나 고정 해제한다(1.153 BatchPinConversations).
+#[allow(dead_code)]
+pub async fn batch_pin_conversations(
+    conversation_ids: Vec<String>,
+    pinned: bool,
+) -> Result<(), String> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "conversation_ids": conversation_ids,
+        "pinned": pinned,
+    }))
+    .map_err(|e| e.to_string())?;
+    let _: serde_json::Value =
+        request_json("POST", "/v1/conversations/batch-pin", Some(&body)).await?;
+    Ok(())
+}
+
+/// 외부 AI 대화 가져오기 이력 목록을 조회한다(1.153 ListImports).
+pub async fn list_imports(refresh: bool) -> Result<Vec<ImportEntry>, String> {
+    let path = if refresh {
+        "/v1/imports?refresh=1"
+    } else {
+        "/v1/imports"
+    };
+    let resp: ListImportsResponse = request_json("GET", path, None).await?;
+    Ok(resp.entries)
+}
+
+/// 특정 외부 AI 가져오기 이력을 삭제한다(1.153 DeleteImport).
+pub async fn delete_import(import_id: String) -> Result<(), String> {
+    let path = format!("/v1/imports/{}", url_encode_query(&import_id));
+    let _: serde_json::Value = request_json("DELETE", &path, None).await?;
+    Ok(())
+}
+
 /// 커서 기반 바이트 버퍼로 매 줄 `drain`에 의한 반복 `memmove`를 피하면서 `\n` 단위로 UTF-8 줄을 추출한다.
 #[derive(Default)]
 struct LineBuffer {
@@ -1736,6 +1836,32 @@ mod tests {
             serde_json::from_str("{}").expect("빈 UIPreferences 역직렬화 성공");
         assert!(minimal.close_to_tray);
         assert_eq!(minimal.sidebar_width, 0);
+
+        // 4) Gemini 1.153 신규 계약(model_display_name, memory_saved, segment_breaks, collapsed_browsers, imports)
+        let turn: ConversationTurn = serde_json::from_str(
+            r#"{
+                "conversation_id":"c_1",
+                "request_id":"r_1",
+                "response_id":"rc_1",
+                "model_attribution":"Gemini 3",
+                "model_display_name":"Gemini 3 Pro",
+                "memory_saved":true,
+                "segment_breaks":[{"previous_segment_id":"s1","next_segment_id":"s2"}],
+                "collapsed_browsers":[{"state":2,"conversation_id":"c_1","request_id":"r_1"}]
+            }"#,
+        )
+        .expect("1.153 ConversationTurn 역직렬화 성공");
+        assert_eq!(turn.model_display_name, "Gemini 3 Pro");
+        assert!(turn.memory_saved);
+        assert_eq!(turn.segment_breaks.len(), 1);
+        assert_eq!(turn.collapsed_browsers.len(), 1);
+
+        let imports: ListImportsResponse = serde_json::from_str(
+            r#"{"entries":[{"id":"imp_1","import_timestamp_unix":1733500000,"conversation_count":3,"status":2,"status_label":"completed"}]}"#,
+        )
+        .expect("ListImportsResponse 역직렬화 성공");
+        assert_eq!(imports.entries.len(), 1);
+        assert_eq!(imports.entries[0].status_label, "completed");
     }
 
     #[test]
