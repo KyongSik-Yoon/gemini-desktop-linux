@@ -1185,8 +1185,10 @@ impl App {
                 if !s.is_remote {
                     right_btns = right_btns.push(
                         button(
+                            // 누르면 일어날 동작을 적는다. 필터에 쓰는 "일시중지" 키는 영어·중국어에서
+                            // 상태("Paused")로 번역돼, 켜진 예약이 멈춘 것처럼 읽혔다.
                             text(if s.enabled {
-                                t(loc, "일시중지")
+                                pick(loc, "일시중지", "Pause", "一時停止", "暂停")
                             } else {
                                 t(loc, "다시 켜기")
                             })
