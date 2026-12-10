@@ -1645,15 +1645,28 @@ async fn dispatch_chat_sse_event(
         *sent_terminal = true;
         return tx.send(StreamEvent::Error(msg)).await.is_ok();
     }
-    if let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
-        let item = if ev == "done" {
-            *sent_terminal = true;
-            StreamEvent::Done(Box::new(chunk))
-        } else {
-            StreamEvent::Chunk(Box::new(chunk))
-        };
-        if tx.send(item).await.is_err() {
-            return false;
+    match serde_json::from_str::<ChatStreamChunk>(data) {
+        Ok(chunk) => {
+            let item = if ev == "done" {
+                *sent_terminal = true;
+                StreamEvent::Done(Box::new(chunk))
+            } else {
+                StreamEvent::Chunk(Box::new(chunk))
+            };
+            if tx.send(item).await.is_err() {
+                return false;
+            }
+        }
+        Err(e) => {
+            if ev == "done" {
+                *sent_terminal = true;
+                return tx
+                    .send(StreamEvent::Error(format!(
+                        "스트림 완료 응답(done) JSON 파싱 실패: {e}"
+                    )))
+                    .await
+                    .is_ok();
+            }
         }
     }
     true
@@ -2030,5 +2043,26 @@ mod tests {
         assert_eq!(qt.quotas.len(), 1);
         assert_eq!(qt.quotas[0].available_quota, 11999.0);
         assert_eq!(qt.best_bard_mode_for_next_turn, "neon");
+    }
+
+    #[test]
+    fn sse_done_json_파싱_실패시_명시적_오류_전달() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("테스트 런타임 생성");
+        rt.block_on(async {
+            let (mut tx, mut rx) = iced::futures::channel::mpsc::channel::<StreamEvent>(4);
+            let mut sent_terminal = false;
+            assert!(
+                dispatch_chat_sse_event("done", "{broken-json", &mut tx, &mut sent_terminal).await
+            );
+            assert!(sent_terminal);
+            let ev = rx.next().await.expect("파싱 실패 오류 이벤트 수신");
+            assert!(
+                matches!(ev, StreamEvent::Error(ref msg) if msg.contains("JSON 파싱 실패")),
+                "예상과 다른 이벤트: {ev:?}"
+            );
+        });
     }
 }

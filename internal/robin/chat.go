@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -340,6 +341,24 @@ func (c *Client) AbortGeneration(ctx context.Context, conversationID, requestID 
 	return err
 }
 
+// IsStreamEOFError는 취소·타임아웃이 아닌 네트워크/HTTP2 조기 EOF·스트림 단절 오류인지 판별한다.
+func IsStreamEOFError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "eof") ||
+		strings.Contains(low, "stream error:") ||
+		strings.Contains(low, "stream terminated") ||
+		strings.Contains(low, "internal_error") ||
+		strings.Contains(low, "response body closed") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe")
+}
+
 // StreamQuery는 ProcessQuery gRPC 스트림으로 질문을 전송하고 실시간 청크를 콜백으로 전달한다.
 func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
 	if strings.TrimSpace(params.Text) == "" && len(params.FilePaths) == 0 && len(params.Attachments) == 0 {
@@ -476,147 +495,174 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 		return c.h2Client.Do(req)
 	}
 
-	resp, err := doStream(token)
-	if err != nil {
-		return nil, fmt.Errorf("ProcessQuery 스트림 연결 실패: %w", err)
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-		if refreshed, rerr := c.authMgr.ForceRefresh(ctx); rerr == nil && refreshed != "" {
-			resp, err = doStream(refreshed)
-			if err != nil {
-				return nil, fmt.Errorf("ProcessQuery 재연결 실패: %w", err)
-			}
-		} else {
-			return nil, fmt.Errorf("ProcessQuery 인증 실패 (HTTP 401)")
-		}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("ProcessQuery HTTP %d: %s", resp.StatusCode, string(raw))
-	}
-
 	final := &proto.ChatStreamChunk{
 		Type:           "done",
 		ConversationID: params.ConversationID,
 	}
 	var prevText, prevThoughts string
 
-	for {
-		frameBytes, err := ReadGRPCFrame(resp.Body)
-		if err == io.EOF {
-			grpcStatus := resp.Trailer.Get("Grpc-Status")
-			if grpcStatus == "" {
-				grpcStatus = resp.Header.Get("Grpc-Status")
-			}
-			grpcMsg := resp.Trailer.Get("Grpc-Message")
-			if grpcMsg == "" {
-				grpcMsg = resp.Header.Get("Grpc-Message")
-			}
-			if grpcStatus != "" && grpcStatus != "0" {
-				return final, fmt.Errorf("ProcessQuery gRPC 오류 (status=%s, msg=%s)", grpcStatus, grpcMsg)
-			}
-			final.TreeCompleted = true
-			return final, nil
-		}
+	runOnce := func() (receivedAny bool, runErr error) {
+		resp, err := doStream(token)
 		if err != nil {
-			return final, fmt.Errorf("ProcessQuery 프레임 수신 오류: %w", err)
+			return false, fmt.Errorf("ProcessQuery 스트림 연결 실패: %w", err)
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if refreshed, rerr := c.authMgr.ForceRefresh(ctx); rerr == nil && refreshed != "" {
+				token = refreshed
+				resp, err = doStream(refreshed)
+				if err != nil {
+					return false, fmt.Errorf("ProcessQuery 재연결 실패: %w", err)
+				}
+			} else {
+				return false, fmt.Errorf("ProcessQuery 인증 실패 (HTTP 401)")
+			}
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			return false, fmt.Errorf("ProcessQuery HTTP %d: %s", resp.StatusCode, string(raw))
 		}
 
-		chunks, derr := proto.DecodeProcessQueryResponseFrame(frameBytes)
-		if derr != nil {
-			continue
-		}
-		for _, ch := range chunks {
-			if ch.ConversationID != "" {
-				final.ConversationID = ch.ConversationID
-			} else if final.ConversationID != "" {
-				ch.ConversationID = final.ConversationID
+		for {
+			frameBytes, err := ReadGRPCFrame(resp.Body)
+			if err == io.EOF {
+				grpcStatus := resp.Trailer.Get("Grpc-Status")
+				if grpcStatus == "" {
+					grpcStatus = resp.Header.Get("Grpc-Status")
+				}
+				grpcMsg := resp.Trailer.Get("Grpc-Message")
+				if grpcMsg == "" {
+					grpcMsg = resp.Header.Get("Grpc-Message")
+				}
+				if grpcStatus != "" && grpcStatus != "0" {
+					return receivedAny, fmt.Errorf("ProcessQuery gRPC 오류 (status=%s, msg=%s)", grpcStatus, grpcMsg)
+				}
+				if !receivedAny && grpcStatus == "" {
+					return false, fmt.Errorf("ProcessQuery 응답 프레임 없이 스트림 조기 종료: %w", io.ErrUnexpectedEOF)
+				}
+				final.TreeCompleted = true
+				return receivedAny, nil
 			}
-			if ch.RequestID != "" {
-				final.RequestID = ch.RequestID
-			} else if final.RequestID != "" {
-				ch.RequestID = final.RequestID
+			if err != nil {
+				return receivedAny, fmt.Errorf("ProcessQuery 프레임 수신 오류: %w", err)
 			}
-			if ch.ResponseID != "" {
-				final.ResponseID = ch.ResponseID
-			} else if final.ResponseID != "" {
-				ch.ResponseID = final.ResponseID
-			}
-			if ch.Title != "" {
-				final.Title = ch.Title
-			}
-			if ch.ModelAttribution != "" {
-				final.ModelAttribution = ch.ModelAttribution
-			}
-			if ch.ModelDisplayName != "" {
-				final.ModelDisplayName = ch.ModelDisplayName
-			}
-			if ch.MemorySaved {
-				final.MemorySaved = true
-			}
-			if len(ch.SegmentBreaks) > 0 {
-				final.SegmentBreaks = ch.SegmentBreaks
-			}
-			if len(ch.CollapsedBrowsers) > 0 {
-				final.CollapsedBrowsers = ch.CollapsedBrowsers
-			}
-			if ch.BardModeID != "" {
-				final.BardModeID = ch.BardModeID
-			}
-			if ch.TargetDeviceName != "" {
-				final.TargetDeviceName = ch.TargetDeviceName
-			}
-			if ch.StatusText != "" {
-				final.StatusText = ch.StatusText
-			}
-			if len(ch.ToolActivities) > 0 {
-				final.ToolActivities = mergeToolActivities(final.ToolActivities, ch.ToolActivities)
-			}
-			if len(ch.Artifacts) > 0 {
-				final.Artifacts = mergeTurnArtifacts(final.Artifacts, ch.Artifacts)
-			}
-			if ch.FollowUp != nil {
-				final.FollowUp = ch.FollowUp
-			}
-			if ch.Elicitations != nil {
-				final.Elicitations = ch.Elicitations
-			}
+			receivedAny = true
 
-			if ch.Type == "data" {
-				if ch.Text != "" {
-					if strings.HasPrefix(ch.Text, prevText) {
-						ch.Delta = ch.Text[len(prevText):]
-					} else if ch.Text != prevText {
-						ch.Delta = ch.Text
-					}
-					prevText = ch.Text
-					final.Text = ch.Text
-				}
-				if ch.Thoughts != "" {
-					if strings.HasPrefix(ch.Thoughts, prevThoughts) {
-						ch.ThoughtsDelta = ch.Thoughts[len(prevThoughts):]
-					} else if ch.Thoughts != prevThoughts {
-						ch.ThoughtsDelta = ch.Thoughts
-					}
-					prevThoughts = ch.Thoughts
-					final.Thoughts = ch.Thoughts
-				}
-				if ch.TreeCompleted {
-					final.TreeCompleted = true
-				}
+			chunks, derr := proto.DecodeProcessQueryResponseFrame(frameBytes)
+			if derr != nil {
+				continue
 			}
+			for _, ch := range chunks {
+				if ch.ConversationID != "" {
+					final.ConversationID = ch.ConversationID
+				} else if final.ConversationID != "" {
+					ch.ConversationID = final.ConversationID
+				}
+				if ch.RequestID != "" {
+					final.RequestID = ch.RequestID
+				} else if final.RequestID != "" {
+					ch.RequestID = final.RequestID
+				}
+				if ch.ResponseID != "" {
+					final.ResponseID = ch.ResponseID
+				} else if final.ResponseID != "" {
+					ch.ResponseID = final.ResponseID
+				}
+				if ch.Title != "" {
+					final.Title = ch.Title
+				}
+				if ch.ModelAttribution != "" {
+					final.ModelAttribution = ch.ModelAttribution
+				}
+				if ch.ModelDisplayName != "" {
+					final.ModelDisplayName = ch.ModelDisplayName
+				}
+				if ch.MemorySaved {
+					final.MemorySaved = true
+				}
+				if len(ch.SegmentBreaks) > 0 {
+					final.SegmentBreaks = ch.SegmentBreaks
+				}
+				if len(ch.CollapsedBrowsers) > 0 {
+					final.CollapsedBrowsers = ch.CollapsedBrowsers
+				}
+				if ch.BardModeID != "" {
+					final.BardModeID = ch.BardModeID
+				}
+				if ch.TargetDeviceName != "" {
+					final.TargetDeviceName = ch.TargetDeviceName
+				}
+				if ch.StatusText != "" {
+					final.StatusText = ch.StatusText
+				}
+				if len(ch.ToolActivities) > 0 {
+					final.ToolActivities = mergeToolActivities(final.ToolActivities, ch.ToolActivities)
+				}
+				if len(ch.Artifacts) > 0 {
+					final.Artifacts = mergeTurnArtifacts(final.Artifacts, ch.Artifacts)
+				}
+				if ch.FollowUp != nil {
+					final.FollowUp = ch.FollowUp
+				}
+				if ch.Elicitations != nil {
+					final.Elicitations = ch.Elicitations
+				}
 
-			if onChunk != nil && (ch.Type == "data" || ch.Type == "identifiers" || ch.Type == "end_of_data") {
-				if cbErr := onChunk(ch); cbErr != nil {
-					return final, cbErr
+				if ch.Type == "data" {
+					if ch.Text != "" {
+						if strings.HasPrefix(ch.Text, prevText) {
+							ch.Delta = ch.Text[len(prevText):]
+						} else if ch.Text != prevText {
+							ch.Delta = ch.Text
+						}
+						prevText = ch.Text
+						final.Text = ch.Text
+					}
+					if ch.Thoughts != "" {
+						if strings.HasPrefix(ch.Thoughts, prevThoughts) {
+							ch.ThoughtsDelta = ch.Thoughts[len(prevThoughts):]
+						} else if ch.Thoughts != prevThoughts {
+							ch.ThoughtsDelta = ch.Thoughts
+						}
+						prevThoughts = ch.Thoughts
+						final.Thoughts = ch.Thoughts
+					}
+					if ch.TreeCompleted {
+						final.TreeCompleted = true
+					}
+				}
+
+				if onChunk != nil && (ch.Type == "data" || ch.Type == "identifiers" || ch.Type == "end_of_data") {
+					if cbErr := onChunk(ch); cbErr != nil {
+						return receivedAny, cbErr
+					}
 				}
 			}
 		}
 	}
+
+	// 첫 gRPC 프레임 수신 전에 HTTP/2 유휴 커넥션 끊김 등으로 조기 EOF가 발생한 경우에만
+	// 중복 턴 생성 위험이 없으므로 1회 안전 재시도한다.
+	for attempt := 0; attempt < 2; attempt++ {
+		receivedAny, runErr := runOnce()
+		if runErr == nil {
+			return final, nil
+		}
+		if attempt == 0 && !receivedAny && ctx.Err() == nil && IsStreamEOFError(runErr) {
+			fmt.Printf("[robin] ProcessQuery 첫 프레임 수신 전 스트림 조기 종료 (%v) -> 1회 재시도\n", runErr)
+			select {
+			case <-time.After(250 * time.Millisecond):
+				continue
+			case <-ctx.Done():
+				return final, ctx.Err()
+			}
+		}
+		return final, runErr
+	}
+	return final, nil
 }
 
 func mergeToolActivities(dst, incoming []proto.RemoteToolActivity) []proto.RemoteToolActivity {

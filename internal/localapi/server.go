@@ -49,6 +49,9 @@ type Server struct {
 	libraryCache     ttlCache[[]proto.AppArtifact]
 	skillsCache      ttlCache[*proto.ListSkillsResult]
 	importsCache     ttlCache[[]proto.ImportEntry]
+
+	// 테스트에서 조기 EOF 턴 복구 폴링 간격을 단축할 때 사용한다(0이면 기본 800ms).
+	eofRecoverDelay time.Duration
 }
 
 func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Server {
@@ -1151,7 +1154,31 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return writeSSE("chunk", wire)
 	})
 	if err != nil {
-		_ = writeSSE("error", map[string]string{"error": err.Error()})
+		convID := strings.TrimSpace(params.ConversationID)
+		reqID := ""
+		if final != nil {
+			if c := strings.TrimSpace(final.ConversationID); c != "" {
+				convID = c
+			}
+			reqID = strings.TrimSpace(final.RequestID)
+		}
+		if !params.Temporary && convID != "" && r.Context().Err() == nil && robin.IsStreamEOFError(err) {
+			if recovered, ok := s.recoverChatTurnAfterEOF(r.Context(), convID, reqID, params.ParentRequestID, final); ok {
+				fmt.Printf("[localapi] chat/stream 조기 EOF 후 턴 재조회로 응답 복구 (conv=%s, req=%s)\n", convID, recovered.RequestID)
+				final = recovered
+				err = nil
+			}
+		}
+	}
+	if err != nil {
+		convIDForLog := strings.TrimSpace(params.ConversationID)
+		if final != nil && strings.TrimSpace(final.ConversationID) != "" {
+			convIDForLog = strings.TrimSpace(final.ConversationID)
+		}
+		fmt.Printf("[localapi] chat/stream 실패 (conv=%s, attachments=%d, err=%v)\n", convIDForLog, len(params.FilePaths)+len(params.Attachments), err)
+		if werr := writeSSE("error", map[string]string{"error": err.Error()}); werr != nil {
+			fmt.Printf("[localapi] chat/stream error SSE 전송 실패 (conv=%s, err=%v)\n", convIDForLog, werr)
+		}
 		return
 	}
 	// 새 응답이 미디어·아티팩트·도구·첨부를 포함할 때만 미디어/라이브러리 캐시를 선택적으로 무효화한다.
@@ -1193,7 +1220,140 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 		s.remoteCtrl.AnnotateToolActivities(targetConvID, final.ToolActivities)
 	}
-	_ = writeSSE("done", final)
+	if werr := writeSSE("done", final); werr != nil {
+		fmt.Printf("[localapi] chat/stream done SSE 전송 실패 (conv=%s, err=%v)\n", final.ConversationID, werr)
+	}
+}
+
+func (s *Server) recoverChatTurnAfterEOF(
+	ctx context.Context,
+	convID, reqID, parentReqID string,
+	base *proto.ChatStreamChunk,
+) (*proto.ChatStreamChunk, bool) {
+	delay := s.eofRecoverDelay
+	if delay <= 0 {
+		delay = 800 * time.Millisecond
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil, false
+			}
+		}
+		res, err := s.robinCli.ListConversationTurns(ctx, convID, 5, "")
+		if err != nil || res == nil || len(res.Turns) == 0 {
+			continue
+		}
+		turn, ok := findRecoveredTurn(res.Turns, reqID, parentReqID)
+		if !ok {
+			continue
+		}
+		hasPayload := strings.TrimSpace(turn.ModelText) != "" ||
+			len(turn.Artifacts) > 0 ||
+			len(turn.GeneratedImages) > 0 ||
+			len(turn.ToolActivities) > 0 ||
+			turn.FollowUp != nil ||
+			turn.Elicitations != nil
+		if !hasPayload {
+			continue
+		}
+		if base != nil && len(turn.ModelText) < len(base.Text) && strings.TrimSpace(turn.ModelText) == "" {
+			continue
+		}
+		return mergeRecoveredTurn(base, convID, turn), true
+	}
+	return nil, false
+}
+
+func findRecoveredTurn(turns []proto.ConversationTurn, reqID, parentReqID string) (proto.ConversationTurn, bool) {
+	if reqID != "" {
+		for _, t := range turns {
+			if t.RequestID == reqID {
+				return t, true
+			}
+		}
+		return proto.ConversationTurn{}, false
+	}
+	var best proto.ConversationTurn
+	found := false
+	for _, t := range turns {
+		if parentReqID != "" && t.RequestID == parentReqID {
+			continue
+		}
+		if !found || t.TimestampUnix >= best.TimestampUnix {
+			best = t
+			found = true
+		}
+	}
+	return best, found
+}
+
+func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.ConversationTurn) *proto.ChatStreamChunk {
+	out := &proto.ChatStreamChunk{
+		Type:           "done",
+		ConversationID: convID,
+		TreeCompleted:  true,
+	}
+	if base != nil {
+		cp := *base
+		out = &cp
+		out.Type = "done"
+		out.TreeCompleted = true
+		if out.ConversationID == "" {
+			out.ConversationID = convID
+		}
+	}
+	if turn.ConversationID != "" {
+		out.ConversationID = turn.ConversationID
+	}
+	if turn.RequestID != "" {
+		out.RequestID = turn.RequestID
+	}
+	if turn.ResponseID != "" {
+		out.ResponseID = turn.ResponseID
+	}
+	if turn.ModelText != "" {
+		out.Text = turn.ModelText
+	}
+	if turn.Thoughts != "" {
+		out.Thoughts = turn.Thoughts
+	}
+	if turn.StatusText != "" {
+		out.StatusText = turn.StatusText
+	}
+	if turn.ModelAttribution != "" {
+		out.ModelAttribution = turn.ModelAttribution
+	}
+	if turn.ModelDisplayName != "" {
+		out.ModelDisplayName = turn.ModelDisplayName
+	}
+	if turn.BardModeID != "" {
+		out.BardModeID = turn.BardModeID
+	}
+	if turn.MemorySaved {
+		out.MemorySaved = true
+	}
+	if len(turn.SegmentBreaks) > 0 {
+		out.SegmentBreaks = turn.SegmentBreaks
+	}
+	if len(turn.CollapsedBrowsers) > 0 {
+		out.CollapsedBrowsers = turn.CollapsedBrowsers
+	}
+	if len(turn.ToolActivities) > 0 {
+		out.ToolActivities = turn.ToolActivities
+	}
+	if len(turn.Artifacts) > 0 {
+		out.Artifacts = turn.Artifacts
+	}
+	if turn.FollowUp != nil {
+		out.FollowUp = turn.FollowUp
+	}
+	if turn.Elicitations != nil {
+		out.Elicitations = turn.Elicitations
+	}
+	return out
 }
 
 // compactStreamChunk는 순수 접두사 증가 구간에서 누적 전체 Text/Thoughts 재전송을 생략해

@@ -961,3 +961,163 @@ func TestHandleProxyLibraryImageCacheHitAndNonImageDefense(t *testing.T) {
 		t.Fatalf("비허용 호스트에서 원격 HTTP 호출이 발생했습니다")
 	}
 }
+
+func buildListTurnsResponseGRPCFrame(convID, reqID, respID, userText, modelText string) []byte {
+	curIDs := proto.NewBuilder()
+	curIDs.AppendString(1, convID)
+	curIDs.AppendString(2, reqID)
+
+	suq := proto.NewBuilder()
+	suq.AppendString(1, userText)
+	sgr := proto.NewBuilder()
+	sgr.AppendMessage(1, suq.Bytes())
+
+	dt := proto.NewBuilder()
+	dt.AppendString(1, modelText)
+	mr := proto.NewBuilder()
+	mr.AppendString(1, respID)
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, proto.CompletenessComplete)
+
+	sgResp := proto.NewBuilder()
+	sgResp.AppendMessage(1, mr.Bytes())
+	sgResp.AppendString(4, respID)
+
+	turn := proto.NewBuilder()
+	turn.AppendMessage(1, curIDs.Bytes())
+	turn.AppendMessage(3, sgr.Bytes())
+	turn.AppendMessage(4, sgResp.Bytes())
+
+	resp := proto.NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+	return robin.FrameGRPC(resp.Bytes())
+}
+
+func TestHandleChatStreamRetriesBeforeFirstFrameEOF(t *testing.T) {
+	var calls atomic.Int32
+	cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		n := calls.Add(1)
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "application/grpc")
+		if n == 1 {
+			// 첫 시도는 프레임·Grpc-Status 없이 조기 EOF
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+			}, nil
+		}
+		hdr.Set("Grpc-Status", "0")
+		frame := buildProcessQueryGRPCFrame("c_retry_1", "r_retry_1", "rc_retry_1", "재시도 성공 응답", "", true)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     hdr,
+			Body:       io.NopCloser(bytes.NewReader(frame)),
+		}, nil
+	}), nil)
+
+	srv := NewServer(&config.Config{DeviceID: "TEST-DEV-RETRY"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/stream", strings.NewReader(`{"text":"스크린샷 설명해줘"}`))
+	rec := httptest.NewRecorder()
+	srv.handleChatStream(rec, req)
+
+	if calls.Load() != 2 {
+		t.Fatalf("첫 프레임 전 조기 EOF는 정확히 1회 재시도(총 2회 호출)해야 함: got=%d", calls.Load())
+	}
+	br := bufio.NewReader(rec.Body)
+	var doneChunk *proto.ChatStreamChunk
+	for {
+		ev, err := readNextSSEEvent(br)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("SSE 파싱 실패: %v", err)
+		}
+		if ev.Event == "error" {
+			t.Fatalf("재시도 성공 기대, error 수신: %s", ev.Data)
+		}
+		if ev.Event == "done" {
+			var ch proto.ChatStreamChunk
+			if err := json.Unmarshal([]byte(ev.Data), &ch); err != nil {
+				t.Fatalf("done 디코딩 실패: %v", err)
+			}
+			doneChunk = &ch
+		}
+	}
+	if doneChunk == nil || doneChunk.Text != "재시도 성공 응답" || doneChunk.ConversationID != "c_retry_1" {
+		t.Fatalf("재시도 복구 결과 불일치: %+v", doneChunk)
+	}
+}
+
+func TestHandleChatStreamRecoversFromMidStreamEOFViaTurns(t *testing.T) {
+	var pqCalls atomic.Int32
+	var turnsCalls atomic.Int32
+	cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "application/grpc")
+		switch req.URL.Path {
+		case robin.PathProcessQuery:
+			pqCalls.Add(1)
+			// 첫 프레임은 정상 수신 후 두 번째 gRPC 프레임 헤더 도중 끊겨 io.ErrUnexpectedEOF 유발
+			var broken bytes.Buffer
+			broken.Write(buildProcessQueryGRPCFrame("c_rec_1", "r_rec_1", "rc_part", "부분 응답", "", false))
+			broken.Write([]byte{0x00, 0x00, 0x00, 0x00, 0x20, 0x01, 0x02}) // 32바이트 예고 후 2바이트에서 절단
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewReader(broken.Bytes())),
+			}, nil
+		case robin.PathListConversationTurns:
+			turnsCalls.Add(1)
+			hdr.Set("Grpc-Status", "0")
+			frame := buildListTurnsResponseGRPCFrame("c_rec_1", "r_rec_1", "rc_final", "스크린샷 분석", "복구된 최종 답변")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewReader(frame)),
+			}, nil
+		default:
+			t.Fatalf("예상치 못한 RPC 호출: %s", req.URL.Path)
+			return nil, nil
+		}
+	}), nil)
+
+	srv := NewServer(&config.Config{DeviceID: "TEST-DEV-REC"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+	srv.eofRecoverDelay = time.Millisecond
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/stream", strings.NewReader(`{"text":"스크린샷 분석"}`))
+	rec := httptest.NewRecorder()
+	srv.handleChatStream(rec, req)
+
+	if pqCalls.Load() != 1 {
+		t.Fatalf("첫 프레임 수신 후 EOF에서는 ProcessQuery를 중복 재전송하면 안 됨: got=%d", pqCalls.Load())
+	}
+	if turnsCalls.Load() != 1 {
+		t.Fatalf("ListConversationTurns 복구 조회 1회 기대: got=%d", turnsCalls.Load())
+	}
+
+	br := bufio.NewReader(rec.Body)
+	var doneChunk *proto.ChatStreamChunk
+	for {
+		ev, err := readNextSSEEvent(br)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("SSE 파싱 실패: %v", err)
+		}
+		if ev.Event == "error" {
+			t.Fatalf("턴 복구 성공 기대, error 수신: %s", ev.Data)
+		}
+		if ev.Event == "done" {
+			var ch proto.ChatStreamChunk
+			if err := json.Unmarshal([]byte(ev.Data), &ch); err != nil {
+				t.Fatalf("done 디코딩 실패: %v", err)
+			}
+			doneChunk = &ch
+		}
+	}
+	if doneChunk == nil || doneChunk.Text != "복구된 최종 답변" || doneChunk.ResponseID != "rc_final" || !doneChunk.TreeCompleted {
+		t.Fatalf("조기 EOF 턴 복구 결과 불일치: %+v", doneChunk)
+	}
+}
