@@ -503,7 +503,7 @@ func notifyDesktop(title, body string) {
 
 const (
 	defaultHintRecoveryDelay    = 2 * time.Second
-	defaultHintRecoveryMinIdle  = 2 * time.Second
+	defaultHintRecoveryMinIdle  = 5 * time.Second
 	defaultHintRecoveryCooldown = 30 * time.Second
 )
 
