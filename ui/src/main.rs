@@ -43,6 +43,19 @@ use std::time::{Duration, Instant};
 use theme::{AppTheme, ThemeMode, font_regular};
 
 pub(crate) const CHAT_SCROLL_ID: &str = "chat_scroll";
+
+/// 채팅 스크롤 영역이 알려 주는 현재 위치.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChatViewport {
+    /// 상대 위치(0 = 맨 위, 1 = 맨 아래).
+    pub(crate) rel_y: f32,
+    /// 맨 위에서부터의 스크롤 위치(px).
+    pub(crate) abs_y: f32,
+    /// 맨 아래까지 남은 거리(px).
+    pub(crate) gap: f32,
+    /// 내용이 화면보다 충분히 길어 ↓ 버튼을 보일 만한지.
+    pub(crate) overflow: bool,
+}
 pub(crate) const SEARCH_INPUT_ID: &str = "search_modal_input";
 pub(crate) const WELCOME_MAX_WIDTH: f32 = 660.0;
 pub(crate) const CONTENT_MAX_WIDTH: f32 = 760.0;
@@ -454,6 +467,8 @@ pub(crate) struct App {
     pub(crate) window_height: f32,
     pub(crate) sidebar_scroll_y: f32,
     pub(crate) chat_scrolled_up: bool,
+    /// 따라가기(맨 아래 고정) 중에 본 가장 아래 스크롤 위치. 여기서 위로 벗어나면 사용자가 올린 것이다.
+    chat_follow_anchor_y: f32,
     pub(crate) hovered_conv_id: Option<String>,
     pub(crate) active_section: ActiveSection,
     pub(crate) more_menu_open: bool,
@@ -671,7 +686,7 @@ pub(crate) enum Message {
     HoverConv(String),
     LeaveConv(String),
     SidebarScrolled(f32),
-    ChatScrolled(f32, bool),
+    ChatScrolled(ChatViewport),
     ScrollChatToBottom,
 
     // 검색 모달
@@ -926,6 +941,7 @@ impl App {
             window_height: 820.0,
             sidebar_scroll_y: 0.0,
             chat_scrolled_up: false,
+            chat_follow_anchor_y: 0.0,
             hovered_conv_id: None,
             active_section: ActiveSection::Chat,
             more_menu_open: false,
@@ -1494,6 +1510,23 @@ impl App {
 
     fn scroll_to_bottom() -> Task<Message> {
         operation::snap_to(CHAT_SCROLL_ID, operation::RelativeOffset::END)
+    }
+
+    /// 스크롤 알림을 받아 "맨 아래에서 벗어났는지"(↓ 버튼 표시, 자동 따라가기 중단)를 판정한다.
+    ///
+    /// 평소에는 상대 위치로 본다. 스트리밍 중에는 답변이 자라는 것만으로도 상대 위치가 내려가므로,
+    /// 스크롤 위치가 실제로 위로 움직였을 때만 벗어난 것으로 보고 맨 아래로 돌아오면 다시 따라간다.
+    fn chat_scrolled_up_after(&mut self, vp: ChatViewport) -> bool {
+        const FOLLOW_BREAK_PX: f32 = 8.0;
+        let at_bottom = vp.gap <= FOLLOW_BREAK_PX;
+        let moved_up = !at_bottom && vp.abs_y < self.chat_follow_anchor_y - FOLLOW_BREAK_PX;
+        if at_bottom || vp.abs_y > self.chat_follow_anchor_y {
+            self.chat_follow_anchor_y = vp.abs_y;
+        }
+        if !self.is_streaming {
+            return vp.overflow && vp.rel_y < 0.96;
+        }
+        !at_bottom && (self.chat_scrolled_up || moved_up)
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -2683,8 +2716,8 @@ impl App {
                 self.sidebar_scroll_y = y;
                 Task::none()
             }
-            Message::ChatScrolled(rel_y, overflow) => {
-                let next = overflow && rel_y < 0.96;
+            Message::ChatScrolled(viewport) => {
+                let next = self.chat_scrolled_up_after(viewport);
                 if self.chat_scrolled_up != next {
                     self.chat_scrolled_up = next;
                 }
@@ -4720,9 +4753,11 @@ impl App {
                         self.apply_chunk(&ch, false);
                         const STREAM_SCROLL_INTERVAL: Duration = Duration::from_millis(60);
                         let now = Instant::now();
-                        if self
-                            .last_stream_scroll
-                            .is_none_or(|prev| now.duration_since(prev) >= STREAM_SCROLL_INTERVAL)
+                        // 사용자가 위로 올려 읽는 중이면 끌어내리지 않는다(↓ 버튼이나 맨 아래 복귀로 재개).
+                        if !self.chat_scrolled_up
+                            && self
+                                .last_stream_scroll
+                                .is_none_or(|prev| now.duration_since(prev) >= STREAM_SCROLL_INTERVAL)
                         {
                             self.last_stream_scroll = Some(now);
                             Self::scroll_to_bottom()
@@ -6069,7 +6104,8 @@ fn should_auto_refresh_conversation(
 #[cfg(test)]
 mod url_safety_tests {
     use super::{
-        App, ChatMessage, ChatStreamChunk, Locale, Message, RemoteEvent, SIDEBAR_DEFAULT_WIDTH,
+        App, ChatMessage, ChatStreamChunk, ChatViewport, Locale, Message, RemoteEvent,
+        SIDEBAR_DEFAULT_WIDTH,
         SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, StreamEvent, capture, civil_from_days,
         clamp_sidebar_width, format_turn_timestamp, ipc::ToolExecEvent, is_safe_external_url,
         parse_tz_offset_hhmm, sidebar_text_units,
@@ -6851,6 +6887,69 @@ mod url_safety_tests {
     }
 
     #[test]
+    fn 스트리밍_중_위로_올리면_따라가기를_멈춘다() {
+        let (mut app, _) = App::new(true);
+        let _ = app.dispatch_prompt("질문".into(), vec![]);
+        assert!(app.is_streaming);
+        let seq = app.stream_seq;
+        let at = |abs_y: f32, max_y: f32| {
+            Message::ChatScrolled(ChatViewport {
+                rel_y: abs_y / max_y,
+                abs_y,
+                gap: max_y - abs_y,
+                overflow: true,
+            })
+        };
+        // 청크 하나를 받은 뒤 맨 아래로 따라갔는지(스냅 시각이 찍혔는지) 본다.
+        let followed = |app: &mut App| {
+            app.last_stream_scroll = None;
+            let _ = app.update(Message::StreamReceived(
+                seq,
+                StreamEvent::Chunk(Box::new(dummy_chunk("가", ""))),
+            ));
+            app.last_stream_scroll.is_some()
+        };
+
+        // 1) 맨 아래에 있을 때 답변이 자라면 상대 위치가 0.96 아래로 떨어져도 벗어난 것이 아니다.
+        let _ = app.update(at(1000.0, 1000.0));
+        let _ = app.update(at(1000.0, 1200.0));
+        assert!(!app.chat_scrolled_up);
+        assert!(followed(&mut app));
+
+        // 2) 긴 대화에서 휠 한 칸만 올려도(상대 위치는 여전히 0.96 이상) 따라가기를 멈춘다.
+        let _ = app.update(at(5000.0, 5000.0));
+        let _ = app.update(at(4940.0, 5000.0));
+        assert!(app.chat_scrolled_up);
+        assert!(!followed(&mut app));
+
+        // 3) 그동안 답변이 더 자라도 읽던 자리에 그대로 둔다.
+        let _ = app.update(at(4940.0, 5300.0));
+        assert!(app.chat_scrolled_up);
+        assert!(!followed(&mut app));
+
+        // 4) 맨 아래로 돌아오면 다시 따라간다.
+        let _ = app.update(at(5300.0, 5300.0));
+        assert!(!app.chat_scrolled_up);
+        assert!(followed(&mut app));
+
+        // 5) 재파싱으로 내용이 줄어 위치가 당겨진 것은 사용자가 올린 것이 아니다.
+        let _ = app.update(at(5200.0, 5200.0));
+        assert!(!app.chat_scrolled_up);
+        assert!(followed(&mut app));
+
+        // 6) 터치패드로 조금씩 올려도 누적되면 멈춘다.
+        for step in 1..=6 {
+            let _ = app.update(at(5200.0 - 3.0 * step as f32, 5200.0));
+        }
+        assert!(app.chat_scrolled_up);
+
+        // 7) ↓ 버튼을 누르면 다시 따라간다.
+        let _ = app.update(Message::ScrollChatToBottom);
+        assert!(!app.chat_scrolled_up);
+        assert!(followed(&mut app));
+    }
+
+    #[test]
     fn 채팅_스크롤_플로팅_버튼_및_설정_gems_이동() {
         use super::ActiveSection;
 
@@ -6858,15 +6957,23 @@ mod url_safety_tests {
         assert!(!app.chat_scrolled_up);
 
         // 오버플로 있고 위로 올라갔을 때만 플로팅 ↓ 버튼 활성화
-        let _ = app.update(Message::ChatScrolled(0.5, false));
+        let scrolled = |rel_y: f32, overflow: bool| {
+            Message::ChatScrolled(ChatViewport {
+                rel_y,
+                abs_y: rel_y * 1000.0,
+                gap: (1.0 - rel_y) * 1000.0,
+                overflow,
+            })
+        };
+        let _ = app.update(scrolled(0.5, false));
         assert!(!app.chat_scrolled_up);
-        let _ = app.update(Message::ChatScrolled(0.5, true));
+        let _ = app.update(scrolled(0.5, true));
         assert!(app.chat_scrolled_up);
-        let _ = app.update(Message::ChatScrolled(0.98, true));
+        let _ = app.update(scrolled(0.98, true));
         assert!(!app.chat_scrolled_up);
 
         // 버튼 클릭 시 즉시 해제
-        let _ = app.update(Message::ChatScrolled(0.4, true));
+        let _ = app.update(scrolled(0.4, true));
         assert!(app.chat_scrolled_up);
         let _ = app.update(Message::ScrollChatToBottom);
         assert!(!app.chat_scrolled_up);

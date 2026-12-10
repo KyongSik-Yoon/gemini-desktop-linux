@@ -4,7 +4,8 @@ use crate::icons::{Icon, sparkle_color};
 use crate::markdown_view;
 use crate::theme::{AppTheme, font_medium, font_regular, font_semibold, mix};
 use crate::{
-    ActiveSection, App, CHAT_SCROLL_ID, CONTENT_MAX_WIDTH, ChatMessage, ComposerMode, Message,
+    ActiveSection, App, CHAT_SCROLL_ID, CONTENT_MAX_WIDTH, ChatMessage, ChatViewport, ComposerMode,
+    Message,
     Role, THINKING_HIGH, THINKING_LOW, WELCOME_MAX_WIDTH, chunk_elements, feature_mode_label,
     format_turn_timestamp, ghost_btn_style, is_attachment_image, local_day_number,
     truncate_single_line,
@@ -583,8 +584,14 @@ impl App {
         )
         .id(CHAT_SCROLL_ID)
         .on_scroll(|vp| {
-            let overflow = vp.content_bounds().height > vp.bounds().height + 80.0;
-            Message::ChatScrolled(vp.relative_offset().y, overflow)
+            let (content_h, view_h) = (vp.content_bounds().height, vp.bounds().height);
+            let abs_y = vp.absolute_offset().y;
+            Message::ChatScrolled(ChatViewport {
+                rel_y: vp.relative_offset().y,
+                abs_y,
+                gap: (content_h - view_h - abs_y).max(0.0),
+                overflow: content_h > view_h + 80.0,
+            })
         })
         .height(Fill)
         .width(Fill)
