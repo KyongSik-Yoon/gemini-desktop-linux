@@ -11,6 +11,8 @@ mod modals;
 mod pages;
 mod popovers;
 mod sidebar;
+#[cfg(test)]
+mod snapshots;
 mod theme;
 mod tray;
 
