@@ -44,6 +44,9 @@ use theme::{AppTheme, ThemeMode, font_regular};
 
 pub(crate) const CHAT_SCROLL_ID: &str = "chat_scroll";
 
+/// 스트리밍 중 구조가 바뀌는 마크다운을 다시 파싱하는 최소 간격.
+const STREAM_REPARSE_INTERVAL: Duration = Duration::from_millis(80);
+
 /// 채팅 스크롤 영역이 알려 주는 현재 위치.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ChatViewport {
@@ -861,6 +864,8 @@ pub(crate) enum Message {
     RefreshActiveConversation,
     PulseTick,
     StreamReceived(u64, StreamEvent),
+    /// 쓰로틀로 미뤄 둔 스트리밍 마크다운을 그릴 때가 됐다(스트림이 멈춘 경우의 뒤처리).
+    StreamReparseDue,
     AbortStream,
     AbortFinished(Result<(), String>),
 
@@ -1359,6 +1364,12 @@ impl App {
                     None
                 }
             }));
+        }
+
+        // 쓰로틀로 미뤄 둔 스트리밍 마크다운이 있을 때만 구동한다. 청크가 계속 오면 다음 청크가 먼저
+        // 파싱해 구독이 곧 사라지고, 스트림이 멈췄을 때(도구 실행 대기 등)만 울려 밀린 꼬리를 그린다.
+        if self.is_streaming && self.stream_markdown_dirty {
+            subs.push(time::every(STREAM_REPARSE_INTERVAL).map(|_| Message::StreamReparseDue));
         }
 
         // 녹음 중이거나 토스트 표시 중일 때만 1초 타이머를 구동해 유휴 리드로우를 0으로 줄인다.
@@ -4744,6 +4755,19 @@ impl App {
                 }
                 Task::none()
             }
+            Message::StreamReparseDue => {
+                if !(self.is_streaming && self.stream_markdown_dirty) {
+                    return Task::none();
+                }
+                self.flush_dirty_stream_markdown();
+                self.last_stream_reparse = Some(Instant::now());
+                if self.chat_scrolled_up {
+                    Task::none()
+                } else {
+                    self.last_stream_scroll = Some(Instant::now());
+                    Self::scroll_to_bottom()
+                }
+            }
             Message::StreamReceived(seq, ev) => {
                 if seq != self.stream_seq {
                     return Task::none();
@@ -5314,7 +5338,6 @@ impl App {
         if let Some(last) = self.messages.last_mut()
             && last.role == Role::Model
         {
-            const STREAM_REPARSE_INTERVAL: Duration = Duration::from_millis(80);
             let now = Instant::now();
             let can_reparse = is_done
                 || self
@@ -6884,6 +6907,42 @@ mod url_safety_tests {
         assert!(app.branching_msg_idx.is_none());
         assert_eq!(app.conversations[0].conversation_id, "c_branched");
         assert_eq!(app.active_conv_id.as_deref(), Some("c_branched"));
+    }
+
+    #[test]
+    fn 스트림이_멈추면_밀린_마크다운을_뒤늦게라도_그린다() {
+        let (mut app, _) = App::new(true);
+        let _ = app.dispatch_prompt("질문".into(), vec![]);
+        assert!(app.is_streaming);
+        let seq = app.stream_seq;
+        let chunk = |delta: &str| {
+            Message::StreamReceived(seq, StreamEvent::Chunk(Box::new(dummy_chunk(delta, ""))))
+        };
+
+        let _ = app.update(chunk("```rust\nlet a = 1;"));
+        assert!(!app.stream_markdown_dirty);
+
+        // 직전 재파싱 직후(80ms 이내)에 구조가 바뀌는 델타가 오면 파싱을 미룬다.
+        app.last_stream_reparse = Some(std::time::Instant::now());
+        let _ = app.update(chunk("\nlet b = 2;\n```\n"));
+        assert!(app.stream_markdown_dirty);
+        assert_eq!(
+            app.messages.last().unwrap().markdown.code_block_text(0, 0),
+            Some("let a = 1;")
+        );
+
+        // 그 뒤로 청크가 오지 않아도(도구 실행 대기 등) 타이머가 밀린 내용을 그린다.
+        let _ = app.update(Message::StreamReparseDue);
+        assert!(!app.stream_markdown_dirty);
+        assert_eq!(
+            app.messages.last().unwrap().markdown.code_block_text(0, 0),
+            Some("let a = 1;\nlet b = 2;\n")
+        );
+
+        // 미뤄 둔 것이 없거나 스트리밍이 끝난 뒤에는 아무것도 하지 않는다.
+        let before = app.last_stream_reparse;
+        let _ = app.update(Message::StreamReparseDue);
+        assert_eq!(app.last_stream_reparse, before);
     }
 
     #[test]
