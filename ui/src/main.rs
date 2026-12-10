@@ -1529,8 +1529,16 @@ impl App {
     /// 스크롤 위치가 실제로 위로 움직였을 때만 벗어난 것으로 보고 맨 아래로 돌아오면 다시 따라간다.
     fn chat_scrolled_up_after(&mut self, vp: ChatViewport) -> bool {
         const FOLLOW_BREAK_PX: f32 = 8.0;
+        // 휠·터치패드·드래그는 여러 걸음으로 온다. 따라가던 중에 먼 아래에서 맨 위(0)로 한 번에 뛴 것은
+        // 스크롤 상태가 초기화된 것이므로 사용자가 올린 것으로 보지 않고, 다음 청크가 다시 맨 아래로 데려온다.
+        const RESET_JUMP_MIN_PX: f32 = 200.0;
         let at_bottom = vp.gap <= FOLLOW_BREAK_PX;
-        let moved_up = !at_bottom && vp.abs_y < self.chat_follow_anchor_y - FOLLOW_BREAK_PX;
+        let reset_jump = !self.chat_scrolled_up
+            && vp.abs_y <= 0.5
+            && self.chat_follow_anchor_y > RESET_JUMP_MIN_PX;
+        let moved_up = !at_bottom
+            && !reset_jump
+            && vp.abs_y < self.chat_follow_anchor_y - FOLLOW_BREAK_PX;
         if at_bottom || vp.abs_y > self.chat_follow_anchor_y {
             self.chat_follow_anchor_y = vp.abs_y;
         }
@@ -7006,6 +7014,20 @@ mod url_safety_tests {
         let _ = app.update(Message::ScrollChatToBottom);
         assert!(!app.chat_scrolled_up);
         assert!(followed(&mut app));
+
+        // 8) 따라가던 중 스크롤 상태가 초기화돼 맨 위로 한 번에 뛴 것은 사용자가 올린 것이 아니다.
+        //    다음 청크가 곧바로 맨 아래로 데려와야 한다(응답 중 화면이 맨 위에 붙는 회귀 방지).
+        let _ = app.update(at(5000.0, 5000.0));
+        let _ = app.update(at(0.0, 5000.0));
+        assert!(!app.chat_scrolled_up);
+        assert!(followed(&mut app));
+
+        // 9) 사용자가 여러 걸음으로 끝까지 올린 경우는 맨 위에 그대로 둔다.
+        let _ = app.update(at(5000.0, 5000.0));
+        let _ = app.update(at(3000.0, 5000.0));
+        let _ = app.update(at(0.0, 5000.0));
+        assert!(app.chat_scrolled_up);
+        assert!(!followed(&mut app));
     }
 
     #[test]
