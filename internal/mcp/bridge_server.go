@@ -46,6 +46,7 @@ const (
 	bridgeLiveStatusHeartbeat        = 15 * time.Second
 	bridgeLiveStatusStaleTTL         = 2 * time.Minute
 	bridgeDefaultDaemonSubTimeout    = 2 * time.Second
+	bridgeDefaultLocalDaemonTimeout  = 500 * time.Millisecond
 	bridgeMaxStreamedTextBytes       = 4 * 1024 * 1024
 	bridgeMaxThoughtsBytes           = 256 * 1024
 	bridgeMaxActivities              = 256
@@ -621,6 +622,8 @@ type BridgeServer struct {
 	daemonHTTPPath       string
 	daemonHTTP           *http.Client
 	subscribeHints       func(ctx context.Context, convID string) (<-chan struct{}, func())
+	checkLocalDaemon     func(ctx context.Context) bool
+	ensureLocalSession   func(ctx context.Context, routingKey string) bool
 	getwd                func() (string, error)
 
 	liveStatusMu       sync.Mutex
@@ -1720,7 +1723,14 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 			}()
 		}
 
+		proactiveRequested := queryParams.ConversationID != ""
 		final, err := s.backend.StreamQuery(jobCtx, queryParams, func(ch proto.ChatStreamChunk) error {
+			if queryParams.TargetIsLocalSession && !proactiveRequested {
+				if cid := strings.TrimSpace(ch.ConversationID); cid != "" {
+					proactiveRequested = true
+					go s.ensureDaemonSession(jobCtx, cid)
+				}
+			}
 			now := time.Now()
 			job.mu.Lock()
 			if ch.Delta != "" {
@@ -1881,6 +1891,79 @@ func (s *BridgeServer) getDaemonHTTPClient(sock string) *http.Client {
 	s.daemonHTTPPath = sock
 	s.daemonHTTP = newDaemonUnixHTTPClient(sock)
 	return s.daemonHTTP
+}
+
+func (s *BridgeServer) checkDaemonLocalReady(ctx context.Context) bool {
+	if s.checkLocalDaemon != nil {
+		return s.checkLocalDaemon(ctx)
+	}
+	sock := strings.TrimSpace(s.daemonSocketPath)
+	if sock == "" {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, bridgeDefaultLocalDaemonTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://unix/v1/remote/status", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := s.getDaemonHTTPClient(sock).Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false
+	}
+	var st struct {
+		RemoteEnabled bool `json:"remote_enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&st); err != nil {
+		return false
+	}
+	return st.RemoteEnabled
+}
+
+func (s *BridgeServer) ensureDaemonSession(ctx context.Context, routingKey string) bool {
+	rk := strings.TrimSpace(routingKey)
+	if rk == "" {
+		return false
+	}
+	if s.ensureLocalSession != nil {
+		return s.ensureLocalSession(ctx, rk)
+	}
+	sock := strings.TrimSpace(s.daemonSocketPath)
+	if sock == "" {
+		return false
+	}
+	body, err := json.Marshal(map[string]string{"routing_key": rk})
+	if err != nil {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, bridgeDefaultLocalDaemonTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://unix/v1/remote/sessions/ensure", bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.getDaemonHTTPClient(sock).Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false
+	}
+	var res struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&res); err != nil {
+		return false
+	}
+	return res.OK
 }
 
 func (s *BridgeServer) subscribeDaemonEvents(ctx context.Context) (<-chan daemonToolEvent, func()) {
@@ -2474,13 +2557,18 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 		queryParams.TargetDeviceName = deviceName
 	}
 
-	// 모델·멀티턴 부모 턴·대상 기기 메타데이터 조회는 상호 독립적이므로 병렬 실행해 사전 왕복 지연을 1 RTT로 줄인다.
+	// 모델·멀티턴 부모 턴·대상 기기 메타데이터·로컬 데몬 선제 세션 준비는 상호 독립적이므로 병렬 실행한다.
+	wantLocalSession := agentTask &&
+		strings.EqualFold(deviceID, cfg.DeviceID) &&
+		cfg.IsRemoteEnabled() &&
+		os.Getenv("GEMINI_DISABLE_LOCAL_SESSION") != "1"
 	var (
-		preWG     sync.WaitGroup
-		statusRes *proto.UserStatusResult
-		statusErr error
-		turnsRes  *proto.ListConversationTurnsResult
-		devsRes   []proto.RegisteredDeviceSummary
+		preWG             sync.WaitGroup
+		statusRes         *proto.UserStatusResult
+		statusErr         error
+		turnsRes          *proto.ListConversationTurnsResult
+		devsRes           []proto.RegisteredDeviceSummary
+		localSessionReady bool
 	)
 	if modelQuery != "" {
 		preWG.Add(1)
@@ -2504,6 +2592,17 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 			defer preWG.Done()
 			if devs, derr := s.backend.ListDevices(ctx); derr == nil {
 				devsRes = devs
+			}
+		}()
+	}
+	if wantLocalSession {
+		preWG.Add(1)
+		go func() {
+			defer preWG.Done()
+			if queryParams.ConversationID != "" {
+				localSessionReady = s.ensureDaemonSession(ctx, queryParams.ConversationID)
+			} else {
+				localSessionReady = s.checkDaemonLocalReady(ctx)
 			}
 		}()
 	}
@@ -2543,11 +2642,17 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 				if deviceName == "" {
 					deviceName = dev.DeviceName
 				}
-				queryParams.TargetDeliveryToken = dev.DeliveryToken
+				if !localSessionReady {
+					queryParams.TargetDeliveryToken = dev.DeliveryToken
+				}
 				queryParams.TargetDesktopInfoRaw = dev.RawDesktopInfo
 				break
 			}
 		}
+	}
+	if localSessionReady {
+		queryParams.TargetIsLocalSession = true
+		queryParams.TargetDeliveryToken = ""
 	}
 
 	job := s.startJob(queryParams, agentTask, deviceName, clientConvID)

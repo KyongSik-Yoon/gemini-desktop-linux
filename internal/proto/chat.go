@@ -1229,9 +1229,11 @@ func EncodeProcessQueryFrames(metadata []byte, p ChatQueryParams) (frame1, frame
 		if len(p.TargetDesktopInfoRaw) > 0 {
 			rdt.AppendMessage(3, p.TargetDesktopInfoRaw)
 		}
-		rdt.AppendString(4, p.TargetDeliveryToken)
 		if p.TargetIsLocalSession {
+			// 로컬 세션 모드에서는 delivery_token(field 4)을 생략하고 is_local_session(field 5)만 설정한다.
 			rdt.AppendBool(5, true)
+		} else {
+			rdt.AppendString(4, p.TargetDeliveryToken)
 		}
 		rdt.AppendInt32(7, RemoteDeviceTypeMacOS)
 		genReq.AppendMessage(51, rdt.Bytes()) // remote_device_target

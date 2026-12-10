@@ -517,3 +517,51 @@ func TestIdleHintWatchdogIgnoresImmediatePostTurnSyncHint(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestEnsureProactiveSessionStartsOnceAndReuses(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := &config.Config{}
+	cfg.SetRemoteEnabled(true)
+	started := make(chan robin.SessionHooks, 2)
+	var starts atomic.Int32
+	d := &Daemon{
+		cfg:            cfg,
+		activeSessions: make(map[string]*sessionEntry),
+		lastHintProbe:  make(map[string]time.Time),
+		sessionRunner: func(sCtx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error {
+			starts.Add(1)
+			started <- hooks
+			<-sCtx.Done()
+			return sCtx.Err()
+		},
+	}
+	d.setServeCtx(ctx)
+	defer d.setServeCtx(nil)
+
+	if !d.EnsureProactiveSession("c_local_1") {
+		t.Fatal("첫 선제 세션 시작이 실패했습니다")
+	}
+	if !d.EnsureProactiveSession("c_local_1") {
+		t.Fatal("중복 선제 세션 재사용이 실패했습니다")
+	}
+
+	select {
+	case hooks := <-started:
+		if !hooks.Proactive {
+			t.Fatal("선제 세션에 Proactive=true 훅이 전달되지 않았습니다")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("선제 세션 실행이 시작되지 않았습니다")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("중복 호출 시 기존 세션을 재사용해야 함: starts=%d", got)
+	}
+
+	d.cfg.SetRemoteEnabled(false)
+	if d.EnsureProactiveSession("c_disabled") {
+		t.Fatal("원격 제어 비활성 상태에서는 선제 세션을 거부해야 합니다")
+	}
+}

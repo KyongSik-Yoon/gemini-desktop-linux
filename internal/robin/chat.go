@@ -455,7 +455,8 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 	}
 
 	if params.AgentTask && strings.TrimSpace(params.TargetDeviceID) != "" {
-		if params.TargetDeliveryToken == "" && len(params.TargetDesktopInfoRaw) == 0 {
+		if (!params.TargetIsLocalSession && params.TargetDeliveryToken == "" && len(params.TargetDesktopInfoRaw) == 0) ||
+			(params.TargetIsLocalSession && len(params.TargetDesktopInfoRaw) == 0) {
 			if devs, derr := c.ListDevices(ctx); derr == nil {
 				wantID := strings.TrimSpace(params.TargetDeviceID)
 				for _, dev := range devs {
@@ -463,7 +464,9 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 						if params.TargetDeviceName == "" {
 							params.TargetDeviceName = dev.DeviceName
 						}
-						params.TargetDeliveryToken = dev.DeliveryToken
+						if !params.TargetIsLocalSession {
+							params.TargetDeliveryToken = dev.DeliveryToken
+						}
 						params.TargetDesktopInfoRaw = dev.RawDesktopInfo
 						break
 					}

@@ -45,6 +45,7 @@ type RemoteController interface {
 	AddConnectedFolder(ctx context.Context, dir string) error
 	RemoveConnectedFolder(ctx context.Context, dir string) error
 	AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity)
+	EnsureProactiveSession(routingKey string) bool
 }
 
 // SetRemoteController는 데몬 원격 제어 컨트롤러를 로컬 IPC 서버에 주입한다.
@@ -110,6 +111,30 @@ func (s *Server) handleToggleRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.currentRemoteStatus())
+}
+
+func (s *Server) handleEnsureRemoteSession(w http.ResponseWriter, r *http.Request) {
+	if s.remoteCtrl == nil {
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("원격 제어 컨트롤러가 연결되지 않았습니다"))
+		return
+	}
+	var req struct {
+		RoutingKey string `json:"routing_key"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	rk := strings.TrimSpace(req.RoutingKey)
+	if rk == "" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("routing_key가 필요합니다"))
+		return
+	}
+	ok := s.remoteCtrl.EnsureProactiveSession(rk)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          ok,
+		"routing_key": rk,
+	})
 }
 
 func (s *Server) handleRegisterRemote(w http.ResponseWriter, r *http.Request) {

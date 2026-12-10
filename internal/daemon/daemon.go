@@ -43,6 +43,8 @@ type Daemon struct {
 	hintRecoveryCooldown time.Duration
 
 	cfgMu          sync.RWMutex
+	serveCtxMu     sync.RWMutex
+	serveCtx       context.Context
 	sessionMu      sync.Mutex
 	sessionSeq     atomic.Uint64
 	activeSessions map[string]*sessionEntry
@@ -64,6 +66,7 @@ type sessionEntry struct {
 	refreshCh          chan struct{}
 	startedAt          time.Time
 	routingToken       string
+	proactive          bool
 	isIdle             bool
 	idleSince          time.Time
 	hadToolCall        bool
@@ -221,6 +224,8 @@ func (d *Daemon) registerWithBackoff(ctx context.Context) {
 // Serve는 데몬 메인 루프를 실행한다.
 func (d *Daemon) Serve(ctx context.Context) error {
 	defer d.Close()
+	d.setServeCtx(ctx)
+	defer d.setServeCtx(nil)
 	fmt.Printf("[daemon] 리눅스 원격 제어 데몬 시작\n")
 
 	// 오프라인·초기 네트워크 장애 시에도 로컬 UI 연결이 유지되도록 로컬 IPC 소켓 서버를 먼저 기동한다.
@@ -325,7 +330,7 @@ func (d *Daemon) handleWakeUpEvent(ctx context.Context, ev *proto.WakeUpEvent) {
 		}
 		defer d.releaseSession(ev.SessionRoutingKey, entry.id)
 		fmt.Printf("[daemon] ClientSync 대화방 힌트로 세션 복구 시도 (routing_key=%s, seq=%d)\n", ev.SessionRoutingKey, entry.id)
-		d.runSessionLoop(ctx, sessionCtx, ev.SessionRoutingKey, entry, "")
+		d.runSessionLoop(ctx, sessionCtx, ev.SessionRoutingKey, entry, "", false)
 		return
 	}
 
@@ -335,11 +340,72 @@ func (d *Daemon) handleWakeUpEvent(ctx context.Context, ev *proto.WakeUpEvent) {
 	}
 	defer d.releaseSession(ev.SessionRoutingKey, entry.id)
 	fmt.Printf("[daemon] WakeUp 수신 -> 원격 도구 세션 시작 (routing_key=%s, seq=%d)\n", ev.SessionRoutingKey, entry.id)
-	d.runSessionLoop(ctx, sessionCtx, ev.SessionRoutingKey, entry, ev.RoutingToken)
+	d.runSessionLoop(ctx, sessionCtx, ev.SessionRoutingKey, entry, ev.RoutingToken, false)
 }
 
-func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKey string, entry *sessionEntry, initialToken string) {
+func (d *Daemon) setServeCtx(ctx context.Context) {
+	d.serveCtxMu.Lock()
+	d.serveCtx = ctx
+	d.serveCtxMu.Unlock()
+}
+
+func (d *Daemon) getServeCtx() context.Context {
+	d.serveCtxMu.RLock()
+	ctx := d.serveCtx
+	d.serveCtxMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// EnsureProactiveSession은 로컬 기기 대상 ProcessQuery 실행 시 Punctual WakeUp을 기다리지 않고
+// 해당 대화방의 ExecuteRemoteTools 스트림을 선제적으로 열어 둔다.
+func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
+	routingKey = strings.TrimSpace(routingKey)
+	if routingKey == "" {
+		return false
+	}
+	if !d.cfg.IsRemoteEnabled() {
+		return false
+	}
+	parentCtx := d.getServeCtx()
+	if parentCtx.Err() != nil {
+		return false
+	}
+
+	d.sessionMu.Lock()
+	if prev, exists := d.activeSessions[routingKey]; exists && prev != nil {
+		// 이미 연결·유지 중인 세션이 있으면 재사용하되, 유휴 상태일 때는 유령 스트림 복구 워치독을 걸어 둔다.
+		if prev.isIdle && !prev.inToolCall {
+			d.armIdleHintWatchdogLocked(routingKey, prev)
+		}
+		d.sessionMu.Unlock()
+		return true
+	}
+	seq := d.sessionSeq.Add(1)
+	sessionCtx, cancel := context.WithCancel(parentCtx)
+	entry := &sessionEntry{
+		id:        seq,
+		cancel:    cancel,
+		refreshCh: make(chan struct{}, 1),
+		startedAt: time.Now(),
+		proactive: true,
+	}
+	d.activeSessions[routingKey] = entry
+	d.sessionMu.Unlock()
+
+	go func() {
+		defer d.releaseSession(routingKey, entry.id)
+		fmt.Printf("[daemon] 로컬 세션 선제 연결 시작 (routing_key=%s, seq=%d)\n", routingKey, entry.id)
+		d.runSessionLoop(parentCtx, sessionCtx, routingKey, entry, "", true)
+	}()
+	return true
+}
+
+func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKey string, entry *sessionEntry, initialToken string, proactive bool) {
 	hooks := robin.SessionHooks{
+		Proactive: proactive,
 		OnToolCallStart: func() {
 			d.sessionMu.Lock()
 			if !entry.hadToolCall {

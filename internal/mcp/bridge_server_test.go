@@ -1447,3 +1447,136 @@ func TestBridgeServerRunPrefetchesMetadataInParallel(t *testing.T) {
 		t.Fatalf("병렬 사전 조회 결과가 StreamQuery 파라미터에 반영되지 않음: %+v", fb.lastParams)
 	}
 }
+
+func TestBridgeServerLocalSessionProactiveAndFallback(t *testing.T) {
+	t.Run("기존 대화 로컬 데몬 준비 시 TargetIsLocalSession 활성화 및 선제 연결", func(t *testing.T) {
+		fb := &fakeBridgeBackend{
+			devices: []proto.RegisteredDeviceSummary{{
+				DeviceID:       "dev-local",
+				DeviceName:     "linux-box",
+				DeliveryToken:  "tok-remote",
+				RawDesktopInfo: []byte{0x0a, 0x03, 'b', 'o', 'x'},
+			}},
+			streamFinal: &proto.ChatStreamChunk{Type: "done", Text: "ok", ConversationID: "c_existing"},
+		}
+		cfg := &config.Config{DeviceID: "dev-local", DeviceName: "linux-box"}
+		srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
+		srv.daemonSocketPath = ""
+
+		var ensured []string
+		srv.ensureLocalSession = func(_ context.Context, routingKey string) bool {
+			ensured = append(ensured, routingKey)
+			return true
+		}
+
+		resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"테스트","conversation_id":"c_existing"}}}`)
+		if resp.Error != nil {
+			t.Fatalf("run 오류: %+v", resp.Error)
+		}
+		if !fb.lastParams.TargetIsLocalSession {
+			t.Fatal("TargetIsLocalSession이 true로 설정되지 않았습니다")
+		}
+		if fb.lastParams.TargetDeliveryToken != "" {
+			t.Fatalf("로컬 세션에서 TargetDeliveryToken이 비어 있어야 함: %q", fb.lastParams.TargetDeliveryToken)
+		}
+		if len(ensured) != 1 || ensured[0] != "c_existing" {
+			t.Fatalf("기존 대화 선제 세션 호출 불일치: %+v", ensured)
+		}
+	})
+
+	t.Run("새 대화 로컬 세션에서 identifiers 수신 즉시 선제 세션 시작", func(t *testing.T) {
+		ensuredCh := make(chan string, 1)
+		fb := &fakeBridgeBackend{
+			devices: []proto.RegisteredDeviceSummary{{
+				DeviceID:       "dev-local",
+				DeviceName:     "linux-box",
+				DeliveryToken:  "tok-remote",
+				RawDesktopInfo: []byte{0x0a, 0x03, 'b', 'o', 'x'},
+			}},
+			streamChunks: []proto.ChatStreamChunk{
+				{Type: "identifiers", ConversationID: "c_new_local"},
+				{Type: "data", Delta: "완료", ConversationID: "c_new_local"},
+			},
+			streamFinal: &proto.ChatStreamChunk{Type: "done", Text: "완료", ConversationID: "c_new_local"},
+		}
+		cfg := &config.Config{DeviceID: "dev-local", DeviceName: "linux-box"}
+		srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
+		srv.daemonSocketPath = ""
+		srv.checkLocalDaemon = func(_ context.Context) bool { return true }
+		srv.ensureLocalSession = func(_ context.Context, routingKey string) bool {
+			select {
+			case ensuredCh <- routingKey:
+			default:
+			}
+			return true
+		}
+
+		resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"새 대화"}}}`)
+		if resp.Error != nil {
+			t.Fatalf("run 오류: %+v", resp.Error)
+		}
+		if !fb.lastParams.TargetIsLocalSession || fb.lastParams.TargetDeliveryToken != "" {
+			t.Fatalf("새 대화 로컬 세션 파라미터 불일치: %+v", fb.lastParams)
+		}
+		select {
+		case got := <-ensuredCh:
+			if got != "c_new_local" {
+				t.Fatalf("선제 세션 키 불일치: got=%q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("identifiers 수신 후 선제 세션 호출이 발생하지 않았습니다")
+		}
+	})
+
+	t.Run("데몬 미응답 시 기존 원격 모드(delivery_token 포함)로 폴백", func(t *testing.T) {
+		fb := &fakeBridgeBackend{
+			devices: []proto.RegisteredDeviceSummary{{
+				DeviceID:       "dev-local",
+				DeviceName:     "linux-box",
+				DeliveryToken:  "tok-remote",
+				RawDesktopInfo: []byte{0x0a, 0x03, 'b', 'o', 'x'},
+			}},
+			streamFinal: &proto.ChatStreamChunk{Type: "done", Text: "ok", ConversationID: "c_fb"},
+		}
+		cfg := &config.Config{DeviceID: "dev-local", DeviceName: "linux-box"}
+		srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
+		srv.daemonSocketPath = ""
+		srv.checkLocalDaemon = func(_ context.Context) bool { return false }
+
+		resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"폴백 테스트"}}}`)
+		if resp.Error != nil {
+			t.Fatalf("run 오류: %+v", resp.Error)
+		}
+		if fb.lastParams.TargetIsLocalSession {
+			t.Fatal("데몬 미응답 시 TargetIsLocalSession=false로 폴백해야 합니다")
+		}
+		if fb.lastParams.TargetDeliveryToken != "tok-remote" {
+			t.Fatalf("폴백 시 TargetDeliveryToken이 유지되어야 함: %q", fb.lastParams.TargetDeliveryToken)
+		}
+	})
+
+	t.Run("GEMINI_DISABLE_LOCAL_SESSION=1 설정 시 원격 모드 유지", func(t *testing.T) {
+		t.Setenv("GEMINI_DISABLE_LOCAL_SESSION", "1")
+		fb := &fakeBridgeBackend{
+			devices: []proto.RegisteredDeviceSummary{{
+				DeviceID:       "dev-local",
+				DeviceName:     "linux-box",
+				DeliveryToken:  "tok-remote",
+				RawDesktopInfo: []byte{0x0a, 0x03, 'b', 'o', 'x'},
+			}},
+			streamFinal: &proto.ChatStreamChunk{Type: "done", Text: "ok", ConversationID: "c_off"},
+		}
+		cfg := &config.Config{DeviceID: "dev-local", DeviceName: "linux-box"}
+		srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
+		srv.daemonSocketPath = ""
+		srv.checkLocalDaemon = func(_ context.Context) bool { return true }
+
+		resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"킬스위치 테스트"}}}`)
+		if resp.Error != nil {
+			t.Fatalf("run 오류: %+v", resp.Error)
+		}
+		if fb.lastParams.TargetIsLocalSession || fb.lastParams.TargetDeliveryToken != "tok-remote" {
+			t.Fatalf("킬스위치 적용 실패: %+v", fb.lastParams)
+		}
+	})
+}

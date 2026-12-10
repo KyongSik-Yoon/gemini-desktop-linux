@@ -81,6 +81,7 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 	mux.HandleFunc("GET /v1/remote/events", s.handleRemoteEvents)
 	mux.HandleFunc("POST /v1/remote/toggle", s.handleToggleRemote)
 	mux.HandleFunc("POST /v1/remote/register", s.handleRegisterRemote)
+	mux.HandleFunc("POST /v1/remote/sessions/ensure", s.handleEnsureRemoteSession)
 	mux.HandleFunc("POST /v1/remote/folders", s.handleAddRemoteFolder)
 	mux.HandleFunc("DELETE /v1/remote/folders", s.handleRemoveRemoteFolder)
 	mux.HandleFunc("GET /v1/conversations", s.handleListConversations)
@@ -1148,8 +1149,33 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
+	// 이 PC를 대상으로 한 에이전트 작업이면 로컬 세션 모드(TargetIsLocalSession=true)로 전환하고
+	// Punctual 깨우기 대신 데몬의 ExecuteRemoteTools 스트림을 선제 연결한다.
+	proactiveLocal := false
+	proactiveStarted := false
+	if params.AgentTask && s.remoteCtrl != nil && s.cfg.IsRemoteEnabled() &&
+		os.Getenv("GEMINI_DISABLE_LOCAL_SESSION") != "1" &&
+		strings.EqualFold(strings.TrimSpace(params.TargetDeviceID), strings.TrimSpace(s.cfg.DeviceID)) {
+		if cid := strings.TrimSpace(params.ConversationID); cid != "" {
+			if s.remoteCtrl.EnsureProactiveSession(cid) {
+				params.TargetIsLocalSession = true
+				params.TargetDeliveryToken = ""
+				proactiveLocal = true
+				proactiveStarted = true
+			}
+		} else {
+			params.TargetIsLocalSession = true
+			params.TargetDeliveryToken = ""
+			proactiveLocal = true
+		}
+	}
+
 	var prevSentText, prevSentThoughts string
 	final, err := s.robinCli.StreamQuery(r.Context(), params, func(chunk proto.ChatStreamChunk) error {
+		if proactiveLocal && !proactiveStarted && strings.TrimSpace(chunk.ConversationID) != "" {
+			proactiveStarted = true
+			s.remoteCtrl.EnsureProactiveSession(chunk.ConversationID)
+		}
 		wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
 		return writeSSE("chunk", wire)
 	})

@@ -818,12 +818,13 @@ type RemoteFunctionCall struct {
 
 // RemoteToolServerEvent는 ExecuteRemoteToolsResponse 디코딩 결과다.
 type RemoteToolServerEvent struct {
-	ConnectAck      bool
-	Connected       bool
-	SessionID       string
-	FunctionCalls   []RemoteFunctionCall
-	SessionComplete bool
-	ConversationID  string
+	ConnectAck       bool
+	Connected        bool
+	SessionID        string
+	FunctionCalls    []RemoteFunctionCall
+	SessionComplete  bool
+	ConversationID   string
+	IsLocalExecution bool
 }
 
 // DecodeExecuteRemoteToolsResponse는 ExecuteRemoteToolsResponse(0x9e46950)를 파싱한다.
@@ -869,6 +870,10 @@ func DecodeExecuteRemoteToolsResponse(data []byte) (*RemoteToolServerEvent, erro
 			ev.SessionComplete = true
 		case 5: // conversation_id
 			ev.ConversationID = string(f.Bytes)
+		case 6: // is_local_execution
+			if f.WireType == WireVarint {
+				ev.IsLocalExecution = f.Varint != 0
+			}
 		}
 	}
 	return ev, nil

@@ -399,3 +399,56 @@ func TestCanParallelizeToolBatch(t *testing.T) {
 		t.Fatal("셸 명령이 포함된 배치는 순차 실행해야 함")
 	}
 }
+
+func TestExecuteRemoteToolsProactiveRetriesUntilSessionReady(t *testing.T) {
+	var attempts atomic.Int32
+	cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		if _, err := ReadGRPCFrame(r.Body); err != nil {
+			return
+		}
+		if n == 1 {
+			// 첫 시도는 서버 세션 미등록(connected=false) 응답
+			_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(false, ""))
+			w.Header().Set("Grpc-Status", "0")
+			return
+		}
+		if n == 2 {
+			// 두 번째 시도는 NOT_FOUND(status=5)
+			w.Header().Set("Grpc-Status", "5")
+			return
+		}
+		if n == 3 {
+			// 세 번째 시도에서 정상 연결 후 턴 완료
+			_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(true, "c_proactive"))
+			_ = writeGRPCResponseFrame(w, flusher, encodeSessionComplete("c_proactive"))
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Grpc-Status", "0")
+			return
+		}
+		// 턴 완료 후 멀티턴 갱신 연결에서는 세션 종료 확인
+		_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(false, ""))
+		w.Header().Set("Grpc-Status", "0")
+	})
+
+	cli.proactiveRetryBaseDelay = 10 * time.Millisecond
+	cli.gracefulReconnectDelay = 10 * time.Millisecond
+	cli.forcedReconnectDelay = 10 * time.Millisecond
+	cli.gracefulCloseTimeout = 200 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := cli.ExecuteRemoteToolsSessionWithHooks(ctx, "c_proactive", "", SessionHooks{Proactive: true}); err != nil {
+		t.Fatalf("선제 로컬 세션 재시도 실패: %v", err)
+	}
+	if got := attempts.Load(); got != 4 {
+		t.Fatalf("예상 연결 시도 횟수 불일치: got=%d want=4", got)
+	}
+}

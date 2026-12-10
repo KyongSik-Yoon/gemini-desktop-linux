@@ -729,6 +729,7 @@ type fakeRemoteController struct {
 	ch           chan robin.ToolExecEvent
 	unsubscribed atomic.Bool
 	annotateFn   func(convID string, acts []proto.RemoteToolActivity)
+	ensuredKeys  []string
 }
 
 func (f *fakeRemoteController) RemoteStatus() RemoteStatusSnapshot {
@@ -754,6 +755,44 @@ func (f *fakeRemoteController) RemoveConnectedFolder(ctx context.Context, dir st
 func (f *fakeRemoteController) AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity) {
 	if f.annotateFn != nil {
 		f.annotateFn(convID, acts)
+	}
+}
+func (f *fakeRemoteController) EnsureProactiveSession(routingKey string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if strings.TrimSpace(routingKey) == "" {
+		return false
+	}
+	f.ensuredKeys = append(f.ensuredKeys, routingKey)
+	return true
+}
+
+func TestHandleEnsureRemoteSession(t *testing.T) {
+	srv := NewServer(&config.Config{DeviceID: "DEV-REMOTE"}, nil, filepath.Join(t.TempDir(), "s.sock"))
+	ctrl := &fakeRemoteController{ch: make(chan robin.ToolExecEvent, 2)}
+	srv.SetRemoteController(ctrl)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/remote/sessions/ensure", strings.NewReader(`{"routing_key":"c_ensure_1"}`))
+	rec := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("상태 코드 불일치: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK         bool   `json:"ok"`
+		RoutingKey string `json:"routing_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("응답 파싱 실패: %v", err)
+	}
+	if !out.OK || out.RoutingKey != "c_ensure_1" {
+		t.Fatalf("응답 불일치: %+v", out)
+	}
+	ctrl.mu.Lock()
+	gotKeys := append([]string(nil), ctrl.ensuredKeys...)
+	ctrl.mu.Unlock()
+	if len(gotKeys) != 1 || gotKeys[0] != "c_ensure_1" {
+		t.Fatalf("EnsureProactiveSession 호출 기록 불일치: %+v", gotKeys)
 	}
 }
 

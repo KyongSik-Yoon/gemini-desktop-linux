@@ -89,6 +89,83 @@ func TestEncodeProcessQueryFrames_AgentTaskAndRemoteDeviceTarget(t *testing.T) {
 	}
 }
 
+func TestEncodeProcessQueryFrames_LocalSessionOmitsDeliveryToken(t *testing.T) {
+	meta := EncodeChatRequestMetadata("ko-KR", "Asia/Seoul", "11111111-2222-4333-8444-5555555555aa")
+	f1, _, _ := EncodeProcessQueryFrames(meta, ChatQueryParams{
+		Text:                 "로컬 세션 테스트",
+		AgentTask:            true,
+		TargetDeviceID:       "11111111-2222-4333-8444-5555555555aa",
+		TargetDeviceName:     "test-linux-host",
+		TargetDeliveryToken:  "should-be-omitted",
+		TargetIsLocalSession: true,
+	})
+
+	top, err := ParseFields(f1)
+	if err != nil {
+		t.Fatalf("f1 파싱 실패: %v", err)
+	}
+	var targetBytes []byte
+	for _, f := range top {
+		if f.Num != extProcessQueryInitialReq {
+			continue
+		}
+		initFields, _ := ParseFields(f.Bytes)
+		for _, inf := range initFields {
+			if inf.Num != extClientGenerateFeature {
+				continue
+			}
+			gf, _ := ParseFields(inf.Bytes)
+			for _, g := range gf {
+				if g.Num != 1 {
+					continue
+				}
+				grf, _ := ParseFields(g.Bytes)
+				for _, rf := range grf {
+					if rf.Num == 51 {
+						targetBytes = rf.Bytes
+					}
+				}
+			}
+		}
+	}
+	if len(targetBytes) == 0 {
+		t.Fatal("remote_device_target가 비어 있습니다")
+	}
+	tfs, _ := ParseFields(targetBytes)
+	var sawLocal, sawToken bool
+	for _, tf := range tfs {
+		switch tf.Num {
+		case 4:
+			sawToken = true
+		case 5:
+			sawLocal = tf.Varint == 1
+		}
+	}
+	if !sawLocal {
+		t.Fatal("is_local_session(field 5)가 true로 설정되지 않았습니다")
+	}
+	if sawToken {
+		t.Fatal("로컬 세션 모드에서 delivery_token(field 4)이 생략되지 않았습니다")
+	}
+}
+
+func TestDecodeExecuteRemoteToolsResponse_IsLocalExecution(t *testing.T) {
+	ack := NewBuilder()
+	ack.AppendBool(1, true)
+	ack.AppendString(2, "sess_local")
+	resp := NewBuilder()
+	resp.AppendMessage(1, ack.Bytes())
+	resp.AppendBool(6, true)
+
+	ev, err := DecodeExecuteRemoteToolsResponse(resp.Bytes())
+	if err != nil {
+		t.Fatalf("디코딩 실패: %v", err)
+	}
+	if !ev.ConnectAck || !ev.Connected || ev.SessionID != "sess_local" || !ev.IsLocalExecution {
+		t.Fatalf("디코딩 결과 불일치: %+v", ev)
+	}
+}
+
 func TestDecodeClientGenerateResponse_StatusAndRemoteDeviceTarget(t *testing.T) {
 	toolCall := NewBuilder()
 	toolCall.AppendString(1, "호스트 이름을 확인합니다")

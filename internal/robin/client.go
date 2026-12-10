@@ -137,6 +137,7 @@ type Client struct {
 	gracefulReconnectDelay  time.Duration
 	forcedReconnectDelay    time.Duration
 	shortStreamThreshold    time.Duration
+	proactiveRetryBaseDelay time.Duration
 
 	userStatusCache  ttlCallCache[*proto.UserStatusResult]
 	userProfileCache ttlCallCache[*UserProfile]
@@ -550,6 +551,8 @@ type SessionHooks struct {
 	OnToolEvent     func(ToolExecEvent)
 	// RefreshCh에 신호가 도착하면 현재 스트림이 완전 유휴 상태일 때만 정상 종료 후 재연결한다.
 	RefreshCh <-chan struct{}
+	// Proactive가 true이면 ProcessQuery 직후 선제 연결에서 초기 세션 미등록(NoActiveSession/NOT_FOUND) 시 짧게 재시도한다.
+	Proactive bool
 }
 
 // ToolCount는 현재 등록된 데스크톱 도구 개수를 반환한다.
@@ -601,6 +604,7 @@ const (
 	defaultGracefulReconnectDelay  = 150 * time.Millisecond
 	defaultForcedReconnectDelay    = 1500 * time.Millisecond
 	defaultShortStreamThreshold    = 5 * time.Second
+	defaultProactiveRetryBaseDelay = 150 * time.Millisecond
 )
 
 func isParallelSafeReadOnlyTool(name string) bool {
@@ -667,6 +671,13 @@ func (c *Client) streamShortStreamThreshold() time.Duration {
 	return defaultShortStreamThreshold
 }
 
+func (c *Client) streamProactiveRetryBaseDelay() time.Duration {
+	if c.proactiveRetryBaseDelay > 0 {
+		return c.proactiveRetryBaseDelay
+	}
+	return defaultProactiveRetryBaseDelay
+}
+
 func (c *Client) remoteToolsURL() string {
 	if c.remoteToolEndpoint != "" {
 		return c.remoteToolEndpoint
@@ -684,11 +695,15 @@ func (c *Client) getAccessToken(ctx context.Context) (string, error) {
 // ExecuteRemoteToolsSessionWithHooks는 상태 추적 훅과 함께 양방향 gRPC 원격 도구 세션을 실행한다.
 func (c *Client) ExecuteRemoteToolsSessionWithHooks(ctx context.Context, sessionRoutingKey, routingToken string, hooks SessionHooks) error {
 	const (
-		maxErrorRetries = 3
-		maxIdleRenewals = 15 // 유휴 스트림 최대 갱신 횟수 (약 60분, 이후에는 ClientSync 힌트나 WakeUp으로 재진입)
+		maxErrorRetries            = 3
+		maxProactiveConnectRetries = 5
+		maxIdleRenewals            = 15 // 유휴 스트림 최대 갱신 횟수 (약 60분, 이후에는 ClientSync 힌트나 WakeUp으로 재진입)
 	)
 	errorAttempt := 0
+	proactiveAttempt := 0
 	idleRenewals := 0
+	everHadHealthy := false
+	everHadToolCalls := false
 	currentToken := routingToken
 
 	for {
@@ -700,16 +715,37 @@ func (c *Client) ExecuteRemoteToolsSessionWithHooks(ctx context.Context, session
 		if ctx.Err() != nil {
 			return nil
 		}
+		if res.hadHealthyActivity {
+			everHadHealthy = true
+		}
 		if res.hadToolCalls {
+			everHadToolCalls = true
 			idleRenewals = 0
 		}
 
 		switch res.outcome {
 		case streamNoActiveSession:
+			if hooks.Proactive && !everHadHealthy && !everHadToolCalls && proactiveAttempt < maxProactiveConnectRetries {
+				shift := proactiveAttempt
+				if shift > 3 {
+					shift = 3
+				}
+				waitDelay := c.streamProactiveRetryBaseDelay() << shift
+				proactiveAttempt++
+				fmt.Printf("[robin] 선제 로컬 세션 아직 미등록 -> %v 후 재연결 시도 (%d/%d, routing_key=%s)\n",
+					waitDelay, proactiveAttempt, maxProactiveConnectRetries, sessionRoutingKey)
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(waitDelay):
+				}
+				continue
+			}
 			fmt.Printf("[robin] 서버 활성 세션 종료 확인 -> 세션 루프 종료 (routing_key=%s)\n", sessionRoutingKey)
 			return nil
 		case streamRenewAcrossTurns:
 			errorAttempt = 0
+			proactiveAttempt = 0
 			if !res.hadToolCalls && !res.fromHintRefresh {
 				idleRenewals++
 				if idleRenewals > maxIdleRenewals {
@@ -737,7 +773,23 @@ func (c *Client) ExecuteRemoteToolsSessionWithHooks(ctx context.Context, session
 			}
 			continue
 		default:
-			if res.grpcStatus == "5" { // NOT_FOUND: 서버 세션 만료
+			if res.grpcStatus == "5" { // NOT_FOUND: 서버 세션 만료 또는 선제 연결 직후 미등록
+				if hooks.Proactive && !everHadHealthy && !everHadToolCalls && proactiveAttempt < maxProactiveConnectRetries {
+					shift := proactiveAttempt
+					if shift > 3 {
+						shift = 3
+					}
+					waitDelay := c.streamProactiveRetryBaseDelay() << shift
+					proactiveAttempt++
+					fmt.Printf("[robin] 선제 로컬 세션 NOT_FOUND -> %v 후 재연결 시도 (%d/%d, routing_key=%s)\n",
+						waitDelay, proactiveAttempt, maxProactiveConnectRetries, sessionRoutingKey)
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-time.After(waitDelay):
+					}
+					continue
+				}
 				fmt.Printf("[robin] 서버 세션 만료(NOT_FOUND) -> 세션 루프 종료 (routing_key=%s)\n", sessionRoutingKey)
 				return nil
 			}
@@ -769,13 +821,14 @@ const (
 )
 
 type streamResult struct {
-	outcome         streamOutcome
-	hadToolCalls    bool
-	grpcStatus      string
-	gracefulEOF     bool
-	fromHintRefresh bool
-	duration        time.Duration
-	err             error
+	outcome            streamOutcome
+	hadHealthyActivity bool
+	hadToolCalls       bool
+	grpcStatus         string
+	gracefulEOF        bool
+	fromHintRefresh    bool
+	duration           time.Duration
+	err                error
 }
 
 // drainResponseUntilEOF는 클라이언트 half-close 이후 서버가 응답 스트림을 정상 EOF로 닫아줄 때까지
@@ -793,15 +846,17 @@ func drainResponseUntilEOF(body io.ReadCloser, timeout time.Duration, forceClose
 
 func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKey, routingToken string, hooks SessionHooks) streamResult {
 	streamStartedAt := time.Now()
+	hadHealthyActivity := false
 	makeRes := func(outcome streamOutcome, hadToolCalls bool, grpcStatus string, gracefulEOF, fromHintRefresh bool, err error) streamResult {
 		return streamResult{
-			outcome:         outcome,
-			hadToolCalls:    hadToolCalls,
-			grpcStatus:      grpcStatus,
-			gracefulEOF:     gracefulEOF,
-			fromHintRefresh: fromHintRefresh,
-			duration:        time.Since(streamStartedAt),
-			err:             err,
+			outcome:            outcome,
+			hadHealthyActivity: hadHealthyActivity,
+			hadToolCalls:       hadToolCalls,
+			grpcStatus:         grpcStatus,
+			gracefulEOF:        gracefulEOF,
+			fromHintRefresh:    fromHintRefresh,
+			duration:           time.Since(streamStartedAt),
+			err:                err,
 		}
 	}
 
@@ -881,7 +936,6 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		return makeRes(streamError, false, "", false, false, fmt.Errorf("ExecuteRemoteTools HTTP %d: %s", resp.StatusCode, string(body)))
 	}
 
-	hadHealthyActivity := false
 	hadToolCalls := false
 
 	// macOS Gemini.app 동일 사양: 240초(4분) 선제적 스트림 롤오버 워치독
@@ -1048,7 +1102,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		}
 
 		if ev.ConnectAck {
-			fmt.Printf("[robin] 원격 세션 연결 응답 (connected=%v, session_id=%s)\n", ev.Connected, ev.SessionID)
+			fmt.Printf("[robin] 원격 세션 연결 응답 (connected=%v, session_id=%s, local=%v)\n", ev.Connected, ev.SessionID, ev.IsLocalExecution)
 			if !ev.Connected {
 				return makeRes(streamNoActiveSession, hadToolCalls, "0", true, false, nil)
 			}
