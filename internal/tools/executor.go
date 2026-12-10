@@ -228,7 +228,7 @@ func (e *Executor) Declarations() []proto.FunctionDecl {
 	return []proto.FunctionDecl{
 		{
 			Name:        "run_command",
-			Description: "Run any bash or shell command on the desktop machine, including system monitoring (top, free, ps, df, lscpu, /proc) and file/git commands.",
+			Description: "Run any bash or shell command on the desktop machine, including system monitoring (top, free, ps, df, lscpu, /proc) and file/git/build/test commands. For commands expected to finish (builds, tests, linters), prefer a generous timeout_ms (default 60000, up to 300000) to avoid repeated command_status polling turns.",
 			Parameters: &proto.SchemaDef{
 				Type:     proto.TypeObject,
 				Required: []string{"command"},
@@ -236,7 +236,7 @@ func (e *Executor) Declarations() []proto.FunctionDecl {
 					"command":           {Type: proto.TypeString, Description: "Shell command to execute"},
 					"CommandLine":       {Type: proto.TypeString, Description: "Shell command to execute"},
 					"working_directory": {Type: proto.TypeString, Description: "Working directory path"},
-					"timeout_ms":        {Type: proto.TypeInteger, Description: "Timeout in milliseconds (default 30000)"},
+					"timeout_ms":        {Type: proto.TypeInteger, Description: "Timeout in milliseconds before backgrounding (default 60000, max 300000)"},
 				},
 			},
 		},
@@ -645,9 +645,9 @@ func (e *Executor) toolRunCommand(ctx context.Context, args map[string]any) (map
 		return nil, fmt.Errorf("command 파라미터가 비어 있습니다")
 	}
 	wd := e.defaultWorkDir(args)
-	timeoutMs := intArg(args, 30000, "timeout_ms", "WaitMsBeforeAsync")
+	timeoutMs := intArg(args, 60000, "timeout_ms", "WaitMsBeforeAsync")
 	if timeoutMs <= 0 {
-		timeoutMs = 30000
+		timeoutMs = 60000
 	}
 	if timeoutMs > 300000 {
 		timeoutMs = 300000

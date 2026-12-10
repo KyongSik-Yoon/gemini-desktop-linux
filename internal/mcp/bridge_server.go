@@ -27,20 +27,20 @@ const (
 	bridgeServerName             = "gemini-remote"
 	bridgeServerVersion          = "1.3.0"
 
-	// 첫 gemini_remote_run은 10~15초 사이 첫 진행 브리핑을 빠르게 띄우고,
-	// 후속 gemini_remote_wait는 변화가 있을 때 25초, 변화가 없을 때 최대 50초까지 대기해
-	// agy 턴 소모를 억제하면서 3분 MCP 타임아웃을 안전하게 회피한다.
-	bridgeDefaultRunWaitDuration     = 15 * time.Second
-	bridgeRunEarlyReturnMinWait      = 10 * time.Second
-	bridgeDefaultWaitDuration        = 25 * time.Second
-	bridgeWaitIdleMaxDuration        = 50 * time.Second
+	// 첫 gemini_remote_run은 20~25초 내 일반 작업을 단일 턴으로 끝내고(장기 작업은 20~25초 사이 첫 브리핑),
+	// 후속 gemini_remote_wait는 변화가 있을 때 45초, 변화가 없을 때 최대 75초까지 대기해
+	// 불필요한 agy 턴 왕복을 줄이면서 3분 MCP 타임아웃을 안전하게 회피한다.
+	bridgeDefaultRunWaitDuration     = 25 * time.Second
+	bridgeRunEarlyReturnMinWait      = 20 * time.Second
+	bridgeDefaultWaitDuration        = 45 * time.Second
+	bridgeWaitIdleMaxDuration        = 75 * time.Second
 	bridgeMaxWaitDuration            = 150 * time.Second
 	bridgeMaxCompletedJobs           = 64
 	bridgeDefaultRecoveryInterval    = 10 * time.Second
 	bridgeSSEFallbackInterval        = 60 * time.Second
 	bridgeDefaultRecoveryIdleTimeout = 15 * time.Minute
 	bridgeDefaultRecoveryMaxWait     = 2 * time.Hour
-	bridgeDefaultRecoverySettleDelay = 6 * time.Second
+	bridgeDefaultRecoverySettleDelay = 4 * time.Second
 	bridgeProgressThrottle           = 1500 * time.Millisecond
 	bridgeLiveStatusThrottle         = 1 * time.Second
 	bridgeLiveStatusHeartbeat        = 15 * time.Second
@@ -1088,7 +1088,7 @@ func (s *BridgeServer) toolDefinitions() []bridgeToolDef {
 	return []bridgeToolDef{
 		{
 			Name:        "gemini_remote_run",
-			Description: "Delegate a task or prompt to the Gemini remote-PC agent/MCP quota. Uses adaptive inline wait (default 10-15s for the first briefing, or explicit wait_seconds up to 150s) and returns status='running' with progress (status_text, live_tool, last_tool, thoughts_tail, recent_tools) and a job_id before MCP client timeouts; continue awaiting with gemini_remote_wait.",
+			Description: "Delegate a task or prompt to the Gemini remote-PC agent/MCP quota. Uses adaptive inline wait (default 20-25s to complete short tasks in one turn or return the first briefing, or explicit wait_seconds up to 150s) and returns status='running' with progress (status_text, live_tool, last_tool, thoughts_tail, recent_tools) and a job_id before MCP client timeouts; continue awaiting with gemini_remote_wait.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1130,7 +1130,7 @@ func (s *BridgeServer) toolDefinitions() []bridgeToolDef {
 						"type":        "integer",
 						"minimum":     0,
 						"maximum":     150,
-						"description": "Optional fixed seconds to wait inline before returning a running job_id (omit for adaptive 10-15s first briefing, 0 = detach immediately, max 150).",
+						"description": "Optional fixed seconds to wait inline before returning a running job_id (omit for adaptive 20-25s inline wait, 0 = detach immediately, max 150).",
 					},
 					"working_directory": map[string]any{
 						"type":        "string",
@@ -1142,7 +1142,7 @@ func (s *BridgeServer) toolDefinitions() []bridgeToolDef {
 		},
 		{
 			Name:        "gemini_remote_wait",
-			Description: "Wait for a background gemini_remote_run job to finish. Uses adaptive wait (25s when progress changed, up to 50s when idle and returning immediately on new progress, or explicit wait_seconds up to 150s). Returns the final response when done, or status='running' with status_text, live_tool, last_tool, thoughts_tail, and recent_tools.",
+			Description: "Wait for a background gemini_remote_run job to finish. Uses adaptive wait (45s when progress changed, up to 75s when idle and returning immediately on new progress, or explicit wait_seconds up to 150s). Returns the final response when done, or status='running' with status_text, live_tool, last_tool, thoughts_tail, and recent_tools.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1154,7 +1154,7 @@ func (s *BridgeServer) toolDefinitions() []bridgeToolDef {
 						"type":        "integer",
 						"minimum":     0,
 						"maximum":     150,
-						"description": "Optional fixed seconds to block waiting for completion (omit for adaptive 25-50s wait, 0 = status check only, max 150).",
+						"description": "Optional fixed seconds to block waiting for completion (omit for adaptive 45-75s wait, 0 = status check only, max 150).",
 					},
 				},
 				"required": []string{"job_id"},
@@ -2086,8 +2086,8 @@ func (s *BridgeServer) recoverAgentTurn(
 								}
 							} else {
 								need := settleDelay
-								if turnDone != nil && turnDone.Load() && need > 2*time.Second {
-									need = 2 * time.Second
+								if turnDone != nil && turnDone.Load() && need > time.Second {
+									need = time.Second
 								}
 								if need <= 0 || now.Sub(textStableSince) >= need {
 									return turn.ModelText, nil
@@ -2474,16 +2474,54 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 		queryParams.TargetDeviceName = deviceName
 	}
 
+	// 모델·멀티턴 부모 턴·대상 기기 메타데이터 조회는 상호 독립적이므로 병렬 실행해 사전 왕복 지연을 1 RTT로 줄인다.
+	var (
+		preWG     sync.WaitGroup
+		statusRes *proto.UserStatusResult
+		statusErr error
+		turnsRes  *proto.ListConversationTurnsResult
+		devsRes   []proto.RegisteredDeviceSummary
+	)
+	if modelQuery != "" {
+		preWG.Add(1)
+		go func() {
+			defer preWG.Done()
+			statusRes, statusErr = s.backend.GetUserStatus(ctx)
+		}()
+	}
+	if queryParams.ConversationID != "" {
+		preWG.Add(1)
+		go func() {
+			defer preWG.Done()
+			if turns, terr := s.backend.ListConversationTurns(ctx, queryParams.ConversationID, 1, ""); terr == nil {
+				turnsRes = turns
+			}
+		}()
+	}
+	if agentTask && deviceID != "" {
+		preWG.Add(1)
+		go func() {
+			defer preWG.Done()
+			if devs, derr := s.backend.ListDevices(ctx); derr == nil {
+				devsRes = devs
+			}
+		}()
+	}
+	preWG.Wait()
+
 	supportsThinking := true
 	if modelQuery != "" {
-		status, merr := s.backend.GetUserStatus(ctx)
-		if merr != nil {
-			return bridgeErrorResult(fmt.Errorf("모델 목록 조회 실패: %w", merr))
+		if statusErr != nil {
+			return bridgeErrorResult(fmt.Errorf("모델 목록 조회 실패: %w", statusErr))
 		}
-		if matched, ok := ResolveModel(status.Models, modelQuery); ok {
-			queryParams.ModeCategory = matched.ModeCategory
-			queryParams.ModeVariantID = matched.ID
-			supportsThinking = matched.SupportsThinking
+		if statusRes != nil {
+			if matched, ok := ResolveModel(statusRes.Models, modelQuery); ok {
+				queryParams.ModeCategory = matched.ModeCategory
+				queryParams.ModeVariantID = matched.ID
+				supportsThinking = matched.SupportsThinking
+			} else {
+				return bridgeErrorResult(fmt.Errorf("모델을 찾을 수 없습니다: %q (gemini_remote_models로 사용 가능한 모델을 확인하세요)", modelQuery))
+			}
 		} else {
 			return bridgeErrorResult(fmt.Errorf("모델을 찾을 수 없습니다: %q (gemini_remote_models로 사용 가능한 모델을 확인하세요)", modelQuery))
 		}
@@ -2492,10 +2530,23 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 		queryParams.ThinkingLevel = thinkingVal
 	}
 
-	if queryParams.ConversationID != "" {
-		if turns, terr := s.backend.ListConversationTurns(ctx, queryParams.ConversationID, 1, ""); terr == nil && turns != nil && len(turns.Turns) > 0 {
-			queryParams.ParentRequestID = turns.Turns[0].RequestID
-			queryParams.ParentResponseID = turns.Turns[0].ResponseID
+	if turnsRes != nil && len(turnsRes.Turns) > 0 {
+		queryParams.ParentRequestID = turnsRes.Turns[0].RequestID
+		queryParams.ParentResponseID = turnsRes.Turns[0].ResponseID
+	}
+	if agentTask && deviceID != "" && len(devsRes) > 0 {
+		for _, dev := range devsRes {
+			if strings.EqualFold(dev.DeviceID, deviceID) {
+				if queryParams.TargetDeviceName == "" {
+					queryParams.TargetDeviceName = dev.DeviceName
+				}
+				if deviceName == "" {
+					deviceName = dev.DeviceName
+				}
+				queryParams.TargetDeliveryToken = dev.DeliveryToken
+				queryParams.TargetDesktopInfoRaw = dev.RawDesktopInfo
+				break
+			}
 		}
 	}
 

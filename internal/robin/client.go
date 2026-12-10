@@ -505,9 +505,9 @@ func (c *Client) UnregisterDevice(ctx context.Context) error {
 	return err
 }
 
-// ListDevices는 현재 계정에 등록된 원격 데스크톱 기기 목록을 조회한다(15초 TTL 캐시 및 동시 호출 병합).
+// ListDevices는 현재 계정에 등록된 원격 데스크톱 기기 목록을 조회한다(60초 TTL 캐시 및 동시 호출 병합).
 func (c *Client) ListDevices(ctx context.Context) ([]proto.RegisteredDeviceSummary, error) {
-	devs, err := c.devicesCache.GetOrDo(ctx, 15*time.Second, func(ctx context.Context) ([]proto.RegisteredDeviceSummary, error) {
+	devs, err := c.devicesCache.GetOrDo(ctx, 60*time.Second, func(ctx context.Context) ([]proto.RegisteredDeviceSummary, error) {
 		reqBytes := proto.EncodeListDevicesRequest(c.buildMetadata())
 		respBytes, err := c.invokeUnary(ctx, PathListDevices, reqBytes)
 		if err != nil {
@@ -598,10 +598,32 @@ const (
 	defaultRolloverInterval        = 240 * time.Second
 	defaultActiveTurnRolloverGrace = 60 * time.Second
 	defaultGracefulCloseTimeout    = 1500 * time.Millisecond
-	defaultGracefulReconnectDelay  = 500 * time.Millisecond
+	defaultGracefulReconnectDelay  = 150 * time.Millisecond
 	defaultForcedReconnectDelay    = 1500 * time.Millisecond
 	defaultShortStreamThreshold    = 5 * time.Second
 )
+
+func isParallelSafeReadOnlyTool(name string) bool {
+	switch strings.TrimPrefix(name, "client:") {
+	case "read_file", "view_file", "list_directory", "list_dir", "find_by_name",
+		"grep_search", "find_folders", "list_skills", "ReadSkill", "list_mcp":
+		return true
+	default:
+		return false
+	}
+}
+
+func canParallelizeToolBatch(calls []proto.RemoteFunctionCall) bool {
+	if len(calls) <= 1 {
+		return false
+	}
+	for _, fc := range calls {
+		if !isParallelSafeReadOnlyTool(fc.Name) {
+			return false
+		}
+	}
+	return true
+}
 
 func (c *Client) streamRolloverInterval() time.Duration {
 	if c.rolloverInterval > 0 {
@@ -1070,8 +1092,8 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				hooks.OnToolCallStart()
 			}
 
-			var results []proto.FunctionResponseInput
-			for i, fc := range ev.FunctionCalls {
+			results := make([]proto.FunctionResponseInput, len(ev.FunctionCalls))
+			execOne := func(i int, fc proto.RemoteFunctionCall) proto.FunctionResponseInput {
 				startedAt := time.Now()
 				argsBrief := summarizeToolArgs(fc.Args)
 				if isDebugWireEnabled() {
@@ -1132,13 +1154,32 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 						Name:       attName,
 					})
 				}
-				results = append(results, proto.FunctionResponseInput{
+				return proto.FunctionResponseInput{
 					Name:        callResp.Name,
 					ID:          callResp.ID,
 					Response:    callResp.Response,
 					Attachments: atts,
 					UIState:     callResp.UIState,
-				})
+				}
+			}
+
+			if canParallelizeToolBatch(ev.FunctionCalls) {
+				sem := make(chan struct{}, 4)
+				var batchWG sync.WaitGroup
+				for i, fc := range ev.FunctionCalls {
+					batchWG.Add(1)
+					go func(idx int, call proto.RemoteFunctionCall) {
+						defer batchWG.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						results[idx] = execOne(idx, call)
+					}(i, fc)
+				}
+				batchWG.Wait()
+			} else {
+				for i, fc := range ev.FunctionCalls {
+					results[i] = execOne(i, fc)
+				}
 			}
 
 			resMsg := proto.EncodeRemoteToolResultRequest(c.buildMetadata(), results)

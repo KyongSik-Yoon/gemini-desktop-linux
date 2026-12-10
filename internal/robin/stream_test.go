@@ -374,3 +374,28 @@ func TestRefreshChRefreshesOnlyWhenIdle(t *testing.T) {
 		}
 	})
 }
+
+func TestCanParallelizeToolBatch(t *testing.T) {
+	if canParallelizeToolBatch([]proto.RemoteFunctionCall{{Name: "client:read_file"}}) {
+		t.Fatal("단건 호출은 병렬 배치 대상이 아니어야 함")
+	}
+	if !canParallelizeToolBatch([]proto.RemoteFunctionCall{
+		{Name: "client:view_file"},
+		{Name: "grep_search"},
+		{Name: "client:list_dir"},
+	}) {
+		t.Fatal("읽기 전용 다중 호출은 병렬 실행 가능해야 함")
+	}
+	if canParallelizeToolBatch([]proto.RemoteFunctionCall{
+		{Name: "client:view_file"},
+		{Name: "client:replace_file_content"},
+	}) {
+		t.Fatal("쓰기 도구가 포함된 배치는 순차 실행해야 함")
+	}
+	if canParallelizeToolBatch([]proto.RemoteFunctionCall{
+		{Name: "client:run_command"},
+		{Name: "client:read_file"},
+	}) {
+		t.Fatal("셸 명령이 포함된 배치는 순차 실행해야 함")
+	}
+}

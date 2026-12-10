@@ -22,8 +22,10 @@ import (
 
 type fakeBridgeBackend struct {
 	status       *proto.UserStatusResult
+	statusFn     func(ctx context.Context) (*proto.UserStatusResult, error)
 	usage        *proto.UsageInfo
 	devices      []proto.RegisteredDeviceSummary
+	devicesFn    func(ctx context.Context) ([]proto.RegisteredDeviceSummary, error)
 	turns        *proto.ListConversationTurnsResult
 	turnsFn      func(ctx context.Context, conversationID string) (*proto.ListConversationTurnsResult, error)
 	lastParams   proto.ChatQueryParams
@@ -32,7 +34,10 @@ type fakeBridgeBackend struct {
 	streamFn     func(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error)
 }
 
-func (f *fakeBridgeBackend) GetUserStatus(_ context.Context) (*proto.UserStatusResult, error) {
+func (f *fakeBridgeBackend) GetUserStatus(ctx context.Context) (*proto.UserStatusResult, error) {
+	if f.statusFn != nil {
+		return f.statusFn(ctx)
+	}
 	return f.status, nil
 }
 
@@ -40,7 +45,10 @@ func (f *fakeBridgeBackend) GetUsageInfo(_ context.Context) (*proto.UsageInfo, e
 	return f.usage, nil
 }
 
-func (f *fakeBridgeBackend) ListDevices(_ context.Context) ([]proto.RegisteredDeviceSummary, error) {
+func (f *fakeBridgeBackend) ListDevices(ctx context.Context) ([]proto.RegisteredDeviceSummary, error) {
+	if f.devicesFn != nil {
+		return f.devicesFn(ctx)
+	}
 	return f.devices, nil
 }
 
@@ -1374,5 +1382,68 @@ func TestBridgePolicyBlockedReportingAndAnnotation(t *testing.T) {
 	brief := job.snapshotRunning(time.Now())
 	if len(brief.Content) == 0 || !strings.Contains(brief.Content[0].Text, "policy_blocked_tools") || !strings.Contains(brief.Content[0].Text, "policy_blocked_notice") {
 		t.Fatalf("진행 브리핑에 정책 차단 필드가 누락됨: %+v", brief.Content)
+	}
+}
+
+func TestBridgeServerRunPrefetchesMetadataInParallel(t *testing.T) {
+	const rpcDelay = 80 * time.Millisecond
+	fb := &fakeBridgeBackend{
+		statusFn: func(_ context.Context) (*proto.UserStatusResult, error) {
+			time.Sleep(rpcDelay)
+			return &proto.UserStatusResult{
+				Models: []proto.BardModeOption{
+					{ID: "m-pro", TitleForPicker: "Pro", ModeCategory: 5, SupportsThinking: true},
+				},
+			}, nil
+		},
+		turnsFn: func(_ context.Context, _ string) (*proto.ListConversationTurnsResult, error) {
+			time.Sleep(rpcDelay)
+			return &proto.ListConversationTurnsResult{
+				Turns: []proto.ConversationTurn{
+					{RequestID: "req_prev", ResponseID: "resp_prev"},
+				},
+			}, nil
+		},
+		devicesFn: func(_ context.Context) ([]proto.RegisteredDeviceSummary, error) {
+			time.Sleep(rpcDelay)
+			return []proto.RegisteredDeviceSummary{
+				{
+					DeviceID:       "dev-1",
+					DeviceName:     "dev-box",
+					DeliveryToken:  "tok-delivery",
+					RawDesktopInfo: []byte{0x0a, 0x03, 'b', 'o', 'x'},
+				},
+			}, nil
+		},
+		streamFinal: &proto.ChatStreamChunk{
+			Type:           "done",
+			Text:           "ok",
+			ConversationID: "c_par",
+		},
+	}
+
+	cfg := &config.Config{
+		DeviceID:   "dev-1",
+		DeviceName: "dev-box",
+		MCPBridge: config.MCPBridgeConfig{
+			DefaultModel:         "Pro",
+			DefaultThinkingLevel: "medium",
+		},
+	}
+	srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
+	srv.daemonSocketPath = ""
+
+	start := time.Now()
+	resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"병렬 사전 조회 테스트","conversation_id":"c_par"}}}`)
+	elapsed := time.Since(start)
+	if resp.Error != nil {
+		t.Fatalf("run 오류: %+v", resp.Error)
+	}
+	if elapsed >= 210*time.Millisecond {
+		t.Fatalf("사전 RPC 3건이 병렬 실행되지 않고 직렬 누적됨: elapsed=%v", elapsed)
+	}
+	if fb.lastParams.ModeVariantID != "m-pro" || fb.lastParams.ParentRequestID != "req_prev" ||
+		fb.lastParams.TargetDeliveryToken != "tok-delivery" || len(fb.lastParams.TargetDesktopInfoRaw) == 0 {
+		t.Fatalf("병렬 사전 조회 결과가 StreamQuery 파라미터에 반영되지 않음: %+v", fb.lastParams)
 	}
 }

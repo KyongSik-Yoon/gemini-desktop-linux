@@ -46,9 +46,9 @@ func (c *Client) buildChatMetadata() []byte {
 	return proto.EncodeChatRequestMetadata(c.locale(), c.timeZone(), strings.ToUpper(c.cfg.DeviceID))
 }
 
-// GetUserStatus는 현재 계정의 사용 가능한 Gemini 모델 목록과 피커 구성을 조회한다(60초 TTL 캐시 및 동시 호출 병합).
+// GetUserStatus는 현재 계정의 사용 가능한 Gemini 모델 목록과 피커 구성을 조회한다(5분 TTL 캐시 및 동시 호출 병합).
 func (c *Client) GetUserStatus(ctx context.Context) (*proto.UserStatusResult, error) {
-	return c.userStatusCache.GetOrDo(ctx, 60*time.Second, func(ctx context.Context) (*proto.UserStatusResult, error) {
+	return c.userStatusCache.GetOrDo(ctx, 5*time.Minute, func(ctx context.Context) (*proto.UserStatusResult, error) {
 		reqBytes := proto.EncodeGetUserStatusRequest(c.buildChatMetadata())
 		respBytes, err := c.invokeUnary(ctx, PathGetUserStatus, reqBytes)
 		if err != nil {
@@ -455,16 +455,18 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 	}
 
 	if params.AgentTask && strings.TrimSpace(params.TargetDeviceID) != "" {
-		if devs, derr := c.ListDevices(ctx); derr == nil {
-			wantID := strings.TrimSpace(params.TargetDeviceID)
-			for _, dev := range devs {
-				if strings.EqualFold(dev.DeviceID, wantID) {
-					if params.TargetDeviceName == "" {
-						params.TargetDeviceName = dev.DeviceName
+		if params.TargetDeliveryToken == "" && len(params.TargetDesktopInfoRaw) == 0 {
+			if devs, derr := c.ListDevices(ctx); derr == nil {
+				wantID := strings.TrimSpace(params.TargetDeviceID)
+				for _, dev := range devs {
+					if strings.EqualFold(dev.DeviceID, wantID) {
+						if params.TargetDeviceName == "" {
+							params.TargetDeviceName = dev.DeviceName
+						}
+						params.TargetDeliveryToken = dev.DeliveryToken
+						params.TargetDesktopInfoRaw = dev.RawDesktopInfo
+						break
 					}
-					params.TargetDeliveryToken = dev.DeliveryToken
-					params.TargetDesktopInfoRaw = dev.RawDesktopInfo
-					break
 				}
 			}
 		}
