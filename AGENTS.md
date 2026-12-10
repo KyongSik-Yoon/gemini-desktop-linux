@@ -36,6 +36,9 @@
 
 - 정적 성능 회귀 가드(고속): `./scripts/perf-guard.sh`
 - 전체 검증(가드 + Go vet/test -race + Rust test/clippy): `./scripts/perf-guard.sh --full`
+- 헤드리스 UI 스냅샷(창·데몬·계정 없이 화면을 PNG 로 그려 변경 전후를 눈으로 비교):
+  `cd ui && GEMINI_UI_SNAPSHOT_DIR=<출력 폴더> ICED_TEST_BACKEND=tiny-skia cargo test snapshots`
+  (일부 화면만: `GEMINI_UI_SNAPSHOT_ONLY=chat,settings`. 화면·상태 목록은 `ui/src/snapshots.rs`)
 - 로컬 빌드·설치 및 데몬 재시작: `./install.sh`
 
 ## 5. 릴리즈
