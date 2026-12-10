@@ -54,6 +54,7 @@ jobs:
             echo "태그 v${V} 가 이미 있다" >&2; exit 1
           fi
           sh scripts/bump-version.sh "$V"
+          sh scripts/release-notes.sh promote "$V"
           echo "tag=v${V}" >> "$GITHUB_OUTPUT"
       - name: Perf guard, Go vet & test
         run: ./scripts/perf-guard.sh && go vet ./... && go test -race -count=1 ./...
@@ -63,7 +64,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add ui/Cargo.toml ui/Cargo.lock
+          git add ui/Cargo.toml ui/Cargo.lock CHANGELOG.md
           git commit -m "chore: ${TAG} 릴리즈"
           git tag -a "$TAG" -m "$TAG"
           git push origin HEAD:main "$TAG"
@@ -79,6 +80,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -100,11 +102,14 @@ jobs:
           cp assets/gemini-ui.desktop assets/gemini-ui.svg LICENSE README.md README.ko.md dist/
           tar -C dist -czf "gemini-desktop-linux-${TAG}-linux-x86_64.tar.gz" .
           sha256sum "gemini-desktop-linux-${TAG}-linux-x86_64.tar.gz" > SHA256SUMS.txt
+      - name: Generate release notes
+        run: sh scripts/release-notes.sh extract "$TAG" release-notes.md
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           files: |
             gemini-desktop-linux-*-linux-x86_64.tar.gz
             SHA256SUMS.txt

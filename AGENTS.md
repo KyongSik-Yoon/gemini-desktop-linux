@@ -43,6 +43,7 @@
 
 ## 5. 릴리즈
 
+- 사용자 체감 변경사항은 `CHANGELOG.md`의 `## [Unreleased]`에 영문으로 기록한다. 릴리즈 워크플로(`release.yml`)가 `scripts/release-notes.sh`로 해당 섹션을 `[vX.Y.Z]`로 자동 승격·추출해 GitHub Release 본문으로 게시한다(비어 있으면 태그 간 커밋 목록으로 폴백).
 - Actions → Release → Run workflow 에 버전(예: `0.3.3`)을 넣는다(`gh workflow run release.yml -f version=0.3.3`).
-  버전 올리기·검증·커밋·태그·빌드·게시를 워크플로가 한 번에 한다. 에이전트는 버전을 직접 올리거나 태그를 만들지 않는다.
-- 로컬에서는 `sh scripts/bump-version.sh 0.3.3` → 커밋 → `git tag v0.3.3 && git push origin main v0.3.3`.
+  버전 올리기·릴리즈 노트 승격·검증·커밋·태그·빌드·게시를 워크플로가 한 번에 한다. 에이전트는 버전을 직접 올리거나 태그를 만들지 않는다.
+- 로컬에서는 `sh scripts/bump-version.sh 0.3.3 && sh scripts/release-notes.sh promote 0.3.3` → 커밋 → `git tag v0.3.3 && git push origin main v0.3.3`.
