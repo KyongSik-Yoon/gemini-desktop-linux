@@ -4731,6 +4731,7 @@ impl App {
                     StreamEvent::Done(ch) => {
                         self.apply_chunk(&ch, true);
                         self.is_streaming = false;
+                        self.chat_scrolled_up = false;
                         self.stream_abort_handle = None;
                         self.cleanup_stream_temp_files();
                         let had_attachments = std::mem::take(&mut self.stream_had_attachments);
@@ -4975,6 +4976,9 @@ impl App {
         self.tools_menu_open = false;
         self.device_menu_open = false;
         self.mention_query = None;
+        self.chat_scrolled_up = false;
+        self.refreshing_conversation = false;
+        self.preserve_scroll_on_turns_load = false;
         self.is_streaming = true;
         self.streaming_req_id.clear();
         self.last_stream_reparse = None;
@@ -5353,8 +5357,9 @@ impl App {
     }
 
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
-        let mut root_row = row![].width(Fill).height(Fill);
-        if self.sidebar_open {
+        // sidebar_slot(child 0)과 view_main(child 1), 그리고 최상위 Stack의 base(child 0) 위치를
+        // 항상 고정해 사이드바 토글·모달/메뉴 열닫기 시 CHAT_SCROLL_ID 오프셋이 초기화되지 않게 한다.
+        let sidebar_slot: Element<'_, Message> = if self.sidebar_open {
             let border_subtle = self.palette.border_subtle;
             let accent = self.palette.accent;
             let bg_sidebar = self.palette.bg_sidebar;
@@ -5395,9 +5400,16 @@ impl App {
                 .on_exit(Message::SidebarResizeHover(false))
                 .interaction(mouse::Interaction::ResizingHorizontally);
 
-            root_row = root_row.push(self.view_sidebar()).push(resize_handle);
-        }
-        root_row = root_row.push(self.view_main());
+            row![self.view_sidebar(), resize_handle]
+                .height(Fill)
+                .into()
+        } else {
+            space::horizontal()
+                .width(Length::Fixed(0.0))
+                .height(Length::Fixed(0.0))
+                .into()
+        };
+        let root_row = row![sidebar_slot, self.view_main()].width(Fill).height(Fill);
 
         let bg_canvas = self.palette.bg_canvas;
         let base: Element<'_, Message> = container(root_row)
@@ -5409,54 +5421,27 @@ impl App {
             })
             .into();
 
+        let mut root_stack = stack![base].width(Fill).height(Fill);
         if let Some(debug_idx) = self.debug_info_msg_idx {
-            stack![base, self.view_debug_info_modal(debug_idx)]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_debug_info_modal(debug_idx));
         } else if let Some(preview) = &self.canvas_preview {
-            stack![base, self.view_canvas_preview_modal(preview)]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_canvas_preview_modal(preview));
         } else if self.search_modal_open {
-            stack![base, self.view_search_modal()]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_search_modal());
         } else if self.settings_modal_open {
-            stack![base, self.view_settings_modal()]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_settings_modal());
         } else if self.settings_menu_open {
-            stack![base, self.view_settings_popover_overlay()]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_settings_popover_overlay());
         } else if self.header_conv_menu_open {
-            stack![base, self.view_header_conv_menu_overlay()]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_header_conv_menu_overlay());
         } else if self.more_menu_open {
-            stack![base, self.view_more_popover_overlay()]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_more_popover_overlay());
         } else if self.filter_menu_open {
-            stack![base, self.view_filter_popover_overlay()]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            root_stack = root_stack.push(self.view_filter_popover_overlay());
         } else if self.conv_menu_target.is_some() {
-            stack![base, self.view_conv_menu_popover_overlay()]
-                .width(Fill)
-                .height(Fill)
-                .into()
-        } else {
-            base
+            root_stack = root_stack.push(self.view_conv_menu_popover_overlay());
         }
+        root_stack.into()
     }
 }
 
@@ -7616,5 +7601,66 @@ mod url_safety_tests {
         // 다시 토글하면 Some(true)로 펼쳐짐
         let _ = app.update(Message::ToggleMessageTools(1));
         assert_eq!(app.messages[1].tools_expanded, Some(true));
+    }
+
+    #[test]
+    fn 새로고침_배너_모달_사이드바_토글시_채팅_스크롤_상태_및_뷰_일관성() {
+        let (mut app, _) = App::new(true);
+        let win_id = iced::window::Id::unique();
+        app.main_window = Some(win_id);
+        app.active_conv_id = Some("c_scroll".into());
+        app.messages.push(ChatMessage::user("질문".into(), vec![]));
+        app.messages.push(ChatMessage::model(
+            "충분히 긴 응답 본문".into(),
+            String::new(),
+            "gemini".into(),
+        ));
+
+        // 1) 상단 진행선·배너·팝오버·모달·사이드바 토글 전후 view()가 고정 슬롯 구조로 정상 빌드됨
+        let _ = app.view(win_id);
+        app.refreshing_conversation = true;
+        let _ = app.view(win_id);
+        app.refreshing_conversation = false;
+        app.file_hovering = true;
+        app.error_banner = Some("일시 오류".into());
+        app.temporary_chat = true;
+        let _ = app.view(win_id);
+        app.file_hovering = false;
+        app.error_banner = None;
+        app.temporary_chat = false;
+        app.chat_scrolled_up = true;
+        app.model_menu_open = true;
+        let _ = app.view(win_id);
+        app.model_menu_open = false;
+        app.search_modal_open = true;
+        let _ = app.view(win_id);
+        app.search_modal_open = false;
+        app.sidebar_open = false;
+        let _ = app.view(win_id);
+        app.sidebar_open = true;
+        let _ = app.view(win_id);
+
+        // 2) 새 프롬프트 전송 시 이전 스크롤·새로고침 잔여 플래그가 초기화되어야 한다
+        app.chat_scrolled_up = true;
+        app.refreshing_conversation = true;
+        app.preserve_scroll_on_turns_load = true;
+        let _ = app.dispatch_prompt("새 질문".into(), vec![]);
+        assert!(!app.chat_scrolled_up);
+        assert!(!app.refreshing_conversation);
+        assert!(!app.preserve_scroll_on_turns_load);
+
+        // 3) 스트림 완료 시 chat_scrolled_up이 false로 정리되어 후속 SSE 새로고침에서도 맨 아래 유지
+        app.chat_scrolled_up = true;
+        let seq = app.stream_seq;
+        let done_chunk: ChatStreamChunk = serde_json::from_str(
+            r#"{"type":"done","conversation_id":"c_scroll","text":"응답 완료","done":true}"#,
+        )
+        .unwrap();
+        let _ = app.update(Message::StreamReceived(
+            seq,
+            StreamEvent::Done(Box::new(done_chunk)),
+        ));
+        assert!(!app.is_streaming);
+        assert!(!app.chat_scrolled_up);
     }
 }

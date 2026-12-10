@@ -172,14 +172,17 @@ impl App {
             && !self.loading_history
             && self.messages.is_empty();
 
-        // 본문 영역 조립
-        let mut body = column![top_bar].width(Fill).height(Fill);
+        // 본문 영역 조립:
+        // 상단 진행선·드래그 배너·오류 배너·임시 채팅 배너를 단일 고정 슬롯(top_banners, child 1)에
+        // 모아 두어, 새로고침(refreshing_conversation)이나 배너 토글 시 main_content(child 2)의
+        // iced 위젯 트리 인덱스가 밀리며 CHAT_SCROLL_ID 스크롤 오프셋이 맨 위(0)로 초기화되지 않게 한다.
+        let mut top_banners = column![].width(Fill);
         if self.is_main_content_loading() {
-            body = body.push(crate::loading::top_bar(pal, self.loading_phase));
+            top_banners = top_banners.push(crate::loading::top_bar(pal, self.loading_phase));
         }
 
         if self.file_hovering {
-            body = body.push(
+            top_banners = top_banners.push(
                 container(
                     row![
                         Icon::AttachFile.view(15.0, accent),
@@ -208,7 +211,7 @@ impl App {
 
         if let Some(err) = &self.error_banner {
             let err_bg = Color::from_rgba(danger.r, danger.g, danger.b, 0.12);
-            body = body.push(
+            top_banners = top_banners.push(
                 container(
                     row![
                         text(err).size(12.5).color(danger),
@@ -232,7 +235,7 @@ impl App {
 
         if self.temporary_chat && !self.messages.is_empty() {
             let warn_bg = Color::from_rgba(warning.r, warning.g, warning.b, 0.10);
-            body = body.push(
+            top_banners = top_banners.push(
                 container(
                     text(t(
                         loc,
@@ -281,7 +284,9 @@ impl App {
             }
         };
 
-        body = body.push(main_content);
+        let mut body = column![top_bar, top_banners, main_content]
+            .width(Fill)
+            .height(Fill);
 
         if let Some((toast_msg, _)) = &self.toast {
             let toast_bar = container(
@@ -314,49 +319,43 @@ impl App {
         }
 
         // 환영 화면 및 이미지 스튜디오에서는 부드러운 라디얼 글로우 적용
+        // body의 트리 위치(Stack child 1)와 팝오버 스택(child 0 = layered)을 항상 고정해
+        // 팝오버 열기/닫기·화면 전환 시 내부 Scrollable 오프셋이 초기화되지 않게 한다.
         let show_glow = is_welcome_view || self.active_section == ActiveSection::Images;
-        let layered: Element<'_, Message> = if show_glow {
+        let bg_layer: Element<'_, Message> = if show_glow {
             let glow_color = if is_welcome_view && self.composer_mode == ComposerMode::Task {
                 pal.glow_task_color
             } else {
                 pal.glow_color
             };
-            let glow_bg = canvas(WelcomeGlow {
+            canvas(WelcomeGlow {
                 cache: &self.welcome_glow_cache,
                 bg: pal.bg_canvas,
                 color: glow_color,
                 is_dark: pal.is_dark,
             })
             .width(Fill)
-            .height(Fill);
-            stack![glow_bg, body].width(Fill).height(Fill).into()
+            .height(Fill)
+            .into()
         } else {
-            body.into()
+            space::horizontal()
+                .width(Length::Fixed(0.0))
+                .height(Length::Fixed(0.0))
+                .into()
         };
+        let layered: Element<'_, Message> = stack![bg_layer, body].width(Fill).height(Fill).into();
 
+        let mut overlay_stack = stack![layered].width(Fill).height(Fill);
         if self.tools_menu_open {
-            stack![layered, self.view_tools_popover_overlay(is_welcome_view)]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            overlay_stack = overlay_stack.push(self.view_tools_popover_overlay(is_welcome_view));
         } else if self.model_menu_open {
-            stack![layered, self.view_model_popover_overlay(is_welcome_view)]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            overlay_stack = overlay_stack.push(self.view_model_popover_overlay(is_welcome_view));
         } else if self.device_menu_open {
-            stack![layered, self.view_device_popover_overlay(is_welcome_view)]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            overlay_stack = overlay_stack.push(self.view_device_popover_overlay(is_welcome_view));
         } else if self.mention_query.is_some() {
-            stack![layered, self.view_mention_popover_overlay(is_welcome_view)]
-                .width(Fill)
-                .height(Fill)
-                .into()
-        } else {
-            layered
+            overlay_stack = overlay_stack.push(self.view_mention_popover_overlay(is_welcome_view));
         }
+        overlay_stack.into()
     }
 
     /// 원본과 1:1 동일한 환영 화면: 중앙 제목 + 컴팩트 화이트 입력창 + [채팅 | 태스크] 토글.
