@@ -16,6 +16,7 @@ use iced_test::Simulator;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
+use crate::i18n::Locale;
 use crate::theme::{AppTheme, ThemeMode, font_regular};
 use crate::{ActiveSection, App, ChatMessage};
 
@@ -205,6 +206,28 @@ fn 채팅_화면_스냅샷() {
         app.error_banner = Some("스트리밍 오류: 연결이 끊어졌습니다".into());
         app.toast = Some(("클립보드에 복사했습니다".into(), 3));
         shoot(&app, &format!("chat-banner-toast-{tag}"));
+    }
+}
+
+/// 사이드바 하단 프로필 줄은 폭·언어·원격 상태에 따라 글자 길이가 크게 달라진다.
+#[test]
+fn 사이드바_하단_스냅샷() {
+    if out_dir().is_none() {
+        return;
+    }
+    let cases: [(&str, Locale, f32, &str); 5] = [
+        ("ko", Locale::Ko, crate::SIDEBAR_DEFAULT_WIDTH, ""),
+        ("en-narrow", Locale::En, crate::SIDEBAR_MIN_WIDTH, ""),
+        ("en-wide", Locale::En, 360.0, ""),
+        ("ko-running", Locale::Ko, crate::SIDEBAR_DEFAULT_WIDTH, "run_command"),
+        ("ja-narrow-running", Locale::Ja, crate::SIDEBAR_MIN_WIDTH, "search_files"),
+    ];
+    for (name, locale, width, tool) in cases {
+        let mut app = sample_app(ThemeMode::Light);
+        app.locale = locale;
+        app.sidebar_width = width;
+        app.remote_status.current_tool = tool.into();
+        shoot(&app, &format!("footer-{name}"));
     }
 }
 

@@ -639,12 +639,17 @@ impl App {
                     .spacing(8)
                     .align_y(Alignment::Center),
                     text(&self.profile.email).size(12.5).color(text_secondary),
-                    text(format!(
-                        "{}: {} ({})",
-                        t(loc, "테마"),
-                        self.palette.display_name(loc),
-                        self.theme_mode.label_for(loc)
-                    ))
+                    // 수동 모드의 테마 이름("다크 (수동)")은 이미 모드를 담고 있어 모드를 덧붙이지 않는다.
+                    text(if self.theme_mode == ThemeMode::System {
+                        format!(
+                            "{}: {} ({})",
+                            t(loc, "테마"),
+                            self.palette.display_name(loc),
+                            self.theme_mode.label_for(loc)
+                        )
+                    } else {
+                        format!("{}: {}", t(loc, "테마"), self.palette.display_name(loc))
+                    })
                     .size(12)
                     .color(text_muted),
                 ]

@@ -13,6 +13,22 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Fill, Length, Padding};
 
+/// 사이드바 하단 상태 줄(11px 글자) 한 줄의 높이.
+const FOOTER_STATUS_LINE_HEIGHT: f32 = 15.0;
+
+/// 하단 상태 문구가 쓸 수 있는 글자 폭 단위(ASCII 1, 한글·한자 2).
+/// 넘치는 글자는 어차피 클립되므로, 이 값은 말줄임표(`…`)가 놓일 자리만 정한다.
+fn footer_status_units(sidebar_width: f32) -> usize {
+    // 사이드바 테두리·여백(22) + 프로필 바 여백(10) + 톱니(34+6) + 트리거 여백(12)
+    // + 아바타(32+10) + 상태 점(7+4)
+    const CHROME_PX: f32 = 137.0;
+    // 11px 글자 한 단위의 폭을 넉넉히 잡은 값.
+    const UNIT_PX: f32 = 6.6;
+    let units = ((sidebar_width - CHROME_PX) / UNIT_PX).floor().max(0.0) as usize;
+    // 말줄임표 한 칸을 남긴다.
+    units.saturating_sub(1).max(6)
+}
+
 impl App {
     /// 원본 Gemini 데스크톱 앱과 1:1 대응하는 좌측 사이드바.
     pub(crate) fn view_sidebar(&self) -> Element<'_, Message> {
@@ -512,7 +528,7 @@ impl App {
             };
             let (remote_dot_color, remote_status_label) =
                 if !self.remote_status.current_tool.is_empty() {
-                    let tool = truncate_single_line(&self.remote_status.current_tool, 10);
+                    let tool = truncate_single_line(&self.remote_status.current_tool, 40);
                     (
                         accent,
                         match loc {
@@ -543,9 +559,11 @@ impl App {
                     },
                     ..container::Style::default()
                 });
-            row![
-                text(tier_label).size(11.0).color(text_secondary),
-                text("·").size(11.0).color(text_muted),
+            // 상태를 앞에 두고 줄바꿈 행으로 묶는다. 폭이 모자라면 정적인 등급 표시가 둘째 줄로
+            // 밀려 한 줄 높이 클립 밖으로 빠지고, 원격 상태는 톱니 버튼과 겹치지 않고 남는다.
+            let remote_status_label =
+                truncate_single_line(&remote_status_label, footer_status_units(self.sidebar_width));
+            let status_item = row![
                 remote_dot,
                 text(remote_status_label)
                     .size(11.0)
@@ -553,7 +571,25 @@ impl App {
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(4)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Center);
+            let tier_item = row![
+                text("·").size(11.0).color(text_muted),
+                text(tier_label)
+                    .size(11.0)
+                    .color(text_secondary)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            container(
+                row![status_item, tier_item]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .wrap()
+                    .vertical_spacing(FOOTER_STATUS_LINE_HEIGHT),
+            )
+            .height(Length::Fixed(FOOTER_STATUS_LINE_HEIGHT))
+            .clip(true)
             .into()
         };
 
@@ -579,6 +615,7 @@ impl App {
         .on_press(Message::ToggleSettingsMenu)
         .padding([4, 6])
         .width(Fill)
+        .clip(true)
         .style(move |_, status| ghost_btn_style(status, bg_hover, text_primary, 12.0));
 
         let settings_open = self.settings_menu_open;
