@@ -15,6 +15,46 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding,
 const BODY_LINE_HEIGHT: f32 = 1.68;
 const HEADING_LINE_HEIGHT: f32 = 1.38;
 const CODE_LINE_HEIGHT: f32 = 1.52;
+
+/// 다크 전용 구문 강조(Base16 Ocean) 토큰 색을 밝은 코드 표면용 색으로 바꾼다.
+///
+/// 알려진 토큰은 공식 Gemini 코드 블록과 같은 Google 팔레트(700 계열)로 옮기고,
+/// 그 밖의 밝은 색은 색상(Hue)을 지킨 채 읽을 수 있는 명도로 낮춘다.
+fn light_code_token_color(c: Color, text_code: Color) -> Color {
+    let rgb = |v: u32| {
+        Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    };
+    let key = ((c.r * 255.0).round() as u32) << 16
+        | ((c.g * 255.0).round() as u32) << 8
+        | (c.b * 255.0).round() as u32;
+    match key {
+        0xbf616a => return rgb(0xc5221f), // 변수·태그·삭제 줄
+        0xd08770 => return rgb(0xb55908), // 숫자·상수
+        0xebcb8b => return rgb(0x9a5b00), // 타입·클래스
+        0xa3be8c => return rgb(0x188038), // 문자열·추가 줄
+        0x96b5b4 => return rgb(0x007b83), // 내장·이스케이프
+        0x8fa1b3 => return rgb(0x1967d2), // 함수
+        0xb48ead => return rgb(0x8430ce), // 키워드
+        0xab7967 => return rgb(0x795548),
+        0x65737e => return rgb(0x5f6368), // 주석
+        0xc0c5ce | 0xa7adba | 0xdfe1e8 | 0xeff1f5 => return text_code,
+        _ => {}
+    }
+
+    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if lum <= 0.40 {
+        return c;
+    }
+    let chroma = c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b);
+    if chroma < 0.09 {
+        return text_code;
+    }
+    // 채도를 올린 뒤 명도를 0.30 근처로 내려 밝은 표면에서도 또렷하게 만든다.
+    let boost = |ch: f32| (lum + (ch - lum) * 1.55).clamp(0.0, 1.0);
+    let (r, g, b) = (boost(c.r), boost(c.g), boost(c.b));
+    let scale = 0.30 / (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.30);
+    Color::from_rgba(r * scale, g * scale, b * scale, c.a)
+}
 const TABLE_CELL_LINE_HEIGHT: f32 = 1.55;
 
 /// 복사 버튼이 프레임마다 본문·코드·표 원문을 클론하지 않고 클릭 시점에만 참조할 대상 식별자.
@@ -1560,14 +1600,30 @@ impl<'p> GeminiMarkdownViewer<'p> {
             Message::CopyMarkdownCode(self.copy_target, self.block_idx, code_idx)
         };
         let text_code = self.palette.text_code;
-        let fg_code_header = Color::from_rgb(0.84, 0.88, 0.94);
+        let is_dark = self.palette.is_dark;
+        let (fg_code_header, lang_color) = if is_dark {
+            (
+                Color::from_rgb(0.84, 0.88, 0.94),
+                Color::from_rgb(0.68, 0.74, 0.84),
+            )
+        } else {
+            (self.palette.text_primary, self.palette.text_secondary)
+        };
+        // 코드 표면 위에 얹는 반투명 덧칠: 다크에서는 밝게, 라이트에서는 어둡게.
+        let overlay = move |alpha: f32| {
+            if is_dark {
+                Color::from_rgba(1.0, 1.0, 1.0, alpha)
+            } else {
+                Color::from_rgba(0.0, 0.0, 0.0, alpha * 0.65)
+            }
+        };
 
         let header = container(
             row![
                 text(lang_label)
                     .size(12)
                     .font(font_medium())
-                    .color(Color::from_rgb(0.68, 0.74, 0.84)),
+                    .color(lang_color),
                 space::horizontal(),
                 button(
                     row![
@@ -1582,11 +1638,11 @@ impl<'p> GeminiMarkdownViewer<'p> {
                 .style(move |_, status| {
                     let hovered = matches!(status, button::Status::Hovered);
                     button::Style {
-                        background: Some(Background::Color(if hovered {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                        background: Some(Background::Color(overlay(if hovered {
+                            0.14
                         } else {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-                        })),
+                            0.06
+                        }))),
                         text_color: text_code,
                         border: Border {
                             radius: 6.0.into(),
@@ -1637,8 +1693,15 @@ impl<'p> GeminiMarkdownViewer<'p> {
                         || spans.iter().all(|sp| sp.text.is_empty() || sp.text == "\n");
                     if is_blank {
                         merged.push(text::Span::new(" "));
-                    } else {
+                    } else if is_dark {
                         merged.extend(spans.iter().cloned());
+                    } else {
+                        // iced 의 구문 강조는 다크 전용(Base16 Ocean)이라 라이트 표면에서는 토큰 색을 바꿔 준다.
+                        merged.extend(spans.iter().map(|sp| {
+                            let mut sp = sp.clone();
+                            sp.color = sp.color.map(|c| light_code_token_color(c, text_code));
+                            sp
+                        }));
                     }
                 }
                 rich_text(merged)
@@ -1652,18 +1715,43 @@ impl<'p> GeminiMarkdownViewer<'p> {
             .spacing(0)
         };
 
-        let body = scrollable(container(code_lines).padding([12, 16]))
+        // 긴 줄의 끝 글자가 테두리에 붙거나 가로 스크롤 썸이 마지막 줄을 덮지 않도록 오른쪽·아래 여백을 더 준다.
+        // 좌우 여백의 절반은 스크롤 영역 바깥에 두어, 썸이 블록의 둥근 모서리를 파고들지 않게 한다.
+        let body = container(
+            scrollable(container(code_lines).padding(Padding {
+                top: 12.0,
+                right: 14.0,
+                bottom: 17.0,
+                left: 8.0,
+            }))
             .width(Fill)
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::default()
                     .width(5)
-                    .scroller_width(5),
+                    .scroller_width(5)
+                    .margin(3),
             ))
-            .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(text_code, status));
+            .style(move |_, status| AppTheme::overflow_scrollable_style_with_fg(text_code, status)),
+        )
+        .padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 8.0,
+        })
+        .width(Fill);
+
+        let header_divider = container(space::horizontal())
+            .width(Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(overlay(0.08))),
+                ..container::Style::default()
+            });
 
         let bg_code = self.palette.bg_code;
         let border_col = self.palette.border_subtle;
-        container(column![header, body].width(Fill))
+        container(column![header, header_divider, body].width(Fill))
             .width(Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(bg_code)),
@@ -1955,7 +2043,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
                         .width(5)
                         .scroller_width(5),
                 ))
-                .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(scroll_fg, status))
+                .style(move |_, status| AppTheme::overflow_scrollable_style_with_fg(scroll_fg, status))
                 .into()
         } else {
             table_col.into()
@@ -2696,6 +2784,45 @@ mod tests {
         split_cell_br_lines,
     };
     use iced::widget::markdown;
+
+    #[test]
+    fn 라이트_코드_토큰_색은_밝은_표면에서_읽힌다() {
+        use super::light_code_token_color;
+        use crate::theme::AppTheme;
+        use iced::Color;
+
+        fn linear(v: f32) -> f32 {
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        }
+        fn rel_lum(c: Color) -> f32 {
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        }
+        fn contrast(a: Color, b: Color) -> f32 {
+            let (hi, lo) = if rel_lum(a) > rel_lum(b) { (a, b) } else { (b, a) };
+            (rel_lum(hi) + 0.05) / (rel_lum(lo) + 0.05)
+        }
+
+        let pal = AppTheme::fallback(false);
+        // Base16 Ocean 의 구문 강조 토큰 전부 + 팔레트에 없는 임의의 파스텔 색.
+        let tokens = [
+            0xbf616a, 0xd08770, 0xebcb8b, 0xa3be8c, 0x96b5b4, 0x8fa1b3, 0xb48ead, 0xab7967,
+            0x65737e, 0xc0c5ce, 0xa7adba, 0xffd1dc, 0xb5ead7,
+        ];
+        for token in tokens {
+            let src = Color::from_rgb8((token >> 16) as u8, (token >> 8) as u8, token as u8);
+            let mapped = light_code_token_color(src, pal.text_code);
+            let ratio = contrast(mapped, pal.bg_code);
+            assert!(ratio >= 4.3, "#{token:06x} 대비 {ratio:.2}");
+        }
+        // 키워드는 보라, 문자열은 초록처럼 색의 의미(계열)는 유지된다.
+        let keyword = light_code_token_color(Color::from_rgb8(0xb4, 0x8e, 0xad), pal.text_code);
+        assert!(keyword.b > keyword.g && keyword.r > keyword.g);
+        let string = light_code_token_color(Color::from_rgb8(0xa3, 0xbe, 0x8c), pal.text_code);
+        assert!(string.g > string.r && string.g > string.b);
+        // 이미 어두운 색은 건드리지 않는다.
+        let dark = Color::from_rgb8(0x2b, 0x30, 0x3b);
+        assert_eq!(light_code_token_color(dark, pal.text_code), dark);
+    }
 
     #[test]
     fn 한글_구두점_인접_볼드_파싱_보정() {

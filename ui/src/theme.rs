@@ -343,10 +343,15 @@ impl AppTheme {
             hex(0xa29bfe)
         };
 
-        let (bg_code, bg_code_header) = if is_dark {
-            (darker_bg, dark_bg)
+        // 라이트 테마에서는 공식 Gemini 처럼 캔버스보다 한 톤 가라앉은 밝은 표면에 어두운 글자를 쓴다.
+        let (bg_code, bg_code_header, text_code) = if is_dark {
+            (darker_bg, dark_bg, hex(0xdbe5f5))
         } else {
-            (hex(0x1d2028), hex(0x272b36))
+            (
+                mix(bg_canvas, foreground, 0.045),
+                mix(bg_canvas, foreground, 0.085),
+                mix(foreground, Color::BLACK, 0.25),
+            )
         };
 
         let bg_inline_code = if is_dark {
@@ -403,7 +408,7 @@ impl AppTheme {
             text_secondary: dark_fg,
             text_muted: mix(dark_fg, bg_canvas, 0.22),
             text_inline_code: bright_fg,
-            text_code: hex(0xdbe5f5),
+            text_code,
             accent,
             accent_fg,
             accent_soft,
@@ -471,8 +476,8 @@ impl AppTheme {
                 bg_thought: hex(0xf0f3f8),
                 bg_chip: hex(0xf1f3f7),
                 bg_segment: Color::from_rgba(0.16, 0.36, 0.68, 0.085),
-                bg_code: hex(0x1d2028),
-                bg_code_header: hex(0x272b36),
+                bg_code: hex(0xf0f4f9),
+                bg_code_header: hex(0xe6ebf2),
                 bg_inline_code: hex(0xeef1f5),
                 glow_color: hex(0x82bcfc),
                 glow_task_color: hex(0xa29bfe),
@@ -483,7 +488,7 @@ impl AppTheme {
                 text_secondary: hex(0x5f6368),
                 text_muted: hex(0x80868b),
                 text_inline_code: hex(0x1f1f1f),
-                text_code: hex(0xdbe5f5),
+                text_code: hex(0x1f1f1f),
                 accent,
                 accent_fg: Color::WHITE,
                 accent_soft: hex(0xe8f0fe),
@@ -554,6 +559,34 @@ impl AppTheme {
                 icon: Color::TRANSPARENT,
             },
         }
+    }
+
+    /// 코드 블록·넓은 표의 가로 스크롤용 스타일.
+    /// 내용이 넘쳐 잘린 줄이 있다는 것을 알 수 있도록, 호버하지 않아도 은은한 썸을 항상 보여 준다.
+    pub fn overflow_scrollable_style_with_fg(
+        fg: Color,
+        status: scrollable::Status,
+    ) -> scrollable::Style {
+        let alpha = match status {
+            scrollable::Status::Active { .. } => 0.20,
+            scrollable::Status::Hovered {
+                is_vertical_scrollbar_hovered,
+                is_horizontal_scrollbar_hovered,
+                ..
+            } => {
+                if is_vertical_scrollbar_hovered || is_horizontal_scrollbar_hovered {
+                    0.46
+                } else {
+                    0.30
+                }
+            }
+            scrollable::Status::Dragged { .. } => 0.58,
+        };
+        let mut style = Self::subtle_scrollable_style_with_fg(fg, status);
+        let scroller = Background::Color(Color::from_rgba(fg.r, fg.g, fg.b, alpha));
+        style.vertical_rail.scroller.background = scroller;
+        style.horizontal_rail.scroller.background = scroller;
+        style
     }
 
     pub fn markdown_settings(&self) -> markdown::Settings {
@@ -721,7 +754,11 @@ foreground = "#212121"
         assert!(luminance(theme.bg_sidebar) > luminance(theme.bg_canvas));
         assert_eq!(theme.accent, hex(0x3264eb));
         assert_eq!(theme.text_primary, hex(0x212121));
-        assert!(luminance(theme.text_code) - luminance(theme.bg_code) >= 0.5);
+        // 라이트 테마의 코드 표면은 밝고 글자는 어두워야 한다.
+        assert!(luminance(theme.bg_code) > 0.85);
+        assert!(luminance(theme.bg_code) < luminance(theme.bg_canvas));
+        assert!(luminance(theme.bg_code_header) < luminance(theme.bg_code));
+        assert!(luminance(theme.bg_code) - luminance(theme.text_code) >= 0.5);
     }
 
     #[test]
@@ -769,7 +806,8 @@ green = "#4a2fd0"
     fn 코드_뷰_텍스트와_배경_명도_대비가_라이트_다크_모두_충분함() {
         for is_dark in [false, true] {
             let theme = AppTheme::fallback(is_dark);
-            let contrast = luminance(theme.text_code) - luminance(theme.bg_code);
+            assert_eq!(luminance(theme.bg_code) < 0.5, is_dark);
+            let contrast = (luminance(theme.text_code) - luminance(theme.bg_code)).abs();
             assert!(
                 contrast >= 0.5,
                 "is_dark={is_dark} 코드 뷰 명도 대비({contrast:.2})가 부족합니다"
