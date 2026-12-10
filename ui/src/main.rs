@@ -191,7 +191,8 @@ pub(crate) struct ChatMessage {
     pub(crate) response_id: String,
     pub(crate) status_text: String,
     pub(crate) tool_activities: Vec<RemoteToolActivity>,
-    pub(crate) tools_expanded: bool,
+    /// 사용자가 명시적으로 선택한 도구 활동 카드 펼침 상태(`None`이면 기본 동작: 실행 중 펼침, 그 외 접힘).
+    pub(crate) tools_expanded: Option<bool>,
     pub(crate) target_device_name: String,
     pub(crate) attachments: Vec<String>,
     pub(crate) attachment_paths: Vec<PathBuf>,
@@ -224,7 +225,7 @@ impl ChatMessage {
             response_id: String::new(),
             status_text: String::new(),
             tool_activities: Vec::new(),
-            tools_expanded: false,
+            tools_expanded: None,
             target_device_name: String::new(),
             attachments,
             attachment_paths: Vec::new(),
@@ -258,7 +259,7 @@ impl ChatMessage {
             response_id: String::new(),
             status_text: String::new(),
             tool_activities: Vec::new(),
-            tools_expanded: false,
+            tools_expanded: None,
             target_device_name: String::new(),
             attachments: Vec::new(),
             attachment_paths: Vec::new(),
@@ -316,6 +317,84 @@ impl ChatMessage {
         } else {
             false
         }
+    }
+}
+
+/// 대화 턴 재조회(`TurnsLoaded`) 전후로 보존할 모델 메시지별 접기/펴기 UI 상태.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MessageExpandState {
+    tools_expanded: Option<bool>,
+    thoughts_expanded: bool,
+}
+
+impl MessageExpandState {
+    fn has_override(self) -> bool {
+        self.tools_expanded.is_some() || self.thoughts_expanded
+    }
+}
+
+/// 기존 메시지 목록에서 사용자가 선택한 접기/펴기 상태를 추출해 새 턴에 매칭·복원한다.
+#[derive(Default)]
+struct ExpandedStateSnapshot {
+    by_response_id: HashMap<String, MessageExpandState>,
+    by_request_id: HashMap<String, MessageExpandState>,
+    by_model_ordinal: Vec<(bool, MessageExpandState)>,
+}
+
+impl ExpandedStateSnapshot {
+    fn capture(messages: &[ChatMessage]) -> Self {
+        let has_any_override = messages.iter().any(|m| {
+            m.role == Role::Model
+                && (m.tools_expanded.is_some() || m.thoughts_expanded)
+        });
+        if !has_any_override {
+            return Self::default();
+        }
+        let mut snap = Self::default();
+        for m in messages.iter().filter(|m| m.role == Role::Model) {
+            let state = MessageExpandState {
+                tools_expanded: m.tools_expanded,
+                thoughts_expanded: m.thoughts_expanded,
+            };
+            let has_id = !m.response_id.is_empty() || !m.request_id.is_empty();
+            if state.has_override() {
+                if !m.response_id.is_empty() {
+                    snap.by_response_id.insert(m.response_id.clone(), state);
+                }
+                if !m.request_id.is_empty() {
+                    snap.by_request_id.insert(m.request_id.clone(), state);
+                }
+            }
+            snap.by_model_ordinal.push((has_id, state));
+        }
+        snap
+    }
+
+    fn restore(
+        &self,
+        response_id: &str,
+        request_id: &str,
+        model_ordinal: usize,
+    ) -> Option<MessageExpandState> {
+        if self.by_model_ordinal.is_empty() {
+            return None;
+        }
+        if !response_id.is_empty()
+            && let Some(st) = self.by_response_id.get(response_id)
+        {
+            return Some(*st);
+        }
+        if !request_id.is_empty()
+            && let Some(st) = self.by_request_id.get(request_id)
+        {
+            return Some(*st);
+        }
+        let new_has_id = !response_id.is_empty() || !request_id.is_empty();
+        self.by_model_ordinal
+            .get(model_ordinal)
+            .and_then(|(old_has_id, st)| {
+                (st.has_override() && (!new_has_id || !*old_has_id)).then_some(*st)
+            })
     }
 }
 
@@ -748,6 +827,14 @@ pub(crate) enum Message {
     FilesPicked(Result<Vec<PathBuf>, String>),
     StartScreenCapture,
     ScreenCaptured(Result<PathBuf, String>),
+    PasteFromClipboard {
+        fallback_to_editor: bool,
+    },
+    ClipboardImageRead {
+        result: Result<Option<PathBuf>, String>,
+        fallback_to_editor: bool,
+    },
+    ClipboardTextPasted(Option<String>),
     ToggleVoiceRecording,
     VoiceRecordStopped(Result<PathBuf, String>),
     EditorAction(text_editor::Action),
@@ -1186,7 +1273,22 @@ impl App {
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
             Subscription::run(tray::run_tray_service).map(Message::TrayEventReceived),
-            event::listen_with(|ev, _status, _id| {
+            event::listen_with(|ev, status, _id| {
+                if status == event::Status::Ignored
+                    && let Event::Keyboard(keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    }) = &ev
+                    && modifiers.command()
+                    && !modifiers.alt()
+                    && key.to_latin(*physical_key) == Some('v')
+                {
+                    return Some(Message::PasteFromClipboard {
+                        fallback_to_editor: false,
+                    });
+                }
                 let interested = match &ev {
                     Event::Window(
                         window::Event::FileHovered(_)
@@ -3073,6 +3175,7 @@ impl App {
                 {
                     turns.reverse();
                 }
+                let prev_expand_states = ExpandedStateSnapshot::capture(&self.messages);
                 self.messages.clear();
                 self.message_feedback.clear();
                 let mut scroll_task = if preserve_scroll && self.chat_scrolled_up {
@@ -3081,6 +3184,7 @@ impl App {
                     Self::scroll_to_bottom()
                 };
 
+                let mut model_ordinal = 0usize;
                 for t in &turns {
                     if !t.user_text.is_empty() || !t.user_attachments.is_empty() {
                         let names: Vec<String> = t
@@ -3124,6 +3228,15 @@ impl App {
                         m.scheduled_title = t.scheduled_title.clone();
                         m.aborted = t.aborted;
                         m.timestamp_unix = t.timestamp_unix;
+                        if let Some(prev) = prev_expand_states.restore(
+                            &m.response_id,
+                            &m.request_id,
+                            model_ordinal,
+                        ) {
+                            m.tools_expanded = prev.tools_expanded;
+                            m.thoughts_expanded = prev.thoughts_expanded;
+                        }
+                        model_ordinal += 1;
                         self.messages.push(m);
                     }
                 }
@@ -4166,8 +4279,13 @@ impl App {
                 Task::none()
             }
             Message::ToggleMessageTools(idx) => {
+                let is_last = idx + 1 == self.messages.len();
+                let live_tool_running = is_last
+                    && self.is_streaming
+                    && !self.remote_status.current_tool.is_empty();
                 if let Some(msg) = self.messages.get_mut(idx) {
-                    msg.tools_expanded = !msg.tools_expanded;
+                    let currently_expanded = msg.tools_expanded.unwrap_or(live_tool_running);
+                    msg.tools_expanded = Some(!currently_expanded);
                 }
                 Task::none()
             }
@@ -4438,6 +4556,52 @@ impl App {
                 }
                 Task::none()
             }
+            Message::PasteFromClipboard { fallback_to_editor } => {
+                if !fallback_to_editor && !self.can_paste_clipboard_image_globally() {
+                    return Task::none();
+                }
+                Task::perform(capture::read_clipboard_image(), move |result| {
+                    Message::ClipboardImageRead {
+                        result,
+                        fallback_to_editor,
+                    }
+                })
+            }
+            Message::ClipboardImageRead {
+                result,
+                fallback_to_editor,
+            } => match result {
+                Ok(Some(path)) => {
+                    if !self.attached_files.contains(&path) {
+                        self.attached_files.push(path);
+                    }
+                    self.show_toast(t(self.locale, "클립보드 이미지가 첨부되었습니다"));
+                    Task::none()
+                }
+                Ok(None) => {
+                    if fallback_to_editor {
+                        clipboard::read().map(Message::ClipboardTextPasted)
+                    } else {
+                        Task::none()
+                    }
+                }
+                Err(e) => {
+                    self.error_banner = Some(e);
+                    Task::none()
+                }
+            },
+            Message::ClipboardTextPasted(Some(text)) => {
+                if !text.is_empty() {
+                    self.composer.perform(text_editor::Action::Edit(
+                        text_editor::Edit::Paste(std::sync::Arc::new(text)),
+                    ));
+                    let current = self.composer.text();
+                    self.composer_has_text = !current.trim().is_empty();
+                    self.mention_query = extract_mention_query(&current);
+                }
+                Task::none()
+            }
+            Message::ClipboardTextPasted(None) => Task::none(),
             Message::ToggleVoiceRecording => {
                 if self.voice_stopping {
                     return Task::none();
@@ -5867,6 +6031,20 @@ fn watch_omarchy_theme() -> impl iced::futures::Stream<Item = String> {
 
 const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_millis(800);
 
+impl App {
+    fn can_paste_clipboard_image_globally(&self) -> bool {
+        matches!(
+            self.active_section,
+            ActiveSection::Chat | ActiveSection::Gem(_)
+        ) && !self.search_modal_open
+            && !self.settings_modal_open
+            && !self.notebook_editor_open
+            && self.canvas_preview.is_none()
+            && self.debug_info_msg_idx.is_none()
+            && self.renaming_conv_id.is_none()
+    }
+}
+
 fn is_refresh_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
     if modifiers.control() {
         matches!(key, keyboard::Key::Character(ch) if matches!(ch.as_str(), "r" | "R"))
@@ -7294,5 +7472,149 @@ mod url_safety_tests {
             app.models_loading = true;
             let _ = app.view(win_id);
         }
+    }
+
+    #[test]
+    fn 클립보드_이미지_첨부_및_텍스트_폴백_동작() {
+        use super::ActiveSection;
+        let (mut app, _) = App::new(true);
+        assert!(app.can_paste_clipboard_image_globally());
+        app.search_modal_open = true;
+        assert!(!app.can_paste_clipboard_image_globally());
+        app.search_modal_open = false;
+        app.active_section = ActiveSection::Library;
+        assert!(!app.can_paste_clipboard_image_globally());
+        app.active_section = ActiveSection::Chat;
+        assert!(app.can_paste_clipboard_image_globally());
+
+        let img_path = std::path::PathBuf::from("/tmp/gemini-clipboard-test.png");
+        let _ = app.update(Message::ClipboardImageRead {
+            result: Ok(Some(img_path.clone())),
+            fallback_to_editor: true,
+        });
+        assert_eq!(app.attached_files, vec![img_path]);
+        assert!(app.toast.is_some());
+
+        let _ = app.update(Message::ClipboardTextPasted(Some("hello @skill".into())));
+        assert_eq!(app.composer.text().trim(), "hello @skill");
+        assert!(app.composer_has_text);
+        assert_eq!(app.mention_query.as_deref(), Some("skill"));
+    }
+
+    #[test]
+    fn 대화_갱신_시_도구활동_및_사고과정_접기펴기_상태_유지() {
+        use crate::ipc::{ConversationTurn, ListTurnsResponse, RemoteToolActivity};
+
+        let make_turn = |req_id: &str, resp_id: &str, tool_count: usize| ConversationTurn {
+            request_id: req_id.into(),
+            response_id: resp_id.into(),
+            user_text: format!("질문 {req_id}"),
+            model_text: String::new(),
+            thoughts: "생각 중".into(),
+            tool_activities: (0..tool_count)
+                .map(|i| RemoteToolActivity {
+                    id: format!("t_{i}"),
+                    name: format!("tool_{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            timestamp_unix: 100,
+            ..Default::default()
+        };
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_tools".into());
+        app.conv_load_seq = 1;
+
+        // 1) 초기 로드: 3개 모델 턴 (req+resp 있음, req만 있음, ID 없음)
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_tools".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![
+                    make_turn("r_1", "rc_1", 2),
+                    make_turn("r_2", "rc_2_old", 3),
+                    make_turn("", "", 1),
+                ],
+            }),
+        ));
+        // 사용자/모델 번갈아 6개 메시지: 모델 인덱스는 1, 3, 5
+        assert_eq!(app.messages.len(), 6);
+        assert_eq!(app.messages[1].tools_expanded, None);
+        assert!(!app.messages[1].thoughts_expanded);
+
+        // 2) 사용자가 1번 모델은 도구 펼침 + 사고 과정 펼침, 2번 모델은 도구 펼침, 3번 모델은 도구 펼침
+        let _ = app.update(Message::ToggleMessageTools(1));
+        let _ = app.update(Message::ToggleMessageThoughts(1));
+        let _ = app.update(Message::ToggleMessageTools(3));
+        let _ = app.update(Message::ToggleMessageTools(5));
+        assert_eq!(app.messages[1].tools_expanded, Some(true));
+        assert!(app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[3].tools_expanded, Some(true));
+        assert_eq!(app.messages[5].tools_expanded, Some(true));
+
+        // 3) 대화 갱신(TurnsLoaded): 도구 개수가 늘고 2번 턴 response_id 변경, 3번 턴에 ID가 새로 부여됨
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_tools".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![
+                    make_turn("r_1", "rc_1", 5),
+                    make_turn("r_2", "rc_2_new", 10),
+                    make_turn("r_3", "rc_3", 53),
+                ],
+            }),
+        ));
+        assert_eq!(app.messages[1].tools_expanded, Some(true));
+        assert!(app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[3].tools_expanded, Some(true));
+        assert_eq!(app.messages[5].tools_expanded, Some(true));
+
+        // 4) 사용자가 5번 모델 도구 활동을 다시 접음(Some(false)) -> 재갱신 시 접힘 상태도 유지
+        let _ = app.update(Message::ToggleMessageTools(5));
+        assert_eq!(app.messages[5].tools_expanded, Some(false));
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_tools".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![
+                    make_turn("r_1", "rc_1", 5),
+                    make_turn("r_2", "rc_2_new", 10),
+                    make_turn("r_3", "rc_3", 54),
+                ],
+            }),
+        ));
+        assert_eq!(app.messages[5].tools_expanded, Some(false));
+
+        // 5) 다른 대화로 전환(SelectConversation) 후 로드 시에는 기본 상태로 초기화
+        let _ = app.update(Message::SelectConversation("c_other".into(), "Other".into()));
+        let next_seq = app.conv_load_seq;
+        let _ = app.update(Message::TurnsLoaded(
+            next_seq,
+            "c_other".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![make_turn("r_other", "rc_other", 2)],
+            }),
+        ));
+        assert_eq!(app.messages[1].tools_expanded, None);
+        assert!(!app.messages[1].thoughts_expanded);
+    }
+
+    #[test]
+    fn 스트리밍_도구_실행_중에도_사용자_접기_펴기_토글_반영() {
+        let (mut app, _) = App::new(true);
+        app.is_streaming = true;
+        app.remote_status.current_tool = "run_command".into();
+        app.messages.push(ChatMessage::user("hi".into(), vec![]));
+        app.messages.push(ChatMessage::model(String::new(), String::new(), "gemini".into()));
+
+        // 기본값 None: live_tool_running 중이므로 화면엔 펼쳐진 상태 -> 토글하면 Some(false)로 접혀야 한다
+        assert_eq!(app.messages[1].tools_expanded, None);
+        let _ = app.update(Message::ToggleMessageTools(1));
+        assert_eq!(app.messages[1].tools_expanded, Some(false));
+
+        // 다시 토글하면 Some(true)로 펼쳐짐
+        let _ = app.update(Message::ToggleMessageTools(1));
+        assert_eq!(app.messages[1].tools_expanded, Some(true));
     }
 }

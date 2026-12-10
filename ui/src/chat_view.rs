@@ -718,6 +718,14 @@ impl App {
                 ) && !key_press.modifiers.shift()
                 {
                     Some(text_editor::Binding::Custom(Message::SendPrompt))
+                } else if matches!(key_press.status, text_editor::Status::Focused { .. })
+                    && key_press.modifiers.command()
+                    && !key_press.modifiers.alt()
+                    && key_press.key.to_latin(key_press.physical_key) == Some('v')
+                {
+                    Some(text_editor::Binding::Custom(Message::PasteFromClipboard {
+                        fallback_to_editor: true,
+                    }))
                 } else {
                     text_editor::Binding::from_key_press(key_press)
                 }
@@ -1478,7 +1486,7 @@ impl App {
                     let has_policy_blocked = blocked_count > 0;
                     let warn_bg = Color::from_rgba(warning.r, warning.g, warning.b, 0.14);
                     let warn_border = Color::from_rgba(warning.r, warning.g, warning.b, 0.42);
-                    let show_tools_expanded = live_tool_running || msg.tools_expanded;
+                    let show_tools_expanded = msg.tools_expanded.unwrap_or(live_tool_running);
                     let summary_label: String = if !visible_tools.is_empty() {
                         let n = visible_tools.len();
                         match loc {
@@ -1518,17 +1526,33 @@ impl App {
                         }
                     } else if show_status_text {
                         truncate_single_line(msg.status_text.trim(), 52)
+                    } else if live_tool_running {
+                        truncate_single_line(self.remote_status.current_tool.trim(), 52)
                     } else {
                         t(loc, "도구 활동 표시").to_string()
                     };
 
                     if !show_tools_expanded {
+                        let status_icon: Element<'_, Message> = if has_policy_blocked {
+                            Icon::Flag.view(13.0, warning).into()
+                        } else if live_tool_running {
+                            container(space::horizontal())
+                                .width(Length::Fixed(7.0))
+                                .height(Length::Fixed(7.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(accent)),
+                                    border: Border {
+                                        radius: 4.0.into(),
+                                        ..Border::default()
+                                    },
+                                    ..container::Style::default()
+                                })
+                                .into()
+                        } else {
+                            Icon::Check.view(13.0, success).into()
+                        };
                         let mut toggle_inner = row![
-                            if has_policy_blocked {
-                                Icon::Flag.view(13.0, warning)
-                            } else {
-                                Icon::Check.view(13.0, success)
-                            },
+                            status_icon,
                             text(summary_label)
                                 .size(12.0)
                                 .font(font_medium())
@@ -1599,38 +1623,50 @@ impl App {
                         }
                     } else {
                         let mut activity_col = column![].spacing(6).width(Fill);
-                        if !live_tool_running {
-                            let collapse_btn = button(
-                                row![
-                                    if has_policy_blocked {
-                                        Icon::Flag.view(13.0, warning)
-                                    } else {
-                                        Icon::Check.view(13.0, success)
+                        let status_icon: Element<'_, Message> = if has_policy_blocked {
+                            Icon::Flag.view(13.0, warning).into()
+                        } else if live_tool_running {
+                            container(space::horizontal())
+                                .width(Length::Fixed(7.0))
+                                .height(Length::Fixed(7.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(accent)),
+                                    border: Border {
+                                        radius: 4.0.into(),
+                                        ..Border::default()
                                     },
-                                    text(summary_label)
-                                        .size(12.0)
-                                        .font(font_medium())
-                                        .color(if has_policy_blocked {
-                                            warning
-                                        } else {
-                                            text_secondary
-                                        }),
-                                    space::horizontal(),
-                                    text(t(loc, "도구 활동 숨기기")).size(11.5).color(text_muted),
-                                    Icon::ChevronUp.view(13.5, text_muted),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center)
-                                .width(Fill),
-                            )
-                            .on_press(Message::ToggleMessageTools(idx))
-                            .padding([2, 4])
-                            .width(Fill)
-                            .style(move |_, status| {
-                                ghost_btn_style(status, bg_hover, text_secondary, 8.0)
-                            });
-                            activity_col = activity_col.push(collapse_btn);
-                        }
+                                    ..container::Style::default()
+                                })
+                                .into()
+                        } else {
+                            Icon::Check.view(13.0, success).into()
+                        };
+                        let collapse_btn = button(
+                            row![
+                                status_icon,
+                                text(summary_label)
+                                    .size(12.0)
+                                    .font(font_medium())
+                                    .color(if has_policy_blocked {
+                                        warning
+                                    } else {
+                                        text_secondary
+                                    }),
+                                space::horizontal(),
+                                text(t(loc, "도구 활동 숨기기")).size(11.5).color(text_muted),
+                                Icon::ChevronUp.view(13.5, text_muted),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center)
+                            .width(Fill),
+                        )
+                        .on_press(Message::ToggleMessageTools(idx))
+                        .padding([2, 4])
+                        .width(Fill)
+                        .style(move |_, status| {
+                            ghost_btn_style(status, bg_hover, text_secondary, 8.0)
+                        });
+                        activity_col = activity_col.push(collapse_btn);
                         if live_tool_running {
                             let args_part = if !self.remote_status.current_tool_args.is_empty() {
                                 format!(

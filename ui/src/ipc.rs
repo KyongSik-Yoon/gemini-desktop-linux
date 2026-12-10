@@ -719,7 +719,7 @@ pub struct ListImportsResponse {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ConversationTurn {
     #[serde(default)]
     pub conversation_id: String,
@@ -767,7 +767,7 @@ pub struct ConversationTurn {
     pub timestamp_unix: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListTurnsResponse {
     #[serde(default)]
     pub turns: Vec<ConversationTurn>,

@@ -8,7 +8,10 @@ use tokio::process::Command as AsyncCommand;
 const MEDIA_DIR_NAME: &str = "gemini-ui-media";
 const SCREEN_FILE_PREFIX: &str = "gemini-screen-";
 const VOICE_FILE_PREFIX: &str = "gemini-voice-";
+const CLIPBOARD_FILE_PREFIX: &str = "gemini-clipboard-";
 const STALE_MEDIA_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 
 static MEDIA_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -163,7 +166,9 @@ fn has_managed_media_prefix(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| {
-            name.starts_with(SCREEN_FILE_PREFIX) || name.starts_with(VOICE_FILE_PREFIX)
+            name.starts_with(SCREEN_FILE_PREFIX)
+                || name.starts_with(VOICE_FILE_PREFIX)
+                || name.starts_with(CLIPBOARD_FILE_PREFIX)
         })
 }
 
@@ -340,6 +345,123 @@ pub async fn capture_screen() -> Result<PathBuf, String> {
     } else {
         "화면 캡처 도구(import 또는 scrot)를 찾을 수 없습니다".into()
     })
+}
+
+/// 클립보드 타깃 목록에서 지원하는 이미지 MIME 타입을 우선순위에 따라 선택한다.
+fn select_clipboard_image_mime(targets: &str) -> Option<(&'static str, &'static str)> {
+    const SUPPORTED: [(&str, &str); 6] = [
+        ("image/png", "png"),
+        ("image/jpeg", "jpg"),
+        ("image/jpg", "jpg"),
+        ("image/webp", "webp"),
+        ("image/gif", "gif"),
+        ("image/bmp", "bmp"),
+    ];
+    let offered: Vec<String> = targets
+        .lines()
+        .map(|line| {
+            line.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (mime, ext) in SUPPORTED {
+        if offered.iter().any(|t| t == mime) {
+            return Some((mime, ext));
+        }
+    }
+    None
+}
+
+fn write_clipboard_image_bytes(dir: &Path, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("클립보드 이미지 데이터가 비어 있습니다".into());
+    }
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("클립보드 이미지 크기가 너무 큽니다 (최대 50MB)".into());
+    }
+    let out_path = create_private_media_file(dir, CLIPBOARD_FILE_PREFIX, ext)?;
+    if let Err(e) = fs::write(&out_path, bytes) {
+        let _ = fs::remove_file(&out_path);
+        return Err(format!("클립보드 이미지 저장 실패: {e}"));
+    }
+    enforce_file_mode_0600(&out_path);
+    Ok(out_path)
+}
+
+async fn run_clipboard_command(
+    program: &str,
+    args: &[&str],
+) -> Result<std::process::Output, String> {
+    let mut cmd = AsyncCommand::new(program);
+    cmd.args(args).kill_on_drop(true);
+    match tokio::time::timeout(CLIPBOARD_CMD_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(format!("{program} 실행 실패: {e}")),
+        Err(_) => Err(format!("{program} 응답 시간 초과")),
+    }
+}
+
+/// 시스템 클립보드에 이미지가 들어 있으면 전용 임시 디렉터리에 저장하고 경로를 반환한다.
+/// 클립보드에 이미지가 없거나 텍스트만 들어 있으면 `Ok(None)`을 반환한다.
+/// Wayland에서는 `wl-paste`, X11에서는 `xclip`을 사용한다.
+pub async fn read_clipboard_image() -> Result<Option<PathBuf>, String> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let is_x11 = std::env::var_os("DISPLAY").is_some();
+
+    if is_wayland {
+        match run_clipboard_command("wl-paste", &["--list-types"]).await {
+            Ok(list_out) => {
+                if !list_out.status.success() {
+                    return Ok(None);
+                }
+                let types = String::from_utf8_lossy(&list_out.stdout);
+                let Some((mime, ext)) = select_clipboard_image_mime(&types) else {
+                    return Ok(None);
+                };
+                let img_out =
+                    run_clipboard_command("wl-paste", &["--no-newline", "--type", mime]).await?;
+                if !img_out.status.success() {
+                    let err = String::from_utf8_lossy(&img_out.stderr);
+                    return Err(format!("클립보드 이미지 읽기 실패: {}", err.trim()));
+                }
+                let media_dir = ensure_media_temp_dir()?;
+                let path = write_clipboard_image_bytes(&media_dir, ext, &img_out.stdout)?;
+                return Ok(Some(path));
+            }
+            Err(_) => {
+                // wl-paste 미설치·실패 시 X11(DISPLAY) 폴백으로 진행
+            }
+        }
+    }
+
+    if is_x11
+        && let Ok(list_out) =
+            run_clipboard_command("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])
+                .await
+    {
+        if !list_out.status.success() {
+            return Ok(None);
+        }
+        let types = String::from_utf8_lossy(&list_out.stdout);
+        let Some((mime, ext)) = select_clipboard_image_mime(&types) else {
+            return Ok(None);
+        };
+        let img_out =
+            run_clipboard_command("xclip", &["-selection", "clipboard", "-t", mime, "-o"]).await?;
+        if !img_out.status.success() {
+            let err = String::from_utf8_lossy(&img_out.stderr);
+            return Err(format!("클립보드 이미지 읽기 실패: {}", err.trim()));
+        }
+        let media_dir = ensure_media_temp_dir()?;
+        let path = write_clipboard_image_bytes(&media_dir, ext, &img_out.stdout)?;
+        return Ok(Some(path));
+    }
+
+    Ok(None)
 }
 
 /// PipeWire(`pw-record`) 또는 ALSA(`arecord`)를 이용한 실시간 음성 녹음 세션.
@@ -607,6 +729,45 @@ mod tests {
             assert!(wav_path.exists());
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 클립보드_이미지_mime_우선순위_선택() {
+        assert_eq!(
+            select_clipboard_image_mime("text/plain\nimage/bmp\nimage/png\n"),
+            Some(("image/png", "png"))
+        );
+        assert_eq!(
+            select_clipboard_image_mime("TIMESTAMP\nTARGETS\nimage/jpeg;charset=binary\n"),
+            Some(("image/jpeg", "jpg"))
+        );
+        assert_eq!(
+            select_clipboard_image_mime("image/webp\n"),
+            Some(("image/webp", "webp"))
+        );
+        assert_eq!(
+            select_clipboard_image_mime("text/plain;charset=utf-8\nUTF8_STRING\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn 클립보드_이미지_임시파일_저장_및_관리대상_삭제() {
+        let root = make_test_root("clipboard-img");
+        let media_dir = ensure_media_temp_dir_at(&root.join(MEDIA_DIR_NAME))
+            .expect("전용 미디어 디렉터리 생성");
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-body";
+        let saved = write_clipboard_image_bytes(&media_dir, "png", png_bytes)
+            .expect("클립보드 이미지 저장");
+
+        assert!(saved.exists());
+        assert_eq!(fs::read(&saved).unwrap(), png_bytes);
+        assert!(is_managed_media_file_in(&saved, &media_dir));
+        assert!(remove_managed_media_file_in(&saved, &media_dir));
+        assert!(!saved.exists());
+
+        assert!(write_clipboard_image_bytes(&media_dir, "png", b"").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

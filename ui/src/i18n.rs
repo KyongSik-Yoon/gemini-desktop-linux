@@ -950,6 +950,11 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "スクリーンショットを添付しました",
             "已附加屏幕截图",
         ),
+        "클립보드 이미지가 첨부되었습니다" => (
+            "Clipboard image attached",
+            "クリップボードの画像を添付しました",
+            "已附加剪贴板图片",
+        ),
         "음성 녹음이 첨부되었습니다 (전송 시 분석)" => (
             "Voice recording attached (analyzed on send)",
             "音声録音を添付しました（送信時に解析）",
