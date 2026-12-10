@@ -259,18 +259,22 @@ impl AppTheme {
             .and_then(|s| parse_hex(s))
             .unwrap_or_else(|| if is_dark { hex(0x8ab4f8) } else { hex(0x1a73e8) });
 
+        // 테마의 ANSI 색 이름은 의미를 보장하지 않는다(예: lupine 은 red=마젠타, green=보라).
+        // 색상환 위치가 실제로 그 의미에 맞을 때만 쓰고, 아니면 공식 Gemini 상태색으로 대체한다.
         let danger = kv
             .get("red")
             .and_then(|s| parse_hex(s))
+            .filter(|c| hue_within(*c, 330.0, 25.0))
             .unwrap_or_else(|| if is_dark { hex(0xf28b82) } else { hex(0xd93025) });
-        let warning = kv
-            .get("orange")
-            .or_else(|| kv.get("yellow"))
-            .and_then(|s| parse_hex(s))
+        let warning = ["orange", "yellow"]
+            .iter()
+            .filter_map(|key| kv.get(*key).and_then(|s| parse_hex(s)))
+            .find(|c| hue_within(*c, 12.0, 70.0))
             .unwrap_or_else(|| if is_dark { hex(0xfdd663) } else { hex(0xe37400) });
         let success = kv
             .get("green")
             .and_then(|s| parse_hex(s))
+            .filter(|c| hue_within(*c, 65.0, 170.0))
             .unwrap_or_else(|| if is_dark { hex(0x81c995) } else { hex(0x188038) });
 
         // 원본 Gemini 데스크톱 톤 대조:
@@ -663,6 +667,39 @@ fn luminance(c: Color) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
 }
 
+/// 색상환 각도(0~360°)와 채도(0~1). 무채색은 각도가 의미 없으므로 `None`.
+fn hue_saturation(c: Color) -> Option<(f32, f32)> {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let delta = max - min;
+    if delta < 1e-4 {
+        return None;
+    }
+    let hue = if max == c.r {
+        60.0 * ((c.g - c.b) / delta).rem_euclid(6.0)
+    } else if max == c.g {
+        60.0 * ((c.b - c.r) / delta + 2.0)
+    } else {
+        60.0 * ((c.r - c.g) / delta + 4.0)
+    };
+    Some((hue, delta / max))
+}
+
+/// `c`가 충분히 채도 있는 색이고 색상환에서 `from`→`to`(시계 방향, 0° 넘김 허용) 구간에 있는지.
+fn hue_within(c: Color, from: f32, to: f32) -> bool {
+    let Some((hue, saturation)) = hue_saturation(c) else {
+        return false;
+    };
+    if saturation < 0.2 {
+        return false;
+    }
+    if from <= to {
+        (from..=to).contains(&hue)
+    } else {
+        hue >= from || hue <= to
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +722,47 @@ foreground = "#212121"
         assert_eq!(theme.accent, hex(0x3264eb));
         assert_eq!(theme.text_primary, hex(0x212121));
         assert!(luminance(theme.text_code) - luminance(theme.bg_code) >= 0.5);
+    }
+
+    #[test]
+    fn 비시맨틱_ansi_색은_상태_토큰으로_쓰지_않는다() {
+        // lupine 처럼 red=마젠타, orange/yellow=파랑, green=보라인 테마에서는
+        // 위험·경고·성공 색이 의미를 잃으므로 공식 Gemini 폴백 색으로 대체해야 한다.
+        let lupine = r##"
+mode = "light"
+accent = "#3264eb"
+background = "#fafafa"
+foreground = "#212121"
+red = "#c900c4"
+yellow = "#026fde"
+orange = "#026fde"
+green = "#4a2fd0"
+"##;
+        let theme = AppTheme::from_omarchy_toml(lupine, "lupine", "g".into()).unwrap();
+        assert_eq!(theme.danger, hex(0xd93025));
+        assert_eq!(theme.warning, hex(0xe37400));
+        assert_eq!(theme.success, hex(0x188038));
+
+        // 의미가 살아 있는 테마 색은 그대로 존중한다(Catppuccin·Nord·Tokyo Night·Rosé Pine).
+        for (red, orange, green) in [
+            (0xf38ba8, 0xfab387, 0xa6e3a1),
+            (0xbf616a, 0xd08770, 0xa3be8c),
+            (0xf7768e, 0xff9e64, 0x9ece6a),
+            (0xeb6f92, 0xf6c177, 0x9ccfd8),
+        ] {
+            let toml = format!(
+                "mode = \"dark\"\nbackground = \"#1e1e2e\"\nred = \"#{red:06x}\"\norange = \"#{orange:06x}\"\ngreen = \"#{green:06x}\"\n"
+            );
+            let theme = AppTheme::from_omarchy_toml(&toml, "t", "g".into()).unwrap();
+            assert_eq!(theme.danger, hex(red), "red #{red:06x}");
+            assert_eq!(theme.warning, hex(orange), "orange #{orange:06x}");
+            if green == 0x9ccfd8 {
+                // Rosé Pine 의 foam 은 청록이라 성공색으로 쓰지 않는다.
+                assert_eq!(theme.success, hex(0x81c995));
+            } else {
+                assert_eq!(theme.success, hex(green), "green #{green:06x}");
+            }
+        }
     }
 
     #[test]
