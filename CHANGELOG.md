@@ -6,6 +6,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ## [Unreleased]
 
+<!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
+
+## [v0.4.6] - 2026-12-11
+
 ### Fixes
 
 - **Unified Full-Bleed Gemini App & Tray Icon**: Replaced the small white-card app icon with a unified, `QtSvg`-compatible full-bleed transparent 4-color gradient Gemini sparkle (directly filling the sparkle paths without `<clipPath>`) for the desktop launcher, and switched the SNI system tray item to use multi-resolution live ARGB32 `IconPixmap` (24/32/48/64px) instead of cached theme icon names for crisp, consistent visibility on both light and dark panels.
