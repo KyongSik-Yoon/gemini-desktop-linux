@@ -6,6 +6,11 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ## [Unreleased]
 
+### Fixes
+
+- **Unified Full-Bleed Gemini App & Tray Icon**: Replaced the small white-card app icon with a unified, `QtSvg`-compatible full-bleed transparent 4-color gradient Gemini sparkle (directly filling the sparkle paths without `<clipPath>`) for the desktop launcher, and switched the SNI system tray item to use multi-resolution live ARGB32 `IconPixmap` (24/32/48/64px) instead of cached theme icon names for crisp, consistent visibility on both light and dark panels.
+- **Resilient Conversation Loading & Clean Error Banners**: Automatically retry transient backend gRPC timeouts (`DEADLINE_EXCEEDED`, `UNAVAILABLE`, and internal dependency RPC timeouts) once on idempotent read RPCs. Decode and summarize verbose percent-encoded gRPC Java stack traces in `gemini-remote`, extract `error` messages from JSON HTTP errors in `gemini-ui`, and wrap/clamp error banner text so the Dismiss button never gets pushed off-screen.
+
 ## [v0.4.5] - 2026-12-10
 
 ### Highlights

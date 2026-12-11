@@ -9,10 +9,12 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -138,6 +140,7 @@ type Client struct {
 	forcedReconnectDelay    time.Duration
 	shortStreamThreshold    time.Duration
 	proactiveRetryBaseDelay time.Duration
+	unaryRetryDelay         time.Duration
 
 	userStatusCache  ttlCallCache[*proto.UserStatusResult]
 	userProfileCache ttlCallCache[*UserProfile]
@@ -315,8 +318,171 @@ func ReadGRPCFrame(r io.Reader) ([]byte, error) {
 	return buf, nil
 }
 
+type grpcStatusError struct {
+	prefix  string
+	status  string
+	message string
+	rawMsg  string
+}
+
+func (e *grpcStatusError) Error() string {
+	prefix := e.prefix
+	if prefix == "" {
+		prefix = "gRPC 오류"
+	}
+	if e.message == "" {
+		return fmt.Sprintf("%s (status=%s)", prefix, e.status)
+	}
+	return fmt.Sprintf("%s (status=%s, msg=%s)", prefix, e.status, e.message)
+}
+
+func (e *grpcStatusError) isTransient() bool {
+	switch e.status {
+	case "4", "14": // DEADLINE_EXCEEDED, UNAVAILABLE
+		return true
+	case "13": // INTERNAL: 백엔드 내부 의존 RPC 타임아웃/일시 장애
+		lower := strings.ToLower(e.rawMsg)
+		return strings.Contains(lower, "deadline_exceeded") ||
+			strings.Contains(lower, "dependency rpc failed") ||
+			strings.Contains(lower, "temporarily unavailable") ||
+			strings.Contains(lower, "unavailable")
+	default:
+		return false
+	}
+}
+
+func newGRPCStatusError(prefix, grpcStatus, grpcMsg string) *grpcStatusError {
+	decoded := grpcMsg
+	if unescaped, err := url.PathUnescape(grpcMsg); err == nil {
+		decoded = unescaped
+	}
+	if os.Getenv("GEMINI_DEBUG_WIRE") == "1" && decoded != "" {
+		fmt.Fprintf(os.Stderr, "[robin-wire] raw grpc-message (status=%s): %s\n", grpcStatus, decoded)
+	}
+	return &grpcStatusError{
+		prefix:  prefix,
+		status:  grpcStatus,
+		message: sanitizeGRPCMessage(decoded),
+		rawMsg:  decoded,
+	}
+}
+
+func isTransientGRPCError(err error) bool {
+	var gerr *grpcStatusError
+	return errors.As(err, &gerr) && gerr.isTransient()
+}
+
+func isIdempotentReadRPC(rpcPath string) bool {
+	switch rpcPath {
+	case PathListConversations,
+		PathListConversationTurns,
+		PathSearchConversations,
+		PathListBots,
+		PathGetUserStatus,
+		PathListDevices,
+		PathListGeminiNotebooks,
+		PathListRemySchedules,
+		PathListRecommendedSchedules,
+		PathListGeminiAppArtifacts,
+		PathGetUsageInfo,
+		PathListSkills,
+		PathCheckGeminiQuota,
+		PathListImports:
+		return true
+	default:
+		return false
+	}
+}
+
+// sanitizeGRPCMessage는 percent-decoding된 gRPC 오류 문자열에서 Java 스택 트레이스와
+// 내부 RPC 채널 디버그 덤프를 걷어내고 사용자/로그가 읽기 쉬운 한 줄 요약으로 정리한다.
+func sanitizeGRPCMessage(decoded string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(decoded, "\r\n", "\n"))
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "\n") {
+		lines := strings.Split(s, "\n")
+		var headline, cause string
+		for _, rawLine := range lines {
+			line := strings.TrimSpace(rawLine)
+			if line == "" {
+				continue
+			}
+			if headline == "" {
+				headline = trimRPCDebugDetails(simplifyJavaExceptionLine(line))
+				continue
+			}
+			if strings.HasPrefix(line, "Caused by:") {
+				c := strings.TrimSpace(strings.TrimPrefix(line, "Caused by:"))
+				c = trimRPCDebugDetails(simplifyJavaExceptionLine(c))
+				if c != "" {
+					cause = c
+				}
+			}
+		}
+		if headline != "" {
+			if cause != "" && !strings.Contains(headline, cause) {
+				s = headline + ": " + cause
+			} else {
+				s = headline
+			}
+		}
+	} else {
+		s = trimRPCDebugDetails(simplifyJavaExceptionLine(s))
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	const maxRunes = 220
+	if len(runes) > maxRunes {
+		s = strings.TrimSpace(string(runes[:maxRunes])) + "…"
+	}
+	return s
+}
+
+func simplifyJavaExceptionLine(line string) string {
+	idx := strings.Index(line, ":")
+	if idx <= 0 {
+		return line
+	}
+	head := strings.TrimSpace(line[:idx])
+	rest := strings.TrimSpace(line[idx+1:])
+	if rest == "" {
+		return line
+	}
+	// com.google.assistant.boq...BardStatusException: Dependency RPC failed -> Dependency RPC failed
+	if !strings.ContainsAny(head, " \t") && strings.Count(head, ".") >= 2 {
+		return rest
+	}
+	return line
+}
+
+func trimRPCDebugDetails(s string) string {
+	if !strings.Contains(s, ";") {
+		return s
+	}
+	parts := strings.Split(s, ";")
+	kept := make([]string, 0, len(parts))
+	for _, rawPart := range parts {
+		part := strings.TrimSpace(rawPart)
+		if part == "" {
+			continue
+		}
+		// Google RpcNetChannel 내부 진단 필드(Channel_..., StartTimeMs=..., ReqID=..., Server=...)부터는 제외한다.
+		if strings.HasPrefix(part, "Channel_") || strings.Contains(part, "=") || strings.Contains(part, "{") {
+			break
+		}
+		kept = append(kept, part)
+	}
+	if len(kept) == 0 {
+		return strings.TrimSpace(parts[0])
+	}
+	return strings.Join(kept, "; ")
+}
+
 // invokeUnary는 HTTP/2 gRPC Unary 호출을 수행하고 gRPC 미지원 응답 시 OnePlatform HTTP/Protobuf(/$rpc/...)로 폴백한다.
 // 서버가 401 또는 gRPC UNAUTHENTICATED(16)를 반환하면 OAuth 토큰을 강제 갱신해 1회 재시도한다.
+// 멱등 읽기 RPC에서 일시적 백엔드 오류(DEADLINE_EXCEEDED/UNAVAILABLE/의존 RPC 타임아웃)가 발생하면 짧은 백오프 후 1회 재시도한다.
 func (c *Client) invokeUnary(ctx context.Context, rpcPath string, reqPayload []byte) ([]byte, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -330,7 +496,42 @@ func (c *Client) invokeUnary(ctx context.Context, rpcPath string, reqPayload []b
 	body, unauth, err := c.invokeUnaryOnce(ctx, rpcPath, reqPayload, token)
 	if err != nil && unauth {
 		if refreshed, rerr := c.authMgr.ForceRefresh(ctx); rerr == nil && refreshed != "" {
-			body, _, err = c.invokeUnaryOnce(ctx, rpcPath, reqPayload, refreshed)
+			token = refreshed
+			body, _, err = c.invokeUnaryOnce(ctx, rpcPath, reqPayload, token)
+		}
+	}
+	if err != nil && isTransientGRPCError(err) && isIdempotentReadRPC(rpcPath) {
+		delay := c.unaryRetryDelay
+		if delay == 0 {
+			delay = 300 * time.Millisecond
+		} else if delay < 0 {
+			delay = 0
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, err
+			}
+		} else if ctx.Err() != nil {
+			return nil, err
+		}
+		if retryBody, retryUnauth, retryErr := c.invokeUnaryOnce(ctx, rpcPath, reqPayload, token); retryErr == nil {
+			return retryBody, nil
+		} else if retryUnauth {
+			if refreshed, rerr := c.authMgr.ForceRefresh(ctx); rerr == nil && refreshed != "" {
+				if retryBody2, _, retryErr2 := c.invokeUnaryOnce(ctx, rpcPath, reqPayload, refreshed); retryErr2 == nil {
+					return retryBody2, nil
+				} else {
+					err = retryErr2
+				}
+			} else {
+				err = retryErr
+			}
+		} else {
+			err = retryErr
 		}
 	}
 	return body, err
@@ -393,7 +594,7 @@ func (c *Client) invokeUnaryOnce(ctx context.Context, rpcPath string, reqPayload
 			return msg, false, nil
 		}
 		if grpcStatus != "" && grpcStatus != "0" {
-			return nil, grpcStatus == "16", fmt.Errorf("gRPC 오류 (status=%s, msg=%s)", grpcStatus, grpcMsg)
+			return nil, grpcStatus == "16", newGRPCStatusError("gRPC 오류", grpcStatus, grpcMsg)
 		}
 		return nil, false, fmt.Errorf("gRPC 응답 프레임 읽기 실패 (%s): %w", rpcPath, rerr)
 	}

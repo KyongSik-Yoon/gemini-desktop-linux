@@ -1066,14 +1066,31 @@ async fn read_body_bytes(
     }
 }
 
+fn format_http_error(status: u16, body: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str())
+    {
+        let trimmed = err.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {trimmed}")
+    }
+}
+
 async fn request_bytes(method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, String> {
     tokio::time::timeout(IPC_REQUEST_TIMEOUT, async {
         let (status, chunked, content_len, mut reader) =
             send_http_request(method, path, body).await?;
         let bytes = read_body_bytes(chunked, content_len, &mut reader).await?;
         if status >= 400 {
-            let text = String::from_utf8_lossy(&bytes);
-            return Err(format!("HTTP {status}: {text}"));
+            return Err(format_http_error(status, &bytes));
         }
         Ok(bytes)
     })
@@ -1696,10 +1713,7 @@ pub fn stream_chat(req: ChatStreamRequest) -> impl Stream<Item = StreamEvent> {
             let mut rest = Vec::new();
             let _ = reader.take(64 * 1024).read_to_end(&mut rest).await;
             let _ = tx
-                .send(StreamEvent::Error(format!(
-                    "HTTP {status}: {}",
-                    String::from_utf8_lossy(&rest)
-                )))
+                .send(StreamEvent::Error(format_http_error(status, &rest)))
                 .await;
             return;
         }
@@ -2064,5 +2078,21 @@ mod tests {
                 "예상과 다른 이벤트: {ev:?}"
             );
         });
+    }
+
+    #[test]
+    fn http_오류_json_본문에서_error_필드만_추출() {
+        assert_eq!(
+            format_http_error(
+                502,
+                r#"{"error":"gRPC 오류 (status=13, msg=Dependency RPC failed)"}"#.as_bytes(),
+            ),
+            "gRPC 오류 (status=13, msg=Dependency RPC failed)"
+        );
+        assert_eq!(
+            format_http_error(502, b"Bad Gateway"),
+            "HTTP 502: Bad Gateway"
+        );
+        assert_eq!(format_http_error(503, b"   "), "HTTP 503");
     }
 }

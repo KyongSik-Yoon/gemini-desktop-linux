@@ -18,6 +18,39 @@ use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Fill, Length, Padding, Shadow,
     Vector, keyboard,
 };
+use std::borrow::Cow;
+
+const MAX_ERROR_BANNER_CHARS: usize = 240;
+
+pub(crate) fn format_error_banner_text(err: &str) -> Cow<'_, str> {
+    let needs_normalize = err.contains(['\n', '\r', '\t']);
+    if !needs_normalize && err.chars().count() <= MAX_ERROR_BANNER_CHARS {
+        return Cow::Borrowed(err);
+    }
+    let mut out = String::with_capacity(err.len().min(MAX_ERROR_BANNER_CHARS + 4));
+    let mut count = 0usize;
+    let mut prev_space = true;
+    let mut truncated = false;
+    for ch in err.chars() {
+        let normalized = if ch.is_whitespace() { ' ' } else { ch };
+        if normalized == ' ' && prev_space {
+            continue;
+        }
+        if count >= MAX_ERROR_BANNER_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+        prev_space = normalized == ' ';
+    }
+    let trimmed = out.trim_end();
+    if truncated {
+        Cow::Owned(format!("{trimmed}…"))
+    } else {
+        Cow::Owned(trimmed.to_string())
+    }
+}
 
 impl App {
     pub(crate) fn view_main(&self) -> Element<'_, Message> {
@@ -212,18 +245,23 @@ impl App {
 
         if let Some(err) = &self.error_banner {
             let err_bg = Color::from_rgba(danger.r, danger.g, danger.b, 0.12);
+            let display_err = format_error_banner_text(err);
             top_banners = top_banners.push(
                 container(
                     row![
-                        text(err).size(12.5).color(danger),
-                        space::horizontal(),
+                        text(display_err)
+                            .size(12.5)
+                            .color(danger)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                         button(text(t(loc, "닫기")).size(12))
                             .on_press(Message::DismissError)
                             .padding([4, 10])
                             .style(move |_, status| ghost_btn_style(status, bg_hover, danger, 8.0)),
                     ]
                     .align_y(Alignment::Center)
-                    .spacing(12),
+                    .spacing(12)
+                    .width(Fill),
                 )
                 .padding([8, 18])
                 .width(Fill)

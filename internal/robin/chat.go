@@ -543,7 +543,7 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 					grpcMsg = resp.Header.Get("Grpc-Message")
 				}
 				if grpcStatus != "" && grpcStatus != "0" {
-					return receivedAny, fmt.Errorf("ProcessQuery gRPC 오류 (status=%s, msg=%s)", grpcStatus, grpcMsg)
+					return receivedAny, newGRPCStatusError("ProcessQuery gRPC 오류", grpcStatus, grpcMsg)
 				}
 				if !receivedAny && grpcStatus == "" {
 					return false, fmt.Errorf("ProcessQuery 응답 프레임 없이 스트림 조기 종료: %w", io.ErrUnexpectedEOF)

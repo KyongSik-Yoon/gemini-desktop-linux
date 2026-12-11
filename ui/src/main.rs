@@ -3072,6 +3072,18 @@ impl App {
                 self.conversations_next_page_token =
                     (!res.next_page_token.is_empty()).then_some(res.next_page_token);
                 self.loading_more_conversations = false;
+                if let Some(banner) = &self.error_banner {
+                    let conv_prefix = pick(
+                        self.locale,
+                        "대화 목록 조회 실패:",
+                        "Failed to load conversations:",
+                        "会話一覧の取得に失敗:",
+                        "加载对话列表失败:",
+                    );
+                    if banner.starts_with(conv_prefix) {
+                        self.error_banner = None;
+                    }
+                }
                 Task::none()
             }
             Message::ConversationsLoaded(Err(e)) => {
@@ -7852,5 +7864,41 @@ mod url_safety_tests {
         ));
         assert!(!app.is_streaming);
         assert!(!app.chat_scrolled_up);
+    }
+
+    #[test]
+    fn 긴_에러_배너_정규화_및_대화목록_재조회_성공시_배너_해제() {
+        use super::ListConversationsResponse;
+        use std::borrow::Cow;
+
+        let short = "대화 목록 조회 실패: 일시적 오류";
+        assert!(matches!(
+            crate::chat_view::format_error_banner_text(short),
+            Cow::Borrowed(s) if s == short
+        ));
+
+        let long_raw = format!("line1\n\tline2 {}", "x".repeat(300));
+        let formatted = crate::chat_view::format_error_banner_text(&long_raw);
+        assert!(!formatted.contains('\n'));
+        assert!(formatted.ends_with('…'));
+        assert!(formatted.chars().count() <= 241);
+
+        let (mut app, _) = App::new(true);
+        let _ = app.update(Message::ConversationsLoaded(Err("일시적 타임아웃".into())));
+        assert!(app.error_banner.is_some());
+
+        let _ = app.update(Message::ConversationsLoaded(Ok(ListConversationsResponse {
+            conversations: vec![],
+            next_page_token: String::new(),
+        })));
+        assert!(app.error_banner.is_none());
+
+        // 다른 종류의 에러 배너는 대화 목록 성공으로 덮어 지우지 않는다.
+        app.error_banner = Some("스트리밍 오류: 연결 끊김".into());
+        let _ = app.update(Message::ConversationsLoaded(Ok(ListConversationsResponse {
+            conversations: vec![],
+            next_page_token: String::new(),
+        })));
+        assert_eq!(app.error_banner.as_deref(), Some("스트리밍 오류: 연결 끊김"));
     }
 }

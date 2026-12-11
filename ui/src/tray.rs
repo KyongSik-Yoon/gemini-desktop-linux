@@ -302,9 +302,11 @@ impl StatusNotifierItem {
         0
     }
 
+    /// 빈 문자열을 반환해 SNI 호스트가 오래된 테마 아이콘 캐시 대신
+    /// 앱이 직접 제공하는 `icon_pixmap`을 항상 사용하도록 보장한다.
     #[zbus(property)]
     async fn icon_name(&self) -> &'static str {
-        "gemini-ui"
+        ""
     }
 
     #[zbus(property)]
@@ -349,7 +351,7 @@ impl StatusNotifierItem {
             .lock()
             .map(|g| g.snapshot.tooltip_description())
             .unwrap_or_default();
-        ("gemini-ui".into(), Vec::new(), "Gemini".into(), desc)
+        (String::new(), Vec::new(), "Gemini".into(), desc)
     }
 
     #[zbus(property)]
@@ -711,8 +713,8 @@ fn resolve_icon_theme_path() -> String {
     String::new()
 }
 
-/// SNI 표준(네트워크 바이트 순서 big-endian ARGB32)으로 4색 Gemini 스파클 트레이 아이콘을 생성한다.
-/// 아이콘 테마 캐시가 없거나 개발 실행 시에도 선명하게 표시되는 인메모리 폴백 픽스맵이다.
+/// SNI 표준(네트워크 바이트 순서 big-endian ARGB32)으로 투명 배경 풀블리드 4색 그라데이션 Gemini 스파클을 생성한다.
+/// 아이콘 테마 캐시가 없거나 픽스맵을 우선 사용하는 트레이 호스트에서도 `assets/gemini-ui.svg`와 동일한 디자인으로 표시된다.
 fn render_gemini_tray_icon(size: i32) -> PixmapEntry {
     let w = size.max(16) as usize;
     let h = w;
@@ -720,6 +722,17 @@ fn render_gemini_tray_icon(size: i32) -> PixmapEntry {
     let half = (w as f32) * 0.5;
     // 2x2 슈퍼샘플링으로 가장자리 계단 현상을 억제한다.
     let offsets = [(-0.25f32, -0.25f32), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)];
+    let star_threshold = 0.95f32.powf(0.66);
+
+    let radial_alpha = |u: f32, v: f32, cx: f32, cy: f32, radius: f32, peak: f32| -> f32 {
+        let dist = ((u - cx).hypot(v - cy) / radius).clamp(0.0, 1.0);
+        if dist >= 1.0 {
+            0.0
+        } else {
+            let t = 1.0 - dist;
+            (t * t * (3.0 - 2.0 * t)) * peak
+        }
+    };
 
     for py in 0..h {
         for px in 0..w {
@@ -731,23 +744,33 @@ fn render_gemini_tray_icon(size: i32) -> PixmapEntry {
             for (ox, oy) in offsets {
                 let nx = ((px as f32 + 0.5 + ox) - half) / half;
                 let ny = ((py as f32 + 0.5 + oy) - half) / half;
-                // 4각 아스트로이드(|x|^0.62 + |y|^0.62 <= 0.88^0.62)로 Gemini 스파클 실루엣 구성
-                let d = nx.abs().powf(0.62) + ny.abs().powf(0.62);
-                let threshold = 0.88f32.powf(0.62);
-                if d <= threshold {
-                    let edge = ((threshold - d) * 14.0).clamp(0.0, 1.0);
-                    // 대각선(y = x, y = -x) 기준 4개 꽃잎 색상 (상: 빨강, 우: 파랑, 하: 초록, 좌: 노랑)
-                    let (r, g, b) = if ny < -nx.abs() * 0.92 {
-                        (234.0, 67.0, 53.0) // #EA4335 (Top)
-                    } else if nx > ny.abs() * 0.92 {
-                        (49.0, 134.0, 255.0) // #3186FF (Right)
-                    } else if ny > nx.abs() * 0.92 {
-                        (0.0, 185.0, 92.0) // #00B95C (Bottom)
-                    } else if nx < -ny.abs() * 0.92 {
-                        (251.0, 188.0, 4.0) // #FBBC04 (Left)
-                    } else {
-                        (66.0, 133.0, 244.0) // #4285F4 (Center blend)
-                    };
+                // 캔버스 95%를 채우는 도톰한 4각 스파클 실루엣
+                let d = nx.abs().powf(0.66) + ny.abs().powf(0.66);
+                if d <= star_threshold {
+                    let edge = ((star_threshold - d) * 16.0).clamp(0.0, 1.0);
+                    let u = (nx + 1.0) * 0.5;
+                    let v = (ny + 1.0) * 0.5;
+
+                    // assets/gemini-ui.svg와 동일한 4색 방사형 그라데이션 블렌딩
+                    let mut r = 59.0f32;
+                    let mut g = 130.0f32;
+                    let mut b = 246.0f32;
+
+                    let ar = radial_alpha(u, v, 0.46, 0.14, 0.54, 0.96);
+                    r += (234.0 - r) * ar;
+                    g += (67.0 - g) * ar;
+                    b += (53.0 - b) * ar;
+
+                    let ag = radial_alpha(u, v, 0.46, 0.88, 0.54, 0.96);
+                    r += (15.0 - r) * ag;
+                    g += (168.0 - g) * ag;
+                    b += (88.0 - b) * ag;
+
+                    let ay = radial_alpha(u, v, 0.12, 0.50, 0.48, 0.98);
+                    r += (249.0 - r) * ay;
+                    g += (171.0 - g) * ay;
+                    b += (0.0 - b) * ay;
+
                     acc_a += edge;
                     acc_r += r * edge;
                     acc_g += g * edge;
@@ -825,7 +848,12 @@ pub fn run_tray_service() -> impl iced::futures::Stream<Item = TrayEvent> {
             let sni = StatusNotifierItem {
                 state: Arc::clone(&shared),
                 action_tx: action_tx.clone(),
-                icon_pixmap: vec![render_gemini_tray_icon(32)],
+                icon_pixmap: vec![
+                    render_gemini_tray_icon(24),
+                    render_gemini_tray_icon(32),
+                    render_gemini_tray_icon(48),
+                    render_gemini_tray_icon(64),
+                ],
                 icon_theme_path,
             };
             let menu = DBusMenu {
@@ -996,7 +1024,7 @@ mod tests {
         // 중앙 픽셀(16, 16)은 스파클 내부이므로 불투명해야 한다.
         let center_idx = (16 * 32 + 16) * 4;
         assert!(bytes[center_idx] > 200, "center alpha={}", bytes[center_idx]);
-        // 모서리 픽셀(0, 0)은 스파클 외부이므로 투명해야 한다.
+        // 모서리 픽셀(0, 0)은 투명 배경이어야 한다.
         assert_eq!(bytes[0], 0);
     }
 

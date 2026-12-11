@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -319,5 +320,93 @@ func TestStreamQueryCanceledContextBlocksEmptyAttachments(t *testing.T) {
 	}
 	if processQueryCalled.Load() {
 		t.Fatal("취소된 컨텍스트에서 빈 첨부로 ProcessQuery가 호출되었습니다")
+	}
+}
+
+func TestSanitizeGRPCMessageRemovesStackTraceAndChannelDump(t *testing.T) {
+	raw := "com.google.assistant.boq.bard.application.utils.BardStatusException: Dependency RPC failed%0A%09at com.google.assistant.boq.bard.application.utils.rpcerrorpropagation.BasExceptionHandler.handlerRpcException(BasExceptionHandler.kt:196)%0A%09at java.base/java.lang.Thread.run(Unknown Source)%0ACaused by: com.google.net.rpc3.client.RpcClientException: DEADLINE_EXCEEDED;footprints/Footprints.StSearch;Deadline (9.9997069s) expired in RpcNetChannel; Channel_58296{reachable=true, Server=[2002:a17::1]:9801}%0A%09at com.google.net.rpc3.kotlin.stub.CoroutineRpcStub.unaryFunctionConverter(CoroutineRpcStub.kt:74)"
+	gerr := newGRPCStatusError("gRPC 오류", "13", raw)
+	got := gerr.Error()
+	if !strings.Contains(got, "Dependency RPC failed: DEADLINE_EXCEEDED; footprints/Footprints.StSearch; Deadline (9.9997069s) expired in RpcNetChannel") {
+		t.Fatalf("핵심 원인 요약 누락: %s", got)
+	}
+	for _, forbidden := range []string{"%0A", "BasExceptionHandler", "Channel_58296", "2002:a17"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("불필요한 내부 스택/디버그 정보(%s)가 남았습니다: %s", forbidden, got)
+		}
+	}
+	if !gerr.isTransient() {
+		t.Fatal("status=13 + DEADLINE_EXCEEDED 오류는 일시적 오류로 판정돼야 합니다")
+	}
+}
+
+func TestInvokeUnaryRetriesTransientReadRPCOnce(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-1", Locale: "ko-KR"}
+	authMgr := newTestAuthManager(t)
+
+	// 1) 멱등 읽기 RPC는 일시적 status=13(DEADLINE_EXCEEDED) 발생 시 1회 재시도해 복구한다.
+	var readCalls atomic.Int32
+	readCli := &Client{
+		cfg:             cfg,
+		authMgr:         authMgr,
+		unaryRetryDelay: -1,
+		h2Client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if readCalls.Add(1) == 1 {
+					hdr := make(http.Header)
+					hdr.Set("Content-Type", "application/grpc")
+					hdr.Set("Grpc-Status", "13")
+					hdr.Set("Grpc-Message", "Dependency RPC failed%0ACaused by: com.google.net.rpc3.client.RpcClientException: DEADLINE_EXCEEDED;footprints/Footprints.StSearch")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     hdr,
+						Body:       io.NopCloser(bytes.NewReader(nil)),
+					}, nil
+				}
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/grpc")
+				hdr.Set("Grpc-Status", "0")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(bytes.NewReader(FrameGRPC([]byte("ok")))),
+				}, nil
+			}),
+		},
+	}
+	got, err := readCli.invokeUnary(context.Background(), PathListConversations, []byte{1})
+	if err != nil {
+		t.Fatalf("읽기 RPC 1회 재시도 복구 실패: %v", err)
+	}
+	if string(got) != "ok" || readCalls.Load() != 2 {
+		t.Fatalf("재시도 결과 불일치: got=%q calls=%d", string(got), readCalls.Load())
+	}
+
+	// 2) 비멱등 쓰기 RPC는 일시적 오류가 나도 중복 재시도하지 않는다.
+	var writeCalls atomic.Int32
+	writeCli := &Client{
+		cfg:             cfg,
+		authMgr:         authMgr,
+		unaryRetryDelay: -1,
+		h2Client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				writeCalls.Add(1)
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/grpc")
+				hdr.Set("Grpc-Status", "14")
+				hdr.Set("Grpc-Message", "UNAVAILABLE")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(bytes.NewReader(nil)),
+				}, nil
+			}),
+		},
+	}
+	if _, err := writeCli.invokeUnary(context.Background(), PathDeleteConversation, []byte{1}); err == nil {
+		t.Fatal("쓰기 RPC 오류 시 에러를 반환해야 합니다")
+	}
+	if writeCalls.Load() != 1 {
+		t.Fatalf("쓰기 RPC는 재시도하지 않아야 합니다: calls=%d", writeCalls.Load())
 	}
 }
