@@ -250,7 +250,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	// 주기적 Presence 보고 및 재등록 루프
 	go func() {
 		presenceTicker := time.NewTicker(2 * time.Minute)
-		registerTicker := time.NewTicker(30 * time.Minute)
+		registerTicker := time.NewTicker(5 * time.Minute)
 		defer presenceTicker.Stop()
 		defer registerTicker.Stop()
 
