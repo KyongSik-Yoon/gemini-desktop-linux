@@ -210,6 +210,44 @@ func TestVegaTasksAndRunsCodec(t *testing.T) {
 	}
 }
 
+// TestVegaRunRetryCodec는 1.159 추가분(can_retry #106, VEGA_RUN_CONTROL_RETRY=2)의 와이어 위치를 고정한다.
+func TestVegaRunRetryCodec(t *testing.T) {
+	runB := NewBuilder()
+	runB.AppendString(1, "run_f")
+	runB.AppendInt32(6, VegaRunStateFailed)
+	runB.AppendBool(106, true)
+	respB := NewBuilder()
+	respB.AppendMessage(1, runB.Bytes())
+	res, err := DecodeListVegaTaskRunsResponse(respB.Bytes())
+	if err != nil || len(res.Runs) != 1 {
+		t.Fatalf("DecodeListVegaTaskRunsResponse: res=%+v err=%v", res, err)
+	}
+	if !res.Runs[0].CanRetry || res.Runs[0].StateLabel != "failed" {
+		t.Fatalf("unexpected run: %+v", res.Runs[0])
+	}
+
+	for action, want := range map[string]uint64{"stop_run": 1, "retry_run": 2} {
+		req := EncodeApplyVegaTaskActionRequest(nil, VegaTaskActionParams{RunID: "run_f", Action: action})
+		outer, err := ParseFields(req)
+		if err != nil || len(outer) != 1 || outer[0].Num != 1 {
+			t.Fatalf("%s: unexpected request: %+v err=%v", action, outer, err)
+		}
+		inner, err := ParseFields(outer[0].Bytes)
+		if err != nil {
+			t.Fatalf("%s: ParseFields(action): %v", action, err)
+		}
+		var got uint64
+		for _, f := range inner {
+			if f.Num == 7 && f.WireType == WireVarint {
+				got = f.Varint
+			}
+		}
+		if got != want {
+			t.Fatalf("%s: run_control = %d, want %d", action, got, want)
+		}
+	}
+}
+
 func TestChatQueryParamsAgentDirectMessage(t *testing.T) {
 	metaB := NewBuilder()
 	metaB.AppendString(7, "ko-KR")

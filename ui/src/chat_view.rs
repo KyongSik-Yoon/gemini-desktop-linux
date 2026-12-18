@@ -286,6 +286,7 @@ impl App {
                     "needs_input" => t(loc, "확인 필요"),
                     "completed" => t(loc, "완료"),
                     "stopped" => t(loc, "중지"),
+                    "failed" => t(loc, "실패"),
                     other => other,
                 };
                 let subtitle = if !run.activity_text.is_empty() {
@@ -330,6 +331,18 @@ impl App {
                             })
                             .padding([3, 8])
                             .style(move |_, status| ghost_btn_style(status, bg_hover, danger, 8.0)),
+                    );
+                } else if run.can_retry {
+                    r = r.push(
+                        button(text(t(loc, "다시 시도")).size(11.5).color(accent))
+                            .on_press(Message::ApplyAgentTaskAction {
+                                task_id: run.task_id.clone(),
+                                run_id: run.run_id.clone(),
+                                revision: run.revision,
+                                action: "retry_run".into(),
+                            })
+                            .padding([3, 8])
+                            .style(move |_, status| ghost_btn_style(status, bg_hover, accent, 8.0)),
                     );
                 }
                 runs_col = runs_col.push(r);

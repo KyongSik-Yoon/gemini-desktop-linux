@@ -1637,6 +1637,8 @@ pub struct VegaTaskRun {
     pub steps: Vec<VegaTrajectoryStep>,
     #[serde(default)]
     pub conversation_id: String,
+    #[serde(default)]
+    pub can_retry: bool,
 }
 
 #[allow(dead_code)]
@@ -1733,7 +1735,7 @@ pub async fn list_agent_runs(refresh: bool) -> Result<Vec<VegaTaskRun>, String> 
     Ok(resp.runs)
 }
 
-/// Gemini 1.156 에이전트 태스크/실행에 제어 액션(pause/resume/run_now/delete/stop_run 등)을 적용한다.
+/// Gemini 1.156 에이전트 태스크/실행에 제어 액션(pause/resume/run_now/delete/stop_run/retry_run 등)을 적용한다.
 pub async fn apply_agent_task_action(
     req: VegaTaskActionRequest,
 ) -> Result<VegaTaskActionResponse, String> {

@@ -7,7 +7,7 @@ import "strings"
 //   - GetMonothreadConversation (Monothread 연속 에이전트 대화)
 //   - ListVegaTasks / GetVegaTask (백그라운드 에이전트 태스크)
 //   - ListVegaTaskRuns / GetVegaTaskRun (태스크 실행·진행 단계·입력 대기)
-//   - ApplyVegaTaskAction (일시중지·재개·즉시실행·삭제·중지·조향·응답)
+//   - ApplyVegaTaskAction (일시중지·재개·즉시실행·삭제·중지·재시도·조향·응답)
 // =========================================================================
 
 // MonothreadTopicCluster는 Monothread 연속 대화 내 주제 클러스터 구간 정보다.
@@ -300,6 +300,7 @@ const (
 const (
 	VegaRunControlUnspecified int32 = 0
 	VegaRunControlStop        int32 = 1
+	VegaRunControlRetry       int32 = 2 // 1.159 추가
 )
 
 // VegaTaskStatusLabel은 VegaTask.status 코드를 문자열로 변환한다.
@@ -423,6 +424,7 @@ type VegaTaskRun struct {
 	ConversationID       string               `json:"conversation_id,omitempty"`
 	SourceConversationID string               `json:"source_conversation_id,omitempty"`
 	Source               int32                `json:"source,omitempty"`
+	CanRetry             bool                 `json:"can_retry,omitempty"` // 1.159 추가
 }
 
 // ListVegaTasksResult는 ListVegaTasks 응답 결과다.
@@ -444,7 +446,7 @@ type VegaTaskActionParams struct {
 	TaskID           string `json:"task_id,omitempty"`
 	RunID            string `json:"run_id,omitempty"`
 	ExpectedRevision int64  `json:"expected_revision,omitempty"`
-	// Action: "pause", "resume", "run_now", "delete", "stop_run", "steer_run", "respond_to_input"
+	// Action: "pause", "resume", "run_now", "delete", "stop_run", "retry_run", "steer_run", "respond_to_input"
 	Action           string `json:"action"`
 	SteerMessage     string `json:"steer_message,omitempty"`
 	InputID          string `json:"input_id,omitempty"`
@@ -645,6 +647,8 @@ func EncodeApplyVegaTaskActionRequest(metadata []byte, p VegaTaskActionParams) [
 		act.AppendInt32(6, VegaTaskControlDelete)
 	case "stop", "stop_run":
 		act.AppendInt32(7, VegaRunControlStop)
+	case "retry", "retry_run":
+		act.AppendInt32(7, VegaRunControlRetry)
 	case "respond_to_input", "respond":
 		ans := NewBuilder()
 		if p.InputID != "" {
@@ -889,6 +893,10 @@ func decodeVegaTaskRun(data []byte) (VegaTaskRun, bool) {
 		case 103:
 			if f.WireType == WireVarint {
 				r.Source = int32(f.Varint)
+			}
+		case 106:
+			if f.WireType == WireVarint {
+				r.CanRetry = f.Varint != 0
 			}
 		case 107:
 			if f.WireType == WireBytes {

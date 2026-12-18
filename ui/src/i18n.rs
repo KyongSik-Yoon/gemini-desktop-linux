@@ -1330,6 +1330,7 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "操作智能体任务失败",
         ),
         "중지" => ("Stop", "停止", "停止"),
+        "실패" => ("Failed", "失敗", "失败"),
 
         _ => return None,
     };
