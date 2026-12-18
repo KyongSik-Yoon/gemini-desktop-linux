@@ -63,5 +63,5 @@ jobs:
           claude_args: |
             --model opus
             --effort high
-            --max-turns 40
+            --max-turns 100
             --allowedTools "Bash(./scripts/perf-guard.sh*),Bash(go vet *),Bash(go test *),Bash(go build *),Bash(gofmt *),Bash(cargo test *),Bash(cargo clippy *),Bash(cargo build *),Bash(cargo fmt *),Bash(rg *),Bash(git diff *),Bash(git log *),Bash(git status)"
