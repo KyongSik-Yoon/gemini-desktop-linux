@@ -68,7 +68,7 @@ func (c *Client) GetVegaTaskRun(ctx context.Context, runID string) (*proto.VegaT
 	return proto.DecodeGetVegaTaskRunResponse(respBytes)
 }
 
-// ApplyVegaTaskAction은 에이전트 태스크/실행에 제어 액션(pause/resume/run_now/delete/stop_run/steer_run/respond_to_input)을 적용한다(1.156).
+// ApplyVegaTaskAction은 에이전트 태스크/실행에 제어 액션(pause/resume/run_now/delete/stop_run/retry_run/steer_run/respond_to_input)을 적용한다(1.156).
 func (c *Client) ApplyVegaTaskAction(ctx context.Context, params proto.VegaTaskActionParams) (*proto.VegaTaskActionResult, error) {
 	if strings.TrimSpace(params.ClientActionID) == "" {
 		var buf [8]byte

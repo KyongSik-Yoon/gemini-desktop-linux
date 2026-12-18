@@ -327,6 +327,49 @@ fn 페이지_스냅샷() {
     }
 }
 
+/// 에이전트 작업 패널: 실패한 실행은 서버가 `can_retry`를 준 경우에만 '다시 시도'가 보인다.
+#[test]
+fn 에이전트_작업_패널_스냅샷() {
+    if out_dir().is_none() {
+        return;
+    }
+    for (mode, tag) in MODES {
+        let mut app = sample_app(mode);
+        app.locale = Locale::Ko;
+        sample_chat(&mut app);
+        app.active_conv_is_monothread = true;
+        app.agent_runs_open = true;
+        app.agent_runs = de(json!([
+            {"run_id": "r1", "task_id": "t1", "title": "릴리즈 노트 확인", "state_label": "running",
+             "activity_text": "웹 검색 중"},
+            {"run_id": "r2", "task_id": "t2", "revision": 5, "title": "아침 뉴스 브리핑",
+             "state_label": "failed", "summary": "연결이 끊어졌습니다", "can_retry": true},
+            {"run_id": "r3", "task_id": "t3", "title": "메일 정리", "state_label": "failed"},
+            {"run_id": "r4", "task_id": "t4", "title": "주간 점검", "state_label": "completed"}
+        ]));
+        shoot(&app, &format!("agent-runs-{tag}"));
+
+        let settings = iced_test::core::Settings {
+            default_font: font_regular(),
+            ..iced_test::core::Settings::default()
+        };
+        let mut sim = Simulator::with_size(
+            settings,
+            Size::new(WINDOW.0, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        sim.click("다시 시도").expect("'다시 시도' 버튼 클릭");
+        assert!(
+            sim.into_messages().any(|m| matches!(
+                m,
+                crate::Message::ApplyAgentTaskAction { run_id, revision: 5, action, .. }
+                    if run_id == "r2" && action == "retry_run"
+            )),
+            "ApplyAgentTaskAction(retry_run) 미발생"
+        );
+    }
+}
+
 /// `GEMINI_UI_LIVE_E2E_DIR`이 설정된 경우 실제 데몬 소켓에 연결하고
 /// `iced_test::Simulator`로 각 버튼을 하나하나 클릭해 메시지 방출·상태 전이·렌더링을 검증한다.
 #[test]

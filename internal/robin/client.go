@@ -33,7 +33,7 @@ import (
 const (
 	DefaultHost       = "robinfrontend-pa.googleapis.com"
 	BundleID          = "com.google.GeminiMacOS"
-	AppVersion        = "1.156.8.1774"
+	AppVersion        = "1.159.4.1815"
 	PathRegister      = "/assistant.mobile.robin.notify.GeminiNotifyService/RegisterDevice"
 	PathUnregister    = "/assistant.mobile.robin.notify.GeminiNotifyService/UnregisterDevice"
 	PathListDevices   = "/assistant.mobile.robin.notify.GeminiNotifyService/ListDevices"
