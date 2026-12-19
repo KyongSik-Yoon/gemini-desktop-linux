@@ -1714,7 +1714,7 @@ func (e *Executor) uploadCUAScreenshot(ctx context.Context, imgBytes []byte, mim
 	if err != nil {
 		return nil
 	}
-	blob, err := e.uploader.Upload(ctx, token, fileName, mimeType, imgBytes, scotty.FileSourceRobinAutomation)
+	blob, err := e.uploader.Upload(ctx, token, fileName, mimeType, imgBytes, scotty.FileSourceToolGenerated)
 	if err != nil || blob == nil {
 		return nil
 	}
@@ -1765,10 +1765,10 @@ func (e *Executor) runComputerUse(ctx context.Context, sessionID, name string, a
 	}
 	if permit.Ctx.Err() != nil && ctx.Err() == nil {
 		// 사용자가 끊었다. 반쯤 된 결과 대신 이유를 알린다.
-		if reason := e.computerUse.Interrupted(ctx, sessionID); reason != nil {
+		if reason := e.computerUse.Interrupted(ctx, sessionID); reason != nil && reason != computeruse.ErrHandedBack {
 			return nil, nil, "", reason
 		}
-		return nil, nil, "", computeruse.ErrHandedBack
+		return nil, nil, "", computeruse.ErrCutShort
 	}
 	return out, attachments, uiState, err
 }
