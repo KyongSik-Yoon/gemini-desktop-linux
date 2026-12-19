@@ -152,6 +152,19 @@ impl App {
         ]
         .spacing(2);
 
+        let cu_on = self.computer_use.attached;
+        list = list.push(menu_item(
+            Icon::Cursor,
+            t(loc, "컴퓨터 사용"),
+            cu_on,
+            cu_on.then(|| Icon::Check.view(15.0, accent).into()),
+            Message::ComputerUse(if cu_on {
+                crate::computer_use::Msg::Detach
+            } else {
+                crate::computer_use::Msg::Pick
+            }),
+        ));
+
         if self.composer_mode == ComposerMode::Task {
             let dev_name = self
                 .selected_target_device()
@@ -554,6 +567,7 @@ impl App {
 
         let q_lower = query.to_ascii_lowercase();
         let mut candidates: Vec<(String, String, String)> = vec![
+            crate::computer_use::mention_entry(loc),
             (
                 "Google Drive".into(),
                 t(loc, "드라이브 파일 검색·요약").into(),

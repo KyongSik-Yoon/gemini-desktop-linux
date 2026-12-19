@@ -1332,6 +1332,293 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "중지" => ("Stop", "停止", "停止"),
         "실패" => ("Failed", "失敗", "失败"),
 
+        // 컴퓨터 사용
+        "컴퓨터 사용" => (
+            "Computer use",
+            "コンピュータの使用",
+            "使用电脑",
+        ),
+        "Gemini가 이 컴퓨터를 사용해 작업하게 합니다" => (
+            "Let Gemini work with your computer to complete tasks",
+            "Gemini がこのコンピュータを使ってタスクを行えるようにします",
+            "让 Gemini 使用这台电脑完成任务",
+        ),
+        "도구" => (
+            "Tool",
+            "ツール",
+            "工具",
+        ),
+        "클릭 중…" => (
+            "Clicking…",
+            "クリック中…",
+            "正在点击…",
+        ),
+        "더블클릭 중…" => (
+            "Double-clicking…",
+            "ダブルクリック中…",
+            "正在双击…",
+        ),
+        "마우스 오른쪽 버튼 클릭 중…" => (
+            "Right-clicking…",
+            "右クリック中…",
+            "正在右键点击…",
+        ),
+        "드래그 중…" => (
+            "Dragging…",
+            "ドラッグ中…",
+            "正在拖动…",
+        ),
+        "커서 이동 중…" => (
+            "Moving cursor…",
+            "カーソルを移動中…",
+            "正在移动光标…",
+        ),
+        "스크롤 중…" => (
+            "Scrolling…",
+            "スクロール中…",
+            "正在滚动…",
+        ),
+        "입력 중…" => (
+            "Typing…",
+            "入力中…",
+            "正在输入…",
+        ),
+        "앱 여는 중…" => (
+            "Opening app…",
+            "アプリを開いています…",
+            "正在打开应用…",
+        ),
+        "화면 확인 중…" => (
+            "Looking at the screen…",
+            "画面を確認中…",
+            "正在查看屏幕…",
+        ),
+        "대기 중…" => (
+            "Waiting…",
+            "待機中…",
+            "等待中…",
+        ),
+        "비밀번호를 입력해야 합니다. 직접 입력하려면 '직접 제어'를 누르세요." => (
+            "Password required. Click Take control to enter it yourself.",
+            "パスワードが必要です。「自分で操作」を押して入力してください。",
+            "需要输入密码。请点击“接管控制”自行输入。",
+        ),
+        "인증 번호가 필요합니다. '직접 제어'를 누르고 입력해 주세요." => (
+            "A verification code is required. Click Take control to enter it.",
+            "確認コードが必要です。「自分で操作」を押して入力してください。",
+            "需要验证码。请点击“接管控制”后输入。",
+        ),
+        "사람인지 확인하는 단계입니다. '직접 제어'를 누르고 풀어 주세요." => (
+            "This step checks that you are human. Click Take control to solve it.",
+            "人間かどうかの確認です。「自分で操作」を押して解いてください。",
+            "此步骤需要验证您是真人。请点击“接管控制”后完成。",
+        ),
+        "결제나 동의 단계입니다. '직접 제어'를 누르고 직접 확인해 주세요." => (
+            "This is a payment or legal step. Click Take control to review it yourself.",
+            "支払いまたは同意の手順です。「自分で操作」を押して確認してください。",
+            "这是付款或法律确认步骤。请点击“接管控制”自行确认。",
+        ),
+        "직접 해야 하는 단계입니다. '직접 제어'를 눌러 주세요." => (
+            "You need to do this step yourself. Click Take control.",
+            "この手順はご自身で行う必要があります。「自分で操作」を押してください。",
+            "此步骤需要您亲自完成。请点击“接管控制”。",
+        ),
+        "Gemini는 민감한 작업을 하기 전에 물어보도록 만들어졌지만, 실수할 수 있습니다." => (
+            "Gemini is designed to ask before taking sensitive actions, but it may make mistakes.",
+            "Gemini は慎重を要する操作の前に確認するよう設計されていますが、間違えることがあります。",
+            "Gemini 会在执行敏感操作前询问，但可能会出错。",
+        ),
+        "작업을 하려고 이름, 파일, 위치처럼 민감한 정보를 앱에 입력할 수 있습니다." => (
+            "To complete tasks, Gemini may share sensitive details like your name, files, and location with apps.",
+            "タスクのために、名前・ファイル・場所などの機密情報をアプリに入力することがあります。",
+            "为完成任务，Gemini 可能会向应用提供您的姓名、文件、位置等敏感信息。",
+        ),
+        "작업하는 동안 화면 전체의 사진이 Google에 전송됩니다." => (
+            "While it works, pictures of your whole screen are sent to Google.",
+            "作業中は、画面全体の画像が Google に送信されます。",
+            "工作期间，整个屏幕的截图会发送给 Google。",
+        ),
+        "앱 안에서 파일을 바꾸거나 지운 일은 되돌릴 수 없을 수 있습니다." => (
+            "Actions inside apps, such as file edits or deletions, may not be undoable.",
+            "アプリ内でのファイルの編集や削除は、元に戻せないことがあります。",
+            "应用内的文件修改或删除可能无法撤消。",
+        ),
+        "Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다" => (
+            "Google hasn’t made computer use available to this account yet",
+            "このアカウントでは、コンピュータの使用がまだ提供されていません",
+            "Google 尚未向此账号开放使用电脑功能",
+        ),
+        "먼저 설정에서 이 PC의 원격 제어를 켜 주세요" => (
+            "Turn on remote control for this PC in Settings first",
+            "先に設定でこの PC のリモート制御をオンにしてください",
+            "请先在设置中开启此电脑的远程控制",
+        ),
+        "앱 목록을 불러오지 못했습니다" => (
+            "Couldn’t load the app list",
+            "アプリの一覧を読み込めませんでした",
+            "无法加载应用列表",
+        ),
+        "컴퓨터 사용 변경 실패" => (
+            "Couldn’t update computer use",
+            "コンピュータの使用の変更に失敗",
+            "更改使用电脑设置失败",
+        ),
+        "Gemini가 {app} 앱을 사용하도록 허용할까요?" => (
+            "Let Gemini work with {app}?",
+            "Gemini が {app} を使用することを許可しますか？",
+            "允许 Gemini 使用 {app} 吗？",
+        ),
+        "한 번 허용" => (
+            "Allow once",
+            "1 回だけ許可",
+            "允许一次",
+        ),
+        "이 채팅에 허용" => (
+            "Allow for this chat",
+            "このチャットで許可",
+            "在此对话中允许",
+        ),
+        "항상 허용" => (
+            "Always allow",
+            "常に許可",
+            "始终允许",
+        ),
+        "허용 안함" => (
+            "Don’t allow",
+            "許可しない",
+            "不允许",
+        ),
+        "위험 검토" => (
+            "Review risks",
+            "リスクを確認",
+            "查看风险",
+        ),
+        "묻지 않고 모든 앱 허용…" => (
+            "Allow all apps without asking…",
+            "確認せずにすべてのアプリを許可…",
+            "不再询问，允许所有应用…",
+        ),
+        "태스크 중지" => (
+            "Stop task",
+            "タスクを停止",
+            "停止任务",
+        ),
+        "사용자가 제어 중입니다 · 태스크가 일시중지됨" => (
+            "You are in control · Task paused",
+            "あなたが操作中です · タスクは一時停止中",
+            "您正在控制 · 任务已暂停",
+        ),
+        "Gemini에게 다시 맡기기" => (
+            "Hand back to Gemini",
+            "Gemini に戻す",
+            "交还给 Gemini",
+        ),
+        "직접 제어" => (
+            "Take control",
+            "自分で操作",
+            "接管控制",
+        ),
+        "Gemini가 제어 중입니다" => (
+            "Gemini is in control",
+            "Gemini が操作中です",
+            "Gemini 正在控制",
+        ),
+        "화면이 잠겨 컴퓨터 사용이 중지되었습니다. 잠금을 푼 뒤 다시 시도해 주세요." => (
+            "Computer use was stopped because the screen was locked. Unlock it and try again.",
+            "画面がロックされたため、コンピュータの使用を停止しました。ロックを解除してもう一度お試しください。",
+            "屏幕已锁定，使用电脑功能已停止。请解锁后重试。",
+        ),
+        "켜진 화면이 없어 컴퓨터 사용이 중지되었습니다. 화면을 켠 뒤 다시 시도해 주세요." => (
+            "Computer use was stopped because no display is on. Turn on a display and try again.",
+            "オンの画面がないため、コンピュータの使用を停止しました。画面をオンにしてもう一度お試しください。",
+            "没有已开启的显示器，使用电脑功能已停止。请开启显示器后重试。",
+        ),
+        "컴퓨터 사용을 켤까요?" => (
+            "Enable computer use?",
+            "コンピュータの使用をオンにしますか？",
+            "启用使用电脑功能吗？",
+        ),
+        "켜면 Gemini가 이 컴퓨터의 화면을 보고 마우스와 키보드를 사용하여 작업할 수 있습니다. 앱마다 먼저 물어봅니다. 언제든지 설정에서 끌 수 있습니다." => (
+            "This allows Gemini to view your screen and take actions using your mouse and keyboard. It asks first for each app. You can turn this off anytime in Settings.",
+            "オンにすると、Gemini がこのコンピュータの画面を見て、マウスとキーボードで操作できます。アプリごとに先に確認します。設定でいつでもオフにできます。",
+            "启用后，Gemini 可以查看此电脑的屏幕并使用鼠标和键盘进行操作。每个应用都会先询问。您可以随时在设置中关闭。",
+        ),
+        "사용 설정" => (
+            "Enable",
+            "オンにする",
+            "启用",
+        ),
+        "아니요" => (
+            "No thanks",
+            "いいえ",
+            "不用了",
+        ),
+        "모든 앱을 묻지 않고 허용할까요?" => (
+            "Allow all apps without asking?",
+            "確認せずにすべてのアプリを許可しますか？",
+            "允许所有应用而不再询问吗？",
+        ),
+        "켜면 Gemini가 앱마다 물어보지 않고 바로 사용합니다. 비밀번호 앱, 터미널, 이 앱, 차단한 앱은 켜도 쓰지 못합니다." => (
+            "Gemini will use any app right away without asking. Password apps, terminals, this app, and apps you blocked stay off limits.",
+            "Gemini がアプリごとに確認せず、すぐに使用します。パスワードアプリ、ターミナル、このアプリ、ブロックしたアプリは引き続き使用できません。",
+            "Gemini 将直接使用任何应用而不再询问。密码应用、终端、本应用以及您屏蔽的应用仍无法使用。",
+        ),
+        "거부" => (
+            "Deny",
+            "拒否",
+            "拒绝",
+        ),
+        "Gemini가 이 컴퓨터의 앱을 사용하도록 허용" => (
+            "Let Gemini use applications on this computer",
+            "Gemini がこのコンピュータのアプリを使用することを許可",
+            "允许 Gemini 使用此电脑上的应用",
+        ),
+        "화면을 보고 마우스와 키보드로 작업합니다" => (
+            "It sees the screen and works with the mouse and keyboard",
+            "画面を見て、マウスとキーボードで作業します",
+            "它会查看屏幕并使用鼠标和键盘工作",
+        ),
+        "모든 앱 허용" => (
+            "Allow all apps",
+            "すべてのアプリを許可",
+            "允许所有应用",
+        ),
+        "앱마다 묻지 않고 바로 사용합니다" => (
+            "Uses apps right away without asking for each one",
+            "アプリごとに確認せず、すぐに使用します",
+            "直接使用应用，不再逐个询问",
+        ),
+        "허용된 앱" => (
+            "Allowed apps",
+            "許可したアプリ",
+            "允许的应用",
+        ),
+        "묻지 않고 사용할 수 있는 앱입니다" => (
+            "Gemini can use these apps without asking",
+            "確認なしで使用できるアプリです",
+            "Gemini 无需询问即可使用这些应用",
+        ),
+        "차단된 앱" => (
+            "Blocked apps",
+            "ブロックしたアプリ",
+            "屏蔽的应用",
+        ),
+        "절대 사용할 수 없는 앱입니다" => (
+            "Gemini is never allowed to use these apps",
+            "決して使用できないアプリです",
+            "Gemini 永远不能使用这些应用",
+        ),
+        "앱 추가" => (
+            "Add app",
+            "アプリを追加",
+            "添加应用",
+        ),
+        "앱 이름 검색" => (
+            "Search apps",
+            "アプリ名を検索",
+            "搜索应用",
+        ),
+
         _ => return None,
     };
     Some(entry)

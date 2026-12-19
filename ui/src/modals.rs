@@ -1813,6 +1813,7 @@ impl App {
                 profile_card,
                 usage_card,
                 prefs_card,
+                self.view_computer_use_settings(),
                 skills_card,
                 import_card,
                 dev_col,

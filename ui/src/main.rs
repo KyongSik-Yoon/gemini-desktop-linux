@@ -1,5 +1,6 @@
 mod capture;
 mod chat_view;
+mod computer_use;
 mod filepicker;
 mod glow;
 mod i18n;
@@ -441,6 +442,7 @@ pub(crate) struct App {
     pub(crate) avatar_handle: Option<image::Handle>,
     pub(crate) devices: Vec<RegisteredDevice>,
     pub(crate) remote_status: RemoteStatusSnapshot,
+    pub(crate) computer_use: computer_use::UiState,
     cached_remote_devices: Vec<RegisteredDevice>,
     pub(crate) selected_device_id: Option<String>,
     pub(crate) device_menu_open: bool,
@@ -647,6 +649,7 @@ pub(crate) enum Message {
     DevicesLoaded(Result<DevicesResponse, String>),
     RemoteStatusLoaded(Result<RemoteStatusSnapshot, String>),
     RemoteEventReceived(RemoteEvent),
+    ComputerUse(computer_use::Msg),
     ConversationsLoaded(Result<ListConversationsResponse, String>),
     LoadMoreConversations,
     MoreConversationsLoaded(u64, Result<ListConversationsResponse, String>),
@@ -935,6 +938,7 @@ impl App {
             avatar_handle: None,
             devices: Vec::new(),
             remote_status: RemoteStatusSnapshot::default(),
+            computer_use: computer_use::UiState::default(),
             cached_remote_devices: Vec::new(),
             selected_device_id: None,
             device_menu_open: false,
@@ -1968,6 +1972,9 @@ impl App {
                             }
                         }
                     } else if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                        if self.computer_use.prompt.take().is_some() {
+                            return Task::none();
+                        }
                         if self.debug_info_msg_idx.is_some() {
                             self.debug_info_msg_idx = None;
                             return Task::none();
@@ -2132,6 +2139,7 @@ impl App {
                 self.recover_daemon_if_disconnected(&device_name)
             }
             Message::RemoteStatusLoaded(Err(_)) => Task::none(),
+            Message::ComputerUse(msg) => self.update_computer_use(msg),
             Message::RemoteEventReceived(ev) => match ev {
                 RemoteEvent::Status(snap) => {
                     let device_name = snap.device_name.clone();
@@ -3097,6 +3105,9 @@ impl App {
                 self.composer = text_editor::Content::with_text(&replaced);
                 self.composer_has_text = !replaced.trim().is_empty();
                 self.mention_query = None;
+                if name == computer_use::MENTION && !self.remote_status.computer_use.enabled {
+                    return self.update_computer_use(computer_use::Msg::Pick);
+                }
                 Task::none()
             }
             Message::CloseMentionMenu => {
@@ -4865,6 +4876,9 @@ impl App {
                 if prompt.is_empty() && self.attached_files.is_empty() {
                     return Task::none();
                 }
+                let Some(prompt) = self.prepare_computer_use_prompt(prompt) else {
+                    return Task::none();
+                };
                 self.composer = text_editor::Content::new();
                 self.composer_has_text = false;
                 let files = std::mem::take(&mut self.attached_files);
@@ -5655,6 +5669,9 @@ impl App {
             root_stack = root_stack.push(self.view_filter_popover_overlay());
         } else if self.conv_menu_target.is_some() {
             root_stack = root_stack.push(self.view_conv_menu_popover_overlay());
+        }
+        if let Some(prompt) = self.computer_use.prompt {
+            root_stack = root_stack.push(self.view_computer_use_prompt(prompt));
         }
         root_stack.into()
     }

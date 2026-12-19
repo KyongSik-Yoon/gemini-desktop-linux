@@ -270,6 +270,42 @@ pub struct RemoteStatusSnapshot {
     pub recent_events: Vec<ToolExecEvent>,
     #[serde(default)]
     pub last_sync_unix: i64,
+    #[serde(default)]
+    pub computer_use: Box<ComputerUseState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct ComputerUseApp {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ComputerUseConsent {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub app: ComputerUseApp,
+}
+
+/// 데몬 문지기(`internal/computeruse`)의 상태. 옛 데몬이면 비어 있어 꺼진 것으로 보인다.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ComputerUseState {
+    pub enabled: bool,
+    pub allow_all_apps: bool,
+    pub allowed_apps: Vec<ComputerUseApp>,
+    pub blocked_apps: Vec<ComputerUseApp>,
+    pub eligibility: String,
+    pub active: bool,
+    pub session_id: String,
+    pub control: String,
+    pub request_kind: String,
+    pub pending: Option<ComputerUseConsent>,
+    pub stopped_reason: String,
 }
 
 #[allow(dead_code)]
@@ -1145,6 +1181,32 @@ pub async fn toggle_remote(enabled: bool) -> Result<RemoteStatusSnapshot, String
     let body = serde_json::to_vec(&serde_json::json!({ "enabled": enabled }))
         .map_err(|e| e.to_string())?;
     request_json("POST", "/v1/remote/toggle", Some(&body)).await
+}
+
+pub async fn patch_computer_use(patch: serde_json::Value) -> Result<Box<ComputerUseState>, String> {
+    let body = serde_json::to_vec(&patch).map_err(|e| e.to_string())?;
+    request_json("PATCH", "/v1/computer-use", Some(&body)).await
+}
+
+pub async fn list_computer_use_apps() -> Result<Vec<ComputerUseApp>, String> {
+    #[derive(Deserialize)]
+    struct Apps {
+        apps: Vec<ComputerUseApp>,
+    }
+    let res: Apps = request_json("GET", "/v1/computer-use/apps", None).await?;
+    Ok(res.apps)
+}
+
+pub async fn answer_computer_use(id: String, decision: &'static str) -> Result<Box<ComputerUseState>, String> {
+    let body = serde_json::to_vec(&serde_json::json!({ "id": id, "decision": decision }))
+        .map_err(|e| e.to_string())?;
+    request_json("POST", "/v1/computer-use/consent", Some(&body)).await
+}
+
+pub async fn control_computer_use(action: &'static str) -> Result<Box<ComputerUseState>, String> {
+    let body = serde_json::to_vec(&serde_json::json!({ "action": action }))
+        .map_err(|e| e.to_string())?;
+    request_json("POST", "/v1/computer-use/control", Some(&body)).await
 }
 
 pub async fn register_remote() -> Result<RemoteStatusSnapshot, String> {
