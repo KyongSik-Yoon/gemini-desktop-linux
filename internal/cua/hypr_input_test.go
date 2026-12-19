@@ -118,6 +118,34 @@ func TestHyprlandKeysGoThroughCompositor(t *testing.T) {
 	}
 }
 
+func TestHyprlandTypesShortNumbersAsKeys(t *testing.T) {
+	state := fakeHyprTools(t, "ok")
+	if res := runInput(t, `type_text("1 + 1=")`); res.ExitCode != 0 || strings.Contains(res.Stdout, "paste") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	got := readState(t, state, "keys")
+	want := []string{`mods = "", key = "1"`, `key = "space"`, `mods = "SHIFT", key = "equal"`, `key = "space"`, `mods = "", key = "1"`, `mods = "", key = "equal"`}
+	var lines []string
+	for _, l := range strings.Split(got, "\n") {
+		if strings.HasPrefix(l, "dispatch ") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("누른 키 %d개, 기대 %d개: %q", len(lines), len(want), got)
+	}
+	for i, w := range want {
+		if !strings.Contains(lines[i], w) {
+			t.Errorf("%d번째 키: %q, 기대 %s", i, lines[i], w)
+		}
+	}
+
+	// 글자가 섞이면 붙여 넣고, 확인하라고 알린다.
+	if res := runInput(t, `type_text("a1")`); !strings.Contains(res.Stdout, "paste") {
+		t.Fatalf("붙여 넣기 안내가 없습니다: %q", res.Stdout)
+	}
+}
+
 func TestHyprlandKeyFailuresAreReported(t *testing.T) {
 	fakeHyprTools(t, "error: no such key")
 	if res := runInput(t, `press_key("a")`); res.ExitCode == 0 {

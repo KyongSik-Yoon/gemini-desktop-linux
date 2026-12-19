@@ -15,7 +15,8 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 ### Fixes
 
 - **Screen Tools Find the Desktop After Boot**: When `gemini-remote` started before the compositor (the usual order at boot) or outlived a compositor restart, its GUI control tools had no or stale `WAYLAND_DISPLAY` / `HYPRLAND_INSTANCE_SIGNATURE` values, so screenshots, window lists, and mouse input failed. They now read the current session values from the systemd user manager each time they run.
-- **Correct Keyboard Input on Hyprland with Input Methods**: GUI control typed through `wtype`, whose keys came out wrong (for example `56789` became `1234`) when an input method such as kime was running, and still reported success. On Hyprland, single keys and shortcuts now go through the compositor, text is pasted and your clipboard is put back afterwards, and rejected keys are reported as errors. Typing needs `wl-clipboard`; holding a key down is not supported there.
+- **Correct Keyboard Input on Hyprland with Input Methods**: GUI control typed through `wtype`, whose keys came out wrong (for example `56789` became `1234`) when an input method such as kime was running, and still reported success. On Hyprland, single keys and shortcuts now go through the compositor, text is pasted and your clipboard is put back afterwards, and rejected keys are reported as errors. Short numbers and symbols (such as `12+34` in a calculator) are pressed key by key, since many such fields ignore pasted text. Typing needs `wl-clipboard`; holding a key down is not supported there.
+- **Opening an App No Longer Stalls the Task**: GUI control waited until the opened app was closed before reporting back, so the task stopped there. It now continues right away, and the opened app stays open when the daemon restarts.
 
 ## [v0.5.2] - 2026-12-19
 

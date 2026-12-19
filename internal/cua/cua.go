@@ -834,11 +834,28 @@ def _hypr_paste(text):
                 owner.terminate()
             owner.wait()
 
+# 계산기나 인증 번호 칸은 붙여 넣기를 받지 않는 일이 많다. 숫자와 기호는 입력기의 한글 상태에도
+# 바뀌지 않으므로 짧으면 키로 하나씩 누른다. 글자는 입력기에 따라 달라지므로 붙여 넣는다.
+def _hypr_type_keys(text):
+    if len(text) > 40 or any(not (c.isascii() and c.isprintable()) or c.isalpha() for c in text):
+        return False
+    for n, c in enumerate(text):
+        try:
+            _hypr_shortcut([], "space" if c == " " else c)
+        except RuntimeError:
+            if n == 0:
+                return False  # 이 키보드 배열에 없는 키. 아직 아무것도 누르지 않았으니 붙여 넣는다.
+            raise
+        time.sleep(0.03)
+    return True
+
 def type_text(text):
     if not str(text):
         return
     if _is_hyprland():
-        _hypr_paste(str(text))
+        if not _hypr_type_keys(str(text)):
+            _hypr_paste(str(text))
+            print("The text was sent as a paste. Some apps ignore pasted text, so check the screenshot; if it is missing, use press_key or click instead.")
     elif shutil.which("wtype"):
         _run(["wtype", "--", str(text)])
     elif shutil.which("xdotool"):
@@ -920,6 +937,32 @@ def scroll(dx=0, dy=0, x=None, y=None):
 def wait(seconds=1.0):
     time.sleep(float(seconds))
 
+# 연 앱은 이 스크립트와 데몬보다 오래 산다.
+# - 출력 통로를 물려주면 앱이 꺼질 때까지 도구 실행이 끝나지 않으므로 끊는다.
+# - 데몬 서비스 안에 두면 데몬을 다시 켤 때 앱도 함께 꺼지므로 별도 scope 로 옮긴다.
+_DETACHED = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+def _own_scope(cmd):
+    if shutil.which("systemd-run"):
+        return ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--"] + cmd
+    return cmd
+
+def _spawn(cmd):
+    p = subprocess.Popen(_own_scope(cmd), **_DETACHED)
+    try:
+        failed = p.wait(timeout=0.3) != 0
+    except subprocess.TimeoutExpired:
+        return
+    if failed and shutil.which("systemd-run"):
+        subprocess.Popen(cmd, **_DETACHED)
+
+def _gtk_launch(desktop_id):
+    cmd = ["gtk-launch", "--", desktop_id]
+    if subprocess.run(_own_scope(cmd), **_DETACHED).returncode == 0:
+        return True
+    # 사용자 systemd 가 없는 환경이면 그냥 연다.
+    return bool(shutil.which("systemd-run")) and subprocess.run(cmd, **_DETACHED).returncode == 0
+
 def open_app(name):
     s = str(name).strip()
     if not s:
@@ -927,34 +970,32 @@ def open_app(name):
     if s.lower() == "default_web_browser":
         env_browser = os.environ.get("BROWSER", "").strip()
         if env_browser and shutil.which(env_browser):
-            subprocess.Popen([env_browser], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _spawn([env_browser])
             return
         if shutil.which("xdg-settings"):
             r = _run(["xdg-settings", "get", "default-web-browser"])
             desktop_id = r.stdout.strip()
             if desktop_id and shutil.which("gtk-launch") and " " not in desktop_id and "/" not in desktop_id and not desktop_id.startswith("-"):
-                if _run(["gtk-launch", desktop_id]).returncode == 0:
+                if _gtk_launch(desktop_id):
                     return
         for cand in ("chromium", "google-chrome", "firefox", "brave"):
             if shutil.which(cand):
-                subprocess.Popen([cand], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _spawn([cand])
                 return
         raise RuntimeError("default_web_browser not found")
     if shutil.which(s):
-        subprocess.Popen([s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _spawn([s])
         return
     if shutil.which("gtk-launch") and " " not in s and "/" not in s and not s.startswith("-"):
-        r = _run(["gtk-launch", s])
-        if r.returncode == 0:
+        if _gtk_launch(s):
             return
     raise RuntimeError(f"application not found: {s}")
 
 def launch_desktop(desktop_id):
     if not shutil.which("gtk-launch"):
         raise RuntimeError("gtk-launch not found")
-    r = _run(["gtk-launch", "--", desktop_id])
-    if r.returncode != 0:
-        raise RuntimeError(f"application could not be opened: {r.stderr.strip()}")
+    if not _gtk_launch(desktop_id):
+        raise RuntimeError(f"application could not be opened: {desktop_id}")
 
 def open_application(name):
     return open_app(name)
