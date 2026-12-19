@@ -10,7 +10,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ### Fixes
 
-- **Screen Tools Find the Desktop After Boot**: When `gemini-remote` started before the compositor (the usual order at boot) or outlived a compositor restart, its GUI control tools had no or stale `WAYLAND_DISPLAY` / `HYPRLAND_INSTANCE_SIGNATURE` values, so screenshots, window lists, the clipboard, and mouse and keyboard input failed. They now read the current session values from the systemd user manager each time they run.
+- **Screen Tools Find the Desktop After Boot**: When `gemini-remote` started before the compositor (the usual order at boot) or outlived a compositor restart, its GUI control tools had no or stale `WAYLAND_DISPLAY` / `HYPRLAND_INSTANCE_SIGNATURE` values, so screenshots, window lists, and mouse input failed. They now read the current session values from the systemd user manager each time they run.
 
 ## [v0.5.2] - 2026-12-19
 
