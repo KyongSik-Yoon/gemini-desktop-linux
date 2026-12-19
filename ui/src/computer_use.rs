@@ -1008,4 +1008,14 @@ mod tests {
         assert_eq!(app.computer_use.prompt, Some(Prompt::FastMode));
         assert!(!app.computer_use.busy);
     }
+
+    #[test]
+    fn 띠의_중지는_빠른_모드_답변도_멈춘다() {
+        for (owner, stops) in [("fast-1a2b", true), ("다른_대화", false)] {
+            let mut app = app(json!({"enabled": true, "active": true, "session_id": owner, "control": "gemini"}));
+            app.is_streaming = true;
+            let _ = app.update(Message::ComputerUse(Msg::Control("stop")));
+            assert_eq!(app.is_streaming, !stops, "{owner}");
+        }
+    }
 }
