@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.6.0] - 2026-12-19
+
+
 ### Features
 
 - **Computer Use You Turn On Yourself**: Pick **Computer use** from the `+` menu or type `@Computer Use` to let Gemini work with the apps on this PC. It is off until you enable it, and it asks before using each app: allow once, for this chat, always, or not at all. **Allow all apps** in Settings skips the questions. While Gemini is in control you can take over, hand back, or stop the task, and locking the screen stops it. On Hyprland, password managers, terminals, and this app itself are always off limits; other desktops do not report their windows, so computer use there needs **Allow all apps** and cannot block them. Google must also have made it available to your account; for now that means English only (`locale` set to `en-US` in `~/.config/gemini-remote/config.json`), and the app tells you when that is the reason.
