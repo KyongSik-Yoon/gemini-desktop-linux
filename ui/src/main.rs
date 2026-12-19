@@ -3103,6 +3103,8 @@ impl App {
                 let replaced =
                     replace_mention_token(&current, &name, self.mention_query.as_deref());
                 self.composer = text_editor::Content::with_text(&replaced);
+                // 새로 만든 글은 커서가 맨 앞이라, 이어 쓴 말이 멘션 앞에 붙는다.
+                self.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                 self.composer_has_text = !replaced.trim().is_empty();
                 self.mention_query = None;
                 if name == computer_use::MENTION && !self.remote_status.computer_use.enabled {
@@ -6989,6 +6991,12 @@ mod url_safety_tests {
         let _ = app.update(Message::InsertMention("Coding".into()));
         assert_eq!(app.composer.text().trim_end_matches('\n'), "검토 부탁 @Coding 나머지 문장");
         assert!(app.mention_query.is_none());
+
+        app.composer = text_editor::Content::with_text("@comp");
+        app.mention_query = Some("comp".into());
+        let _ = app.update(Message::InsertMention("Gmail".into()));
+        app.composer.perform(text_editor::Action::Edit(text_editor::Edit::Insert('가')));
+        assert_eq!(app.composer.text().trim_end_matches('\n'), "@Gmail 가", "고른 뒤에는 멘션 뒤에 이어 써야 함");
     }
 
     #[test]
