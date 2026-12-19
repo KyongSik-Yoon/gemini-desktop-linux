@@ -1,0 +1,802 @@
+//! "컴퓨터 사용" 화면: 켜기 확인, 앱 허락 카드, 제어 막대, 설정 카드.
+//!
+//! 실제로 막고 멈추는 일은 데몬의 문지기(`internal/computeruse`)가 한다. 여기서는 보여 주고 답만 전한다.
+
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, stack, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Shadow, Task, Vector};
+
+use crate::i18n::{Locale, t};
+use crate::icons::Icon;
+use crate::ipc::{self, ComputerUseApp, ComputerUseState};
+use crate::theme::{font_medium, font_semibold};
+use crate::{App, ComposerMode, Message, ghost_btn_style};
+
+/// 공식 앱이 질문 글 안에서 알아보는 멘션 이름.
+pub(crate) const MENTION: &str = "Computer Use";
+
+/// 사용자가 답하기 전에는 아무 일도 하지 않는 확인 창.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prompt {
+    /// 컴퓨터 사용 켜기. `send`면 켠 뒤 쓰던 글을 바로 보낸다.
+    Enable { send: bool },
+    /// 앱마다 묻지 않고 모두 허용.
+    AllowAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppList {
+    Allowed,
+    Blocked,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct UiState {
+    /// 입력창에 붙인 "컴퓨터 사용" 칩.
+    pub(crate) attached: bool,
+    pub(crate) prompt: Option<Prompt>,
+    pub(crate) risks_open: bool,
+    pub(crate) picker: Option<AppList>,
+    pub(crate) picker_query: String,
+    pub(crate) apps: Vec<ComputerUseApp>,
+    pub(crate) busy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Msg {
+    /// + 메뉴나 @ 목록에서 고름.
+    Pick,
+    Detach,
+    ConfirmPrompt,
+    ClosePrompt,
+    ToggleEnabled,
+    ToggleAllowAll,
+    ToggleRisks,
+    OpenPicker(AppList),
+    AppsLoaded(Result<Vec<ComputerUseApp>, String>),
+    PickerQuery(String),
+    /// 앱 목록에서의 순서로 가리켜, 그릴 때마다 이름을 복사하지 않는다.
+    AddApp(AppList, usize),
+    RemoveApp(AppList, usize),
+    Answer(&'static str),
+    Control(&'static str),
+    Done { then_send: bool, result: Result<Box<ComputerUseState>, String> },
+}
+
+/// 글 안에 컴퓨터 사용 멘션이 있는지 본다(공식 앱과 같은 이름들).
+pub(crate) fn mentions_computer_use(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    ["@computer use", "@computer control", "@cua_computer_control", "@컴퓨터 사용"]
+        .iter()
+        .any(|m| lower.contains(m))
+}
+
+/// 지금 하는 동작을 짧은 말로 바꾼다.
+fn action_label(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "click" | "click_element" => "클릭 중…",
+        "double_click" | "triple_click" => "더블클릭 중…",
+        "right_click" => "마우스 오른쪽 버튼 클릭 중…",
+        "drag_and_drop" => "드래그 중…",
+        "move" => "커서 이동 중…",
+        "scroll" => "스크롤 중…",
+        "type" | "press_key" | "hotkey" => "입력 중…",
+        "open_app" => "앱 여는 중…",
+        "take_screenshot" | "read_screen" | "read_som" => "화면 확인 중…",
+        "wait" => "대기 중…",
+        _ => return None,
+    })
+}
+
+fn request_text(kind: &str) -> &'static str {
+    match kind {
+        "password_field" | "sign_in" => "비밀번호를 입력해야 합니다. 직접 입력하려면 '직접 제어'를 누르세요.",
+        "two_factor" => "인증 번호가 필요합니다. '직접 제어'를 누르고 입력해 주세요.",
+        "captcha" => "사람인지 확인하는 단계입니다. '직접 제어'를 누르고 풀어 주세요.",
+        "payment_or_legal" => "결제나 동의 단계입니다. '직접 제어'를 누르고 직접 확인해 주세요.",
+        _ => "직접 해야 하는 단계입니다. '직접 제어'를 눌러 주세요.",
+    }
+}
+
+const RISKS: [&str; 4] = [
+    "Gemini는 민감한 작업을 하기 전에 물어보도록 만들어졌지만, 실수할 수 있습니다.",
+    "작업을 하려고 이름, 파일, 위치처럼 민감한 정보를 앱에 입력할 수 있습니다.",
+    "작업하는 동안 화면 전체의 사진이 Google에 전송됩니다.",
+    "앱 안에서 파일을 바꾸거나 지운 일은 되돌릴 수 없을 수 있습니다.",
+];
+
+impl App {
+    fn cu(&self) -> &ComputerUseState {
+        &self.remote_status.computer_use
+    }
+
+    /// 컴퓨터 사용을 붙일 수 없는 이유. 없으면 바로 쓸 수 있다.
+    fn computer_use_blocker(&self) -> Option<&'static str> {
+        if self.cu().eligibility == "no" {
+            Some("Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다")
+        } else if !self.remote_status.remote_enabled {
+            Some("먼저 설정에서 이 PC의 원격 제어를 켜 주세요")
+        } else {
+            None
+        }
+    }
+
+    fn patch_computer_use(&mut self, patch: serde_json::Value, then_send: bool) -> Task<Message> {
+        if self.computer_use.busy {
+            return Task::none();
+        }
+        self.computer_use.busy = true;
+        Task::perform(ipc::patch_computer_use(patch), move |result| {
+            Message::ComputerUse(Msg::Done { then_send, result })
+        })
+    }
+
+    fn attach_computer_use(&mut self) {
+        if let Some(reason) = self.computer_use_blocker() {
+            self.computer_use.attached = false;
+            let msg = t(self.locale, reason).to_string();
+            self.show_toast(msg);
+            return;
+        }
+        self.computer_use.attached = true;
+        self.composer_mode = ComposerMode::Task;
+        if !self.remote_status.device_id.is_empty() {
+            self.selected_device_id = Some(self.remote_status.device_id.clone());
+        }
+    }
+
+    /// 보내기 직전에 부른다. 컴퓨터 사용이 필요한데 준비가 안 됐으면 `None`을 돌려주고 글을 그대로 둔다.
+    pub(crate) fn prepare_computer_use_prompt(&mut self, prompt: String) -> Option<String> {
+        let mentioned = mentions_computer_use(&prompt);
+        if !mentioned && !self.computer_use.attached {
+            return Some(prompt);
+        }
+        if !self.cu().enabled {
+            self.computer_use.prompt = Some(Prompt::Enable { send: true });
+            return None;
+        }
+        self.attach_computer_use();
+        if !self.computer_use.attached {
+            return None;
+        }
+        self.computer_use.attached = false;
+        Some(if mentioned { prompt } else { format!("@{MENTION} {prompt}") })
+    }
+
+    pub(crate) fn update_computer_use(&mut self, msg: Msg) -> Task<Message> {
+        match msg {
+            Msg::Pick => {
+                self.tools_menu_open = false;
+                if self.cu().enabled {
+                    self.attach_computer_use();
+                } else {
+                    self.computer_use.prompt = Some(Prompt::Enable { send: false });
+                }
+            }
+            Msg::Detach => {
+                self.tools_menu_open = false;
+                self.computer_use.attached = false;
+            }
+            Msg::ClosePrompt => self.computer_use.prompt = None,
+            Msg::ConfirmPrompt => {
+                return match self.computer_use.prompt.take() {
+                    Some(Prompt::Enable { send }) => {
+                        // 설정 창에서 켠 것이 아니라면 켠 뒤 바로 쓸 수 있게 붙인다.
+                        self.computer_use.attached = !self.settings_modal_open;
+                        self.patch_computer_use(serde_json::json!({"enabled": true}), send)
+                    }
+                    Some(Prompt::AllowAll) => {
+                        self.patch_computer_use(serde_json::json!({"allow_all_apps": true}), false)
+                    }
+                    None => Task::none(),
+                };
+            }
+            Msg::ToggleEnabled => {
+                if !self.cu().enabled {
+                    self.computer_use.prompt = Some(Prompt::Enable { send: false });
+                    return Task::none();
+                }
+                self.computer_use.attached = false;
+                return self.patch_computer_use(serde_json::json!({"enabled": false}), false);
+            }
+            Msg::ToggleAllowAll => {
+                if !self.cu().allow_all_apps {
+                    self.computer_use.prompt = Some(Prompt::AllowAll);
+                    return Task::none();
+                }
+                return self.patch_computer_use(serde_json::json!({"allow_all_apps": false}), false);
+            }
+            Msg::ToggleRisks => self.computer_use.risks_open = !self.computer_use.risks_open,
+            Msg::OpenPicker(list) => {
+                self.computer_use.picker_query.clear();
+                if self.computer_use.picker == Some(list) {
+                    self.computer_use.picker = None;
+                    return Task::none();
+                }
+                self.computer_use.picker = Some(list);
+                return Task::perform(ipc::list_computer_use_apps(), |r| {
+                    Message::ComputerUse(Msg::AppsLoaded(r))
+                });
+            }
+            Msg::AppsLoaded(Ok(apps)) => self.computer_use.apps = apps,
+            Msg::AppsLoaded(Err(e)) => {
+                self.computer_use.picker = None;
+                self.error_banner = Some(format!("{}: {e}", t(self.locale, "앱 목록을 불러오지 못했습니다")));
+            }
+            Msg::PickerQuery(q) => self.computer_use.picker_query = q,
+            Msg::AddApp(list, idx) => {
+                self.computer_use.picker = None;
+                let Some(app) = self.computer_use.apps.get(idx).cloned() else {
+                    return Task::none();
+                };
+                let mut apps = self.app_list(list).to_vec();
+                apps.push(app);
+                return self.save_app_list(list, &apps);
+            }
+            Msg::RemoveApp(list, idx) => {
+                let mut apps = self.app_list(list).to_vec();
+                if idx < apps.len() {
+                    apps.remove(idx);
+                }
+                return self.save_app_list(list, &apps);
+            }
+            Msg::Answer(decision) => {
+                let Some(pending) = &self.cu().pending else {
+                    return Task::none();
+                };
+                let id = pending.id.clone();
+                self.computer_use.risks_open = false;
+                return Task::perform(ipc::answer_computer_use(id, decision), |result| {
+                    Message::ComputerUse(Msg::Done { then_send: false, result })
+                });
+            }
+            Msg::Control(action) => {
+                let send = Task::perform(ipc::control_computer_use(action), |result| {
+                    Message::ComputerUse(Msg::Done { then_send: false, result })
+                });
+                // 멈춤은 조작뿐 아니라 이 대화의 답변 생성도 함께 멈춘다.
+                let st = self.cu();
+                let owner = st.pending.as_ref().map_or(&st.session_id, |p| &p.session_id);
+                if action == "stop" && self.is_streaming && self.active_conv_id.as_ref() == Some(owner) {
+                    return Task::batch([send, self.update(Message::AbortStream)]);
+                }
+                return send;
+            }
+            Msg::Done { then_send, result } => {
+                self.computer_use.busy = false;
+                match result {
+                    Ok(state) => {
+                        self.remote_status.computer_use = state;
+                        if self.computer_use.attached {
+                            self.attach_computer_use();
+                            if then_send && self.computer_use.attached {
+                                return self.update(Message::SendPrompt);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.computer_use.attached = false;
+                        self.error_banner = Some(format!("{}: {e}", t(self.locale, "컴퓨터 사용 변경 실패")));
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn app_list(&self, list: AppList) -> &[ComputerUseApp] {
+        match list {
+            AppList::Allowed => &self.cu().allowed_apps,
+            AppList::Blocked => &self.cu().blocked_apps,
+        }
+    }
+
+    fn save_app_list(&mut self, list: AppList, apps: &[ComputerUseApp]) -> Task<Message> {
+        let key = match list {
+            AppList::Allowed => "allowed_apps",
+            AppList::Blocked => "blocked_apps",
+        };
+        self.patch_computer_use(serde_json::json!({ key: apps }), false)
+    }
+
+    /// 테두리가 있는 작은 버튼. `primary`면 강조색으로 채운다.
+    fn cu_button<'a>(&self, label: &'a str, primary: bool, msg: Option<Message>) -> Element<'a, Message> {
+        let pal = &self.palette;
+        let (accent, accent_fg, bg, hover, border, fg) =
+            (pal.accent, pal.accent_fg, pal.bg_composer, pal.bg_hover, pal.border_subtle, pal.text_primary);
+        button(text(label).size(12.5).font(font_medium()))
+            .on_press_maybe(msg)
+            .padding([6, 12])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(match (primary, hovered) {
+                        (true, true) => Color { a: 0.88, ..accent },
+                        (true, false) => accent,
+                        (false, true) => hover,
+                        (false, false) => bg,
+                    })),
+                    text_color: if primary { accent_fg } else { fg },
+                    border: Border {
+                        radius: 10.0.into(),
+                        width: if primary { 0.0 } else { 1.0 },
+                        color: border,
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .into()
+    }
+
+    fn cu_risk_list(&self) -> Element<'_, Message> {
+        let pal = &self.palette;
+        let mut col = column![].spacing(5);
+        for line in RISKS {
+            col = col.push(
+                row![
+                    text("•").size(12).color(pal.text_muted),
+                    text(t(self.locale, line))
+                        .size(12)
+                        .color(pal.text_secondary)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(6),
+            );
+        }
+        col.into()
+    }
+
+    /// 화면 위쪽에 붙는 컴퓨터 사용 안내. 앱 허락 > 제어 상태 > 멈춘 이유 순으로 하나만 보인다.
+    pub(crate) fn view_computer_use_bar(&self) -> Option<Element<'_, Message>> {
+        let st = self.cu();
+        let loc = self.locale;
+        let pal = &self.palette;
+        let cu = |m: Msg| Some(Message::ComputerUse(m));
+        let label = |s: String| {
+            text(s)
+                .size(13)
+                .font(font_medium())
+                .color(pal.text_strong)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
+        };
+
+        let (tint, body): (Color, Element<'_, Message>) = if let Some(p) = &st.pending {
+            let question = t(loc, "Gemini가 {app} 앱을 사용하도록 허용할까요?").replace("{app}", &p.app.name);
+            let hover = pal.bg_hover;
+            let link = |label: &'static str, msg: Msg, color: Color| {
+                button(text(t(loc, label)).size(12).color(color))
+                    .on_press(Message::ComputerUse(msg))
+                    .padding([4, 8])
+                    .style(move |_, s| ghost_btn_style(s, hover, color, 8.0))
+            };
+            let mut col = column![
+                row![Icon::Cursor.view(16.0, pal.accent), label(question)]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                row![
+                    self.cu_button(t(loc, "한 번 허용"), true, cu(Msg::Answer("once"))),
+                    self.cu_button(t(loc, "이 채팅에 허용"), false, cu(Msg::Answer("chat"))),
+                    self.cu_button(t(loc, "항상 허용"), false, cu(Msg::Answer("always"))),
+                    self.cu_button(t(loc, "허용 안함"), false, cu(Msg::Answer("deny"))),
+                ]
+                .spacing(8)
+                .wrap(),
+                row![
+                    link("위험 검토", Msg::ToggleRisks, pal.text_secondary),
+                    link("묻지 않고 모든 앱 허용…", Msg::ToggleAllowAll, pal.accent),
+                    space::horizontal(),
+                    link("태스크 중지", Msg::Control("stop"), pal.danger),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(9);
+            if self.computer_use.risks_open {
+                col = col.push(self.cu_risk_list());
+            }
+            (pal.accent, col.into())
+        } else if st.active {
+            let stop = self.cu_button(t(loc, "태스크 중지"), false, cu(Msg::Control("stop")));
+            let (title, main) = match st.control.as_str() {
+                "user" => (
+                    t(loc, "사용자가 제어 중입니다 · 태스크가 일시중지됨").to_string(),
+                    self.cu_button(t(loc, "Gemini에게 다시 맡기기"), true, cu(Msg::Control("hand_back"))),
+                ),
+                "requested" => (
+                    t(loc, request_text(&st.request_kind)).to_string(),
+                    self.cu_button(t(loc, "직접 제어"), true, cu(Msg::Control("take"))),
+                ),
+                _ => (
+                    match action_label(&self.remote_status.current_tool) {
+                        Some(now) => format!("{} · {}", t(loc, "Gemini가 제어 중입니다"), t(loc, now)),
+                        None => t(loc, "Gemini가 제어 중입니다").to_string(),
+                    },
+                    self.cu_button(t(loc, "직접 제어"), true, cu(Msg::Control("take"))),
+                ),
+            };
+            let tint = if st.control == "gemini" { pal.accent } else { pal.warning };
+            let content = row![Icon::Cursor.view(16.0, tint), label(title), main, stop]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            (tint, content.into())
+        } else {
+            let reason = match st.stopped_reason.as_str() {
+                "locked" => "화면이 잠겨 컴퓨터 사용이 중지되었습니다. 잠금을 푼 뒤 다시 시도해 주세요.",
+                "no_display" => "켜진 화면이 없어 컴퓨터 사용이 중지되었습니다. 화면을 켠 뒤 다시 시도해 주세요.",
+                _ => return None,
+            };
+            let content = row![
+                Icon::Cursor.view(16.0, pal.warning),
+                label(t(loc, reason).to_string()),
+                self.cu_button(t(loc, "닫기"), false, cu(Msg::Control("dismiss"))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            (pal.warning, content.into())
+        };
+        Some(
+            container(body)
+                .padding([10, 18])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color { a: 0.10, ..tint })),
+                    ..container::Style::default()
+                })
+                .into(),
+        )
+    }
+
+    /// 켜기·모두 허용 확인 창.
+    pub(crate) fn view_computer_use_prompt(&self, prompt: Prompt) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let (bg, border) = (pal.bg_popover, pal.border_subtle);
+        let (title, body, yes, no) = match prompt {
+            Prompt::Enable { .. } => (
+                "컴퓨터 사용을 켤까요?",
+                "켜면 Gemini가 이 컴퓨터의 화면을 보고 마우스와 키보드를 사용하여 작업할 수 있습니다. 앱마다 먼저 물어봅니다. 언제든지 설정에서 끌 수 있습니다.",
+                "사용 설정",
+                "아니요",
+            ),
+            Prompt::AllowAll => (
+                "모든 앱을 묻지 않고 허용할까요?",
+                "켜면 Gemini가 앱마다 물어보지 않고 바로 사용합니다. 비밀번호 앱, 터미널, 이 앱, 차단한 앱은 켜도 쓰지 못합니다.",
+                "허용",
+                "거부",
+            ),
+        };
+        let mut col = column![
+            row![
+                Icon::Cursor.view(20.0, pal.accent),
+                text(t(loc, title)).size(17).font(font_semibold()).color(pal.text_strong),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
+            text(t(loc, body))
+                .size(13)
+                .color(pal.text_primary)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            self.cu_risk_list(),
+        ]
+        .spacing(13);
+        if matches!(prompt, Prompt::Enable { .. })
+            && let Some(reason) = self.computer_use_blocker()
+        {
+            col = col.push(
+                text(t(loc, reason))
+                    .size(12.5)
+                    .font(font_medium())
+                    .color(pal.warning)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+        col = col.push(
+            row![
+                space::horizontal(),
+                self.cu_button(t(loc, no), false, Some(Message::ComputerUse(Msg::ClosePrompt))),
+                self.cu_button(t(loc, yes), true, Some(Message::ComputerUse(Msg::ConfirmPrompt))),
+            ]
+            .spacing(8),
+        );
+        let backdrop = mouse_area(container(space::horizontal()).width(Fill).height(Fill).style(|_| {
+            container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
+                ..container::Style::default()
+            }
+        }))
+        .on_press(Message::ComputerUse(Msg::ClosePrompt));
+        let card = container(col).width(Length::Fixed(460.0)).padding(20).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { radius: 20.0.into(), width: 1.0, color: border },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
+                offset: Vector::new(0.0, 12.0),
+                blur_radius: 36.0,
+            },
+            ..container::Style::default()
+        });
+        // 카드 안을 눌렀을 때 뒤 배경이 눌려 닫히지 않게 한다.
+        stack![backdrop, container(iced::widget::opaque(card)).center(Fill)]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    /// 설정 창의 "컴퓨터 사용" 카드.
+    pub(crate) fn view_computer_use_settings(&self) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let st = self.cu();
+        let bg_chip = pal.bg_chip;
+        let idle = !self.computer_use.busy;
+        let switch_row = |title: &'static str, desc: &'static str, on: bool, msg: Msg| {
+            row![
+                column![
+                    text(t(loc, title)).size(12.5).font(font_medium()).color(pal.text_primary),
+                    text(t(loc, desc))
+                        .size(11.5)
+                        .color(pal.text_muted)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(3)
+                .width(Fill),
+                self.cu_button(
+                    t(loc, if on { "켜짐" } else { "꺼짐" }),
+                    on,
+                    idle.then_some(Message::ComputerUse(msg)),
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+        };
+        let mut col = column![
+            row![
+                Icon::Cursor.view(16.0, pal.text_strong),
+                text(t(loc, "컴퓨터 사용")).size(14.5).font(font_semibold()).color(pal.text_strong),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            switch_row(
+                "Gemini가 이 컴퓨터의 앱을 사용하도록 허용",
+                "화면을 보고 마우스와 키보드로 작업합니다",
+                st.enabled,
+                Msg::ToggleEnabled,
+            ),
+        ]
+        .spacing(12);
+        if st.eligibility == "no" {
+            col = col.push(
+                text(t(loc, "Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다"))
+                    .size(12)
+                    .color(pal.warning)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+        if st.enabled {
+            col = col.push(switch_row(
+                "모든 앱 허용",
+                "앱마다 묻지 않고 바로 사용합니다",
+                st.allow_all_apps,
+                Msg::ToggleAllowAll,
+            ));
+            if !st.allow_all_apps {
+                col = col.push(self.view_cu_app_list(AppList::Allowed, "허용된 앱", "묻지 않고 사용할 수 있는 앱입니다"));
+            }
+            col = col.push(self.view_cu_app_list(AppList::Blocked, "차단된 앱", "절대 사용할 수 없는 앱입니다"));
+        }
+        container(col)
+            .padding(14)
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg_chip)),
+                border: Border { radius: 14.0.into(), ..Border::default() },
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    fn view_cu_app_list(&self, list: AppList, title: &'static str, desc: &'static str) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let (hover, fg) = (pal.bg_hover, pal.text_primary);
+        let idle = !self.computer_use.busy;
+        let open = self.computer_use.picker == Some(list);
+        let mut col = column![
+            row![
+                column![
+                    text(t(loc, title)).size(12.5).font(font_medium()).color(pal.text_primary),
+                    text(t(loc, desc)).size(11.5).color(pal.text_muted),
+                ]
+                .spacing(3)
+                .width(Fill),
+                self.cu_button(
+                    t(loc, if open { "닫기" } else { "앱 추가" }),
+                    false,
+                    idle.then_some(Message::ComputerUse(Msg::OpenPicker(list))),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+        for (idx, app) in self.app_list(list).iter().enumerate() {
+            col = col.push(
+                row![
+                    text(&app.name).size(12.5).color(pal.text_secondary).width(Fill),
+                    button(Icon::Close.view(12.0, pal.text_secondary))
+                        .on_press_maybe(
+                            idle.then_some(Message::ComputerUse(Msg::RemoveApp(list, idx))),
+                        )
+                        .padding(6)
+                        .style(move |_, s| ghost_btn_style(s, hover, fg, 12.0)),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        if open {
+            let q = self.computer_use.picker_query.to_lowercase();
+            let mut found = column![].spacing(2);
+            let taken = self.app_list(list);
+            for (idx, app) in self
+                .computer_use
+                .apps
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.name.to_lowercase().contains(&q) && !taken.iter().any(|x| x.id == a.id))
+            {
+                found = found.push(
+                    button(text(&app.name).size(12.5).color(pal.text_primary))
+                        .on_press_maybe(idle.then_some(Message::ComputerUse(Msg::AddApp(list, idx))))
+                        .width(Fill)
+                        .padding([5, 8])
+                        .style(move |_, s| ghost_btn_style(s, hover, fg, 8.0)),
+                );
+            }
+            col = col
+                .push(
+                    text_input(t(loc, "앱 이름 검색"), &self.computer_use.picker_query)
+                        .on_input(|q| Message::ComputerUse(Msg::PickerQuery(q)))
+                        .size(12.5)
+                        .padding(8),
+                )
+                .push(scrollable(found).height(Length::Fixed(180.0)).width(Fill));
+        }
+        col.into()
+    }
+
+    /// 입력창에 붙는 "컴퓨터 사용" 칩.
+    pub(crate) fn view_computer_use_chip(&self) -> Element<'_, Message> {
+        let pal = &self.palette;
+        let (accent, soft, hover) = (pal.accent, pal.accent_soft, pal.bg_hover);
+        container(
+            row![
+                Icon::Cursor.view(14.0, accent),
+                text(t(self.locale, "컴퓨터 사용")).size(12.5).font(font_medium()).color(accent),
+                button(container(Icon::Close.view(12.0, accent)).center(Fill))
+                    .on_press(Message::ComputerUse(Msg::Detach))
+                    .padding(0)
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .style(move |_, s| ghost_btn_style(s, hover, accent, 9.0)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 9])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(soft)),
+            border: Border { radius: 14.0.into(), width: 1.0, color: accent },
+            ..container::Style::default()
+        })
+        .into()
+    }
+}
+
+/// @ 목록에 보일 이름과 설명.
+pub(crate) fn mention_entry(loc: Locale) -> (String, String, String) {
+    (
+        MENTION.into(),
+        t(loc, "Gemini가 이 컴퓨터를 사용해 작업하게 합니다").into(),
+        t(loc, "도구").into(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::text_editor;
+    use serde_json::json;
+
+    fn app(state: serde_json::Value) -> App {
+        let (mut app, _) = App::new(true);
+        app.remote_status = serde_json::from_value(json!({
+            "device_id": "dev-a", "device_name": "pc", "remote_enabled": true, "computer_use": state
+        }))
+        .expect("상태");
+        app
+    }
+
+    fn send(app: &mut App, body: &str) {
+        app.composer = text_editor::Content::with_text(body);
+        let _ = app.update(Message::SendPrompt);
+    }
+
+    #[test]
+    fn 꺼져_있으면_보내기_전에_묻고_글을_남긴다() {
+        let mut app = app(json!({"enabled": false}));
+        send(&mut app, "@Computer Use 계산기 열어줘");
+        assert_eq!(app.computer_use.prompt, Some(Prompt::Enable { send: true }));
+        assert!(app.messages.is_empty());
+        assert!(app.composer.text().contains("계산기 열어줘"));
+
+        // 아니요: 아무것도 바뀌지 않는다.
+        let _ = app.update(Message::ComputerUse(Msg::ClosePrompt));
+        assert!(app.messages.is_empty() && !app.remote_status.computer_use.enabled);
+
+        // 사용 설정: 켜진 뒤 쓰던 글을 보낸다.
+        send(&mut app, "@Computer Use 계산기 열어줘");
+        let _ = app.update(Message::ComputerUse(Msg::ConfirmPrompt));
+        assert!(app.messages.is_empty(), "데몬이 켜졌다고 답하기 전에 보내면 안 됨");
+        let state = serde_json::from_value(json!({"enabled": true, "eligibility": "yes"})).expect("상태");
+        let _ = app.update(Message::ComputerUse(Msg::Done { then_send: true, result: Ok(state) }));
+        assert_eq!(app.messages[0].raw_text, "@Computer Use 계산기 열어줘");
+        assert!(app.composer_mode == ComposerMode::Task);
+    }
+
+    #[test]
+    fn 칩을_붙이면_멘션을_넣어_이_컴퓨터로_보낸다() {
+        let mut app = app(json!({"enabled": true, "eligibility": "yes"}));
+        app.selected_device_id = Some("dev-b".into());
+        let _ = app.update(Message::ComputerUse(Msg::Pick));
+        assert!(app.computer_use.attached);
+        send(&mut app, "계산기 열어줘");
+        assert_eq!(app.messages[0].raw_text, "@Computer Use 계산기 열어줘");
+        assert_eq!(app.selected_device_id.as_deref(), Some("dev-a"));
+        assert!(!app.computer_use.attached, "칩은 한 번 보내면 떨어진다");
+    }
+
+    #[test]
+    fn 계정에_열리지_않았으면_보내지_않고_알린다() {
+        let mut app = app(json!({"enabled": true, "eligibility": "no"}));
+        send(&mut app, "@computer use 계산기");
+        assert!(app.messages.is_empty() && app.toast.is_some());
+        app.toast = None;
+        let _ = app.update(Message::ComputerUse(Msg::Pick));
+        assert!(!app.computer_use.attached && app.toast.is_some());
+    }
+
+    #[test]
+    fn 평범한_글은_그대로_보낸다() {
+        let mut app = app(json!({"enabled": false}));
+        send(&mut app, "computer use 가 뭐야?");
+        assert_eq!(app.messages[0].raw_text, "computer use 가 뭐야?");
+        assert!(app.computer_use.prompt.is_none());
+    }
+
+    #[test]
+    fn 모두_허용은_확인을_거친다() {
+        let mut app = app(json!({"enabled": true}));
+        let _ = app.update(Message::ComputerUse(Msg::ToggleAllowAll));
+        assert_eq!(app.computer_use.prompt, Some(Prompt::AllowAll));
+        assert!(!app.computer_use.busy, "확인 전에는 데몬에 보내면 안 됨");
+        let _ = app.update(Message::ComputerUse(Msg::ConfirmPrompt));
+        assert!(app.computer_use.busy);
+    }
+
+    #[test]
+    fn 화면_글은_모두_번역되어_있다() {
+        let source = include_str!("computer_use.rs");
+        let source = &source[..source.find("#[cfg(test)]").expect("시험 앞부분")];
+        let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+        let mut seen = 0;
+        for line in source.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            for lit in line.split('"').skip(1).step_by(2).filter(|s| hangul(s) && !s.starts_with('@')) {
+                seen += 1;
+                for loc in [Locale::En, Locale::Ja, Locale::Zh] {
+                    assert_ne!(t(loc, lit), lit, "번역 없음({loc:?}): {lit}");
+                }
+            }
+        }
+        assert!(seen > 40);
+    }
+}

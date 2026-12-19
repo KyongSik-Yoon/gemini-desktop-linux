@@ -93,6 +93,7 @@ pub enum Icon {
     CornerDownRight,
     Branch,
     ArrowDown,
+    Cursor,
 }
 
 impl Icon {
@@ -198,11 +199,13 @@ impl Icon {
             // 분기 (Branch)
             Self::Branch => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>"#,
             // 아래 화살표 (맨 아래로 스크롤)
+            // 컴퓨터 사용 (마우스 포인터)
+            Self::Cursor => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l14 8-6.2 1.8L10 19z"/><line x1="13" y1="13" x2="19" y2="19"/></svg>"#,
             Self::ArrowDown => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="18 13 12 19 6 13"/></svg>"#,
         }
     }
 
-    const ALL: [Self; 51] = [
+    const ALL: [Self; 52] = [
         Self::Sparkle,
         Self::SidebarToggle,
         Self::NewChat,
@@ -254,10 +257,11 @@ impl Icon {
         Self::CornerDownRight,
         Self::Branch,
         Self::ArrowDown,
+        Self::Cursor,
     ];
 
     fn cached_handle(self) -> svg::Handle {
-        static HANDLES: OnceLock<[svg::Handle; 51]> = OnceLock::new();
+        static HANDLES: OnceLock<[svg::Handle; 52]> = OnceLock::new();
         let table = HANDLES.get_or_init(|| Self::ALL.map(|icon| svg::Handle::from_memory(icon.raw_svg())));
         table[self as usize].clone()
     }

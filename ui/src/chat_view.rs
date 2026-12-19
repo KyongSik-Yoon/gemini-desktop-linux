@@ -391,6 +391,10 @@ impl App {
             );
         }
 
+        if let Some(bar) = self.view_computer_use_bar() {
+            top_banners = top_banners.push(bar);
+        }
+
         if let Some(err) = &self.error_banner {
             let err_bg = Color::from_rgba(danger.r, danger.g, danger.b, 0.12);
             let display_err = format_error_banner_text(err);
@@ -1233,6 +1237,10 @@ impl App {
                 ..container::Style::default()
             });
             toolbar = toolbar.push(feature_chip);
+        }
+
+        if self.computer_use.attached {
+            toolbar = toolbar.push(self.view_computer_use_chip());
         }
 
         // 태스크 모드이거나 에이전트(Monothread) 탭일 때 대상 기기 칩을 표시해 PC 연동을 확인·전환할 수 있게 한다.

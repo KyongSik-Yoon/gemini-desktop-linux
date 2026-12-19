@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Features
+
+- **Computer Use You Turn On Yourself**: Pick **Computer use** from the `+` menu or type `@Computer Use` to let Gemini work with the apps on this PC. It is off until you enable it, and it asks before using each app: allow once, for this chat, always, or not at all. **Allow all apps** in Settings skips the questions. While Gemini is in control you can take over, hand back, or stop the task, and locking the screen stops it. Password managers, terminals, and this app itself are always off limits. It also needs Google to have made computer use available to your account.
+
 ### Fixes
 
 - **Screen Tools Find the Desktop After Boot**: When `gemini-remote` started before the compositor (the usual order at boot) or outlived a compositor restart, its GUI control tools had no or stale `WAYLAND_DISPLAY` / `HYPRLAND_INSTANCE_SIGNATURE` values, so screenshots, window lists, and mouse input failed. They now read the current session values from the systemd user manager each time they run.

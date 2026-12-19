@@ -155,6 +155,10 @@ fn sample_chat(app: &mut App) {
 }
 
 fn shoot(app: &App, name: &str) {
+    shoot_element(app, app.view(window::Id::unique()), name);
+}
+
+fn shoot_element(app: &App, view: iced::Element<'_, crate::Message>, name: &str) {
     let Some(dir) = out_dir() else { return };
     if !wanted(name) {
         return;
@@ -167,7 +171,7 @@ fn shoot(app: &App, name: &str) {
     let mut sim = Simulator::with_size(
         settings,
         Size::new(WINDOW.0, WINDOW.1),
-        app.view(window::Id::unique()),
+        view,
     );
     let snapshot = sim.snapshot(&app.cached_iced_theme).expect("스냅샷 렌더링");
     // `matches_image`는 파일이 없을 때만 새로 쓰므로, 매번 최신 화면이 남도록 먼저 지운다.
@@ -324,6 +328,108 @@ fn 페이지_스냅샷() {
             app.active_section = section.clone();
             shoot(&app, &format!("page-{name}-{tag}"));
         }
+    }
+}
+
+/// 컴퓨터 사용: 켜기 확인, 칩, 앱 허락, 제어 막대, 설정.
+fn cu_app(mode: ThemeMode, state: serde_json::Value) -> App {
+    let mut app = sample_app(mode);
+    app.locale = Locale::Ko;
+    sample_chat(&mut app);
+    app.remote_status.computer_use = de(state);
+    app
+}
+
+fn cu_asking() -> serde_json::Value {
+    json!({"enabled": true, "eligibility": "yes", "pending":
+        {"id": "7", "session_id": "c1", "app": {"id": "calc", "name": "Calculator"}}})
+}
+
+fn cu_running(control: &str) -> serde_json::Value {
+    json!({"enabled": true, "eligibility": "yes", "active": true,
+        "session_id": "c1", "control": control, "request_kind": "password_field"})
+}
+
+fn shoot_computer_use(mode: ThemeMode, tag: &str) {
+    use crate::computer_use::{AppList, Prompt};
+    let mut app = cu_app(mode, json!({"enabled": false, "eligibility": "no"}));
+    app.tools_menu_open = true;
+    shoot(&app, &format!("cu-menu-{tag}"));
+    app.tools_menu_open = false;
+    app.computer_use.prompt = Some(Prompt::Enable { send: false });
+    shoot(&app, &format!("cu-enable-{tag}"));
+
+    let mut app = cu_app(mode, json!({"enabled": true, "eligibility": "yes"}));
+    app.computer_use.attached = true;
+    shoot(&app, &format!("cu-chip-{tag}"));
+
+    let mut app = cu_app(mode, cu_asking());
+    app.computer_use.risks_open = true;
+    shoot(&app, &format!("cu-consent-{tag}"));
+    for control in ["gemini", "requested", "user"] {
+        let mut app = cu_app(mode, cu_running(control));
+        app.remote_status.current_tool = "click".into();
+        shoot(&app, &format!("cu-bar-{control}-{tag}"));
+    }
+
+    let mut app = cu_app(mode, json!({"enabled": true, "eligibility": "no",
+        "allowed_apps": [{"id": "calc", "name": "Calculator"}], "blocked_apps": [{"id": "slack", "name": "Slack"}]}));
+    app.settings_modal_open = true;
+    app.computer_use.picker = Some(AppList::Allowed);
+    app.computer_use.apps = de(json!([{"id": "chromium", "name": "Chromium"}, {"id": "files", "name": "Files"}]));
+    shoot(&app, &format!("cu-settings-{tag}"));
+    // 창에서는 스크롤 아래에 있는 앱 목록까지 보려고 카드만 따로 그린다.
+    shoot_element(&app, app.view_computer_use_settings(), &format!("cu-settings-card-{tag}"));
+    app.settings_modal_open = false;
+    app.computer_use.prompt = Some(Prompt::AllowAll);
+    shoot(&app, &format!("cu-allow-all-{tag}"));
+}
+
+#[test]
+fn 컴퓨터_사용_스냅샷_밝게() {
+    shoot_computer_use(ThemeMode::Light, "light");
+}
+
+#[test]
+fn 컴퓨터_사용_스냅샷_어둡게() {
+    shoot_computer_use(ThemeMode::Dark, "dark");
+}
+
+/// 버튼이 뜻하는 답과 실제로 보내는 답이 같은지 눌러서 확인한다.
+#[test]
+fn 컴퓨터_사용_버튼이_맞는_답을_보낸다() {
+    use crate::computer_use::Msg;
+    let click = |app: &App, label: &str| -> Vec<crate::Message> {
+        let settings = iced_test::core::Settings {
+            default_font: font_regular(),
+            ..iced_test::core::Settings::default()
+        };
+        let mut sim = Simulator::with_size(
+            settings,
+            Size::new(WINDOW.0, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        sim.click(label).unwrap_or_else(|e| panic!("'{label}' 클릭 실패: {e:?}"));
+        sim.into_messages().collect()
+    };
+    let app = cu_app(ThemeMode::Light, cu_asking());
+    for (label, want) in [("한 번 허용", "once"), ("이 채팅에 허용", "chat"), ("항상 허용", "always"), ("허용 안함", "deny")] {
+        assert!(
+            click(&app, label).iter().any(|m| matches!(m, crate::Message::ComputerUse(Msg::Answer(a)) if *a == want)),
+            "'{label}' 이 {want} 를 보내지 않음"
+        );
+    }
+    for (control, label, want) in [
+        ("gemini", "직접 제어", "take"),
+        ("requested", "직접 제어", "take"),
+        ("user", "Gemini에게 다시 맡기기", "hand_back"),
+        ("user", "태스크 중지", "stop"),
+    ] {
+        let app = cu_app(ThemeMode::Light, cu_running(control));
+        assert!(
+            click(&app, label).iter().any(|m| matches!(m, crate::Message::ComputerUse(Msg::Control(a)) if *a == want)),
+            "'{label}' 이 {want} 를 보내지 않음"
+        );
     }
 }
 
