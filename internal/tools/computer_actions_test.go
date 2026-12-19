@@ -20,6 +20,8 @@ func act(name string, kv ...any) map[string]any {
 func TestComputerActionsRunInOrderWithOneScreenshot(t *testing.T) {
 	var ran []string
 	var shots int
+	var frontErr error
+	front := func(_ context.Context, app string) error { ran = append(ran, "앞:"+app); return frontErr }
 	denied := errors.New("USER_CONSENT_DENIED")
 	step := func(_ context.Context, name string, _ map[string]any, skip bool) (map[string]any, []scotty.BlobAttachment, string, error) {
 		if name == "hotkey" {
@@ -34,7 +36,7 @@ func TestComputerActionsRunInOrderWithOneScreenshot(t *testing.T) {
 	}
 	run := func(actions ...any) (map[string]any, []scotty.BlobAttachment, error) {
 		ran, shots = nil, 0
-		out, att, _, err := runComputerActions(context.Background(), map[string]any{"actions": actions}, false, step)
+		out, att, _, err := runComputerActions(context.Background(), map[string]any{"actions": actions}, false, step, front)
 		return out, att, err
 	}
 
@@ -49,19 +51,34 @@ func TestComputerActionsRunInOrderWithOneScreenshot(t *testing.T) {
 		t.Fatalf("막힌 동작 뒤로는 하면 안 됨: ran=%v err=%v", ran, err)
 	}
 
+	// 앱을 열고 이어서 치는 일은 창이 앞에 온 것을 본 뒤에만 한다.
+	open := act("open_app", "AppName", "Calculator")
+	if out, _, err = run(open, act("type", "text", "12"), act("press_key", "key", "Return")); err != nil || out["completed"] != 3 || strings.Join(ran, ",") != "open_app,앞:Calculator,type,press_key" {
+		t.Fatalf("열고 이어서 쳐야 함: ran=%v err=%v", ran, err)
+	}
+	if _, _, err = run(open); err != nil || strings.Join(ran, ",") != "open_app" {
+		t.Fatalf("열기만 하면 기다릴 것이 없음: ran=%v err=%v", ran, err)
+	}
+	frontErr = errors.New("NOT_IN_FRONT")
+	if _, _, err = run(open, act("type", "text", "12")); !errors.Is(err, frontErr) || strings.Join(ran, ",") != "open_app,앞:Calculator" {
+		t.Fatalf("다른 창이 앞에 있으면 치면 안 됨: ran=%v err=%v", ran, err)
+	}
+
 	// 잘못된 동작이 섞이면 아무것도 하지 않는다.
 	tooMany := make([]any, maxComputerActions+1)
 	for i := range tooMany {
 		tooMany[i] = act("wait")
 	}
 	for name, actions := range map[string][]any{
-		"없음":    nil,
-		"너무 많음": tooMany,
-		"스크립트":  {act("click", "x", 1.0, "y", 2.0), act("ui_control", "code", "pass")},
-		"앱 열기":  {act("open_app", "AppName", "Calculator")},
-		"중첩":    {act(computerActionsTool)},
-		"좌표 없음": {act("type", "text", "a"), act("click")},
-		"객체 아님": {"click"},
+		"없음":     nil,
+		"너무 많음":  tooMany,
+		"스크립트":   {act("click", "x", 1.0, "y", 2.0), act("ui_control", "code", "pass")},
+		"나중에 열기": {act("wait"), open},
+		"열고 누르기": {open, act("click", "x", 1.0, "y", 2.0)},
+		"열고 굴리기": {open, act("type", "text", "a"), act("scroll", "direction", "down")},
+		"중첩":     {act(computerActionsTool)},
+		"좌표 없음":  {act("type", "text", "a"), act("click")},
+		"객체 아님":  {"click"},
 	} {
 		if _, _, err := run(actions...); err == nil || len(ran) != 0 {
 			t.Fatalf("%s: 시작 전에 거절해야 함 ran=%v err=%v", name, ran, err)

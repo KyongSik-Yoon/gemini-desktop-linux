@@ -22,10 +22,10 @@ func (d *Daemon) RunFastComputerUse(ctx context.Context, prompt string, onText f
 	defer func() {
 		// 여기서 문지기의 EndTurn 도 불려 "한 번 허용"이 사라진다.
 		d.recordToolEvent(robin.ToolExecEvent{SessionID: sid, ToolName: "fast_mode", Phase: "turn_completed"})
-		d.notifyStatusChanged("computer_use") // 바뀐 사용량을 화면에 알린다
 	}()
 	return d.live.Run(ctx, d.executor, sid, prompt, live.Hooks{
 		Text: onText,
+		Used: func() { d.notifyStatusChanged("computer_use") }, // 바뀐 사용량을 화면에 알린다
 		Tool: func(name string, done bool, err error) {
 			ev := robin.ToolExecEvent{SessionID: sid, ToolName: name, Phase: "started"}
 			switch {

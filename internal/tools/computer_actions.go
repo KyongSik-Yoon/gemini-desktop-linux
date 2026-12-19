@@ -3,7 +3,9 @@ package tools
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/cua"
 	"github.com/sam/gemini-remote-linux/internal/scotty"
@@ -15,11 +17,16 @@ const (
 	maxComputerActions  = 20
 )
 
-// batchable은 묶어서 할 수 있는 동작이다. 앱을 여는 일처럼 결과를 봐야 다음을 정할 수 있는 것은 뺀다.
+// batchable은 묶어서 할 수 있는 동작이다. 앱을 여는 일(openAppAction)은 맨 처음에만 할 수 있다.
 var batchable = []string{
 	"click", "double_click", "triple_click", "right_click", "middle_click", "move",
 	"drag_and_drop", "scroll", "type", "press_key", "hotkey", "wait",
 }
+
+const openAppAction = "open_app"
+
+// afterOpen은 앱을 연 뒤 화면을 보지 않고도 할 수 있는 동작이다. 어디를 눌러야 하는지는 사진을 봐야 안다.
+var afterOpen = []string{"type", "press_key", "hotkey", "wait"}
 
 // computerServerEntry는 list_mcp 로 알리는 내장 서버다. 서버는 공식 목록에 없는 도구 선언을 모델에
 // 보여 주지 않아서, 우리 도구는 execute_mcp 로만 부를 수 있다(실서버 확인).
@@ -33,6 +40,9 @@ func computerServerEntry() map[string]any {
 			"Arguments: {\"actions\": [{\"action\": \"click\", \"x\": 500, \"y\": 300}, {\"action\": \"type\", \"text\": \"hello\"}, {\"action\": \"press_key\", \"key\": \"Return\"}]}. " +
 			fmt.Sprintf("At most %d actions. Each one is ", maxComputerActions) + strings.Join(batchable, ", ") +
 			" and takes the same arguments as the tool with that name (x and y are 0-999). " +
+			"The first action can also be {\"action\": \"open_app\", \"AppName\": \"Calculator\"}; only " + strings.Join(afterOpen, ", ") + " can follow it in the same call. " +
+			"When you only need the keyboard after opening an application, and the user did not ask for clicking, ALWAYS open it this way and type in the same call instead of calling open_app first. " +
+			"Check in the screenshot that everything arrived exactly, with nothing missing or left over from before. " +
 			"Start a new call when an action changes the layout so that later positions are unknown. It stops at the first action that fails.",
 		"enabled": true,
 		"tools":   []string{computerActionsTool},
@@ -81,11 +91,11 @@ func parseComputerActions(args map[string]any) ([]computerAction, error) {
 	for i, raw := range list {
 		item, _ := raw.(map[string]any)
 		name := strings.TrimSpace(strArg(item, "action", "name"))
-		known := false
-		for _, b := range batchable {
-			known = known || b == name
+		opened := len(actions) > 0 && actions[0].name == openAppAction
+		if opened && !slices.Contains(afterOpen, name) {
+			return nil, fmt.Errorf("action %d: %s cannot follow open_app in the same call, because you have not seen the application yet. Nothing was performed", i+1, name)
 		}
-		if !known {
+		if !slices.Contains(batchable, name) && (i > 0 || name != openAppAction) {
 			return nil, fmt.Errorf("action %d: %q cannot be used in computer_actions. Nothing was performed", i+1, name)
 		}
 		if _, err := cua.BuildGranularActionScript(name, item); err != nil {
@@ -98,8 +108,11 @@ func parseComputerActions(args map[string]any) ([]computerAction, error) {
 
 type stepFunc func(ctx context.Context, name string, args map[string]any, skipPostScreenshot bool) (map[string]any, []scotty.BlobAttachment, string, error)
 
+// frontFunc는 방금 연 앱의 창이 키보드 입력을 받을 때까지 기다린다.
+type frontFunc func(ctx context.Context, appName string) error
+
 // runComputerActions는 동작마다 step(문지기 확인 포함)을 거치고, 사진은 마지막에 한 번만 찍는다.
-func runComputerActions(ctx context.Context, args map[string]any, skipPostScreenshot bool, step stepFunc) (map[string]any, []scotty.BlobAttachment, string, error) {
+func runComputerActions(ctx context.Context, args map[string]any, skipPostScreenshot bool, step stepFunc, front frontFunc) (map[string]any, []scotty.BlobAttachment, string, error) {
 	actions, err := parseComputerActions(args)
 	if err != nil {
 		return nil, nil, "", err
@@ -113,8 +126,23 @@ func runComputerActions(ctx context.Context, args map[string]any, skipPostScreen
 		if _, attachments, uiState, err = step(ctx, a.name, a.args, skipPostScreenshot || !last); err != nil {
 			return nil, nil, "", fmt.Errorf("action %d of %d (%s) stopped: %w. Actions before it were performed; later ones were not", i+1, len(actions), a.name, err)
 		}
+		// 창이 늦게 뜨거나 다른 창이 앞에 있으면 글자가 엉뚱한 곳에 들어간다.
+		if a.name == openAppAction && !last {
+			if err := front(ctx, cua.AppNameArg(a.args)); err != nil {
+				return nil, nil, "", fmt.Errorf("the application was opened, but nothing was typed: %w", err)
+			}
+		}
 	}
 	return map[string]any{"success": true, "completed": len(actions)}, attachments, uiState, nil
+}
+
+// frontWait는 연 앱의 창이 앞에 올 때까지 더 기다리는 시간이다.
+const frontWait = 3 * time.Second
+
+func (e *Executor) awaitFront(ctx context.Context, appName string) error {
+	ctx, cancel := context.WithTimeout(ctx, frontWait)
+	defer cancel()
+	return e.computerUse.AwaitFront(ctx, appName)
 }
 
 func (e *Executor) stepFor(sessionID string) stepFunc {
