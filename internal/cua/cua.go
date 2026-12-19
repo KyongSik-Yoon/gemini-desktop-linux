@@ -736,8 +736,110 @@ def drag_to(x, y, button="left", start_x=None, start_y=None):
     else:
         move_to(x, y)
 
+# wtype은 자체 키맵을 쓰는 가상 키보드라서, kime 같은 입력기를 거치면 엉뚱한 키가 눌리고도
+# 성공으로 끝난다. Hyprland에서는 컴포지터가 포커스된 창에 키를 직접 보내게 한다.
+def _is_hyprland():
+    return bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and shutil.which("hyprctl") is not None
+
+_PUNCT_KEYSYM = {
+    "-": "minus", "=": "equal", "/": "slash", ".": "period", ",": "comma", ";": "semicolon",
+    "'": "apostrophe", "[": "bracketleft", "]": "bracketright", "\\": "backslash", chr(96): "grave",
+}
+# Hyprland은 Shift 없이 나오는 키 이름만 안다. 나머지는 US 배열 기준으로 Shift와 함께 누른다.
+_SHIFTED = dict(zip("!@#$^&*()_+{}|:<>?~" + chr(37) + chr(34), "123467890-=[]\\;,./" + chr(96) + "5'"))
+_SHIFTED_NAME = {
+    "plus": "+", "asterisk": "*", "question": "?", "exclam": "!", "underscore": "_", "colon": ":",
+    "parenleft": "(", "parenright": ")", "percent": chr(37), "at": "@", "numbersign": "#", "dollar": "$",
+    "ampersand": "&", "quotedbl": chr(34), "less": "<", "greater": ">", "bar": "|", "asciitilde": "~",
+    "asciicircum": "^", "braceleft": "{", "braceright": "}",
+}
+
+def _hypr_shortcut(mods, key):
+    mods = list(mods)
+    key = _SHIFTED_NAME.get(key, key)
+    if key in _SHIFTED or (len(key) == 1 and "A" <= key <= "Z" and not mods):
+        key = _SHIFTED.get(key, key.lower())
+        if "shift" not in mods:
+            mods.append("shift")
+    key = _PUNCT_KEYSYM.get(key, key)
+    # Lua 식에 그대로 들어가므로 키 이름으로 쓰이는 문자만 허용한다.
+    for token in mods + [key]:
+        if not token.isascii() or not token.replace("_", "").isalnum():
+            raise ValueError(f"unsupported key: {token!r}")
+    expr = 'hl.dsp.send_shortcut({ mods = "' + " ".join(m.upper() for m in mods) + '", key = "' + key + '" })'
+    r = _run(["hyprctl", "dispatch", expr])
+    if r.returncode != 0 or r.stdout.strip() != "ok":
+        raise RuntimeError(f"Hyprland rejected key {key!r}: {(r.stdout or r.stderr).strip()}")
+
+def _clip_flag(primary):
+    return ["--primary"] if primary else []
+
+def _clip_save(primary):
+    r = _run(["wl-paste"] + _clip_flag(primary) + ["--list-types"])
+    types = r.stdout.split("\n") if r.returncode == 0 else []
+    types = [t for t in types if t]
+    if not types:
+        return None
+    kind = next((t for t in ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING") if t in types), types[0])
+    r = subprocess.run(["wl-paste"] + _clip_flag(primary) + ["--no-newline", "--type", kind],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6)
+    if r.returncode != 0:
+        raise RuntimeError("could not save the clipboard, so nothing was typed")
+    return kind, r.stdout
+
+def _clip_offer(primary, data):
+    args = ["wl-copy"] + _clip_flag(primary) + ["--foreground", "--type", "text/plain;charset=utf-8"]
+    if "--sensitive" in _run(["wl-copy", "--help"]).stdout:
+        args.append("--sensitive")  # 클립보드 기록 프로그램이 저장하지 않게 한다.
+    owner = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    owner.stdin.write(data)
+    owner.stdin.close()
+    return owner
+
+def _clip_holds(primary, data):
+    r = subprocess.run(["wl-paste"] + _clip_flag(primary) + ["--no-newline"],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6)
+    return r.returncode == 0 and r.stdout == data
+
+def _clip_restore(primary, saved):
+    # wl-copy는 백그라운드에 남아 파이프를 물고 있으므로 출력을 받지 않는다.
+    args = ["wl-copy"] + _clip_flag(primary)
+    args += ["--type", saved[0]] if saved else ["--clear"]
+    subprocess.run(args, input=saved[1] if saved else b"",
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+
+def _hypr_paste(text):
+    if not shutil.which("wl-copy") or not shutil.which("wl-paste"):
+        raise RuntimeError("typing on Hyprland needs wl-clipboard (wl-copy, wl-paste)")
+    data = text.encode("utf-8")
+    # Shift+Insert는 터미널에서 primary, 그 밖의 앱에서 clipboard를 붙여 넣으므로 둘 다 채운다.
+    saved = [_clip_save(False), _clip_save(True)]
+    owners = []
+    try:
+        for primary in (False, True):
+            owners.append(_clip_offer(primary, data))
+        for _ in range(20):
+            if _clip_holds(False, data) and _clip_holds(True, data):
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("clipboard changed, so nothing was typed")
+        _hypr_shortcut(["shift"], "Insert")
+        time.sleep(0.25)
+    finally:
+        for n, owner in enumerate(owners):
+            # 먼저 끝났으면 그 사이 사용자가 새로 복사한 것이니 건드리지 않는다.
+            if owner.poll() is None:
+                _clip_restore(n == 1, saved[n])
+                owner.terminate()
+            owner.wait()
+
 def type_text(text):
-    if shutil.which("wtype"):
+    if not str(text):
+        return
+    if _is_hyprland():
+        _hypr_paste(str(text))
+    elif shutil.which("wtype"):
         _run(["wtype", "--", str(text)])
     elif shutil.which("xdotool"):
         _run(["xdotool", "type", "--clearmodifiers", "--", str(text)])
@@ -751,7 +853,9 @@ def _validate_key_token(token, label="key"):
 def press_key(key):
     raw = _validate_key_token(key, "key")
     nk = _validate_key_token(_norm_key(raw), "key")
-    if shutil.which("wtype"):
+    if _is_hyprland():
+        _hypr_shortcut([], nk)
+    elif shutil.which("wtype"):
         _run(["wtype", "-k", nk])
     elif shutil.which("xdotool"):
         _run(["xdotool", "key", nk])
@@ -759,7 +863,9 @@ def press_key(key):
 def key_down(key):
     raw = _validate_key_token(key, "key")
     nk = _validate_key_token(_norm_key(raw), "key")
-    if shutil.which("wtype"):
+    if _is_hyprland():
+        raise RuntimeError("holding a key is not supported on Hyprland; use hotkey instead")
+    elif shutil.which("wtype"):
         _run(["wtype", "-P", nk])
     elif shutil.which("xdotool"):
         _run(["xdotool", "keydown", nk])
@@ -767,7 +873,9 @@ def key_down(key):
 def key_up(key):
     raw = _validate_key_token(key, "key")
     nk = _validate_key_token(_norm_key(raw), "key")
-    if shutil.which("wtype"):
+    if _is_hyprland():
+        raise RuntimeError("holding a key is not supported on Hyprland; use hotkey instead")
+    elif shutil.which("wtype"):
         _run(["wtype", "-p", nk])
     elif shutil.which("xdotool"):
         _run(["xdotool", "keyup", nk])
@@ -782,7 +890,9 @@ def hotkey(*keys):
         mods.append(m)
     raw_last = _validate_key_token(keys[-1], "key")
     last = _validate_key_token(_norm_key(raw_last), "key")
-    if shutil.which("wtype"):
+    if _is_hyprland():
+        _hypr_shortcut(mods, last)
+    elif shutil.which("wtype"):
         args = ["wtype"]
         for m in mods:
             args += ["-M", m]
