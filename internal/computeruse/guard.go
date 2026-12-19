@@ -83,6 +83,7 @@ var (
 	ErrBusy         = errors.New("USER_CONSENT_REQUIRED: another chat is using the computer right now. Try again after it finishes")
 	ErrNoAnswer     = errors.New("USER_CONSENT_REQUIRED: the user did not answer the permission request in time. Ask the user to open the Gemini app and try again")
 	ErrHandedBack   = errors.New("USER_TAKE_OVER_ACTIVE: the user took control and has now handed it back, so the screen may have changed. This action was not performed. Take a new screenshot first")
+	ErrCutShort     = errors.New("USER_TAKE_OVER_ACTIVE: the user took control while this action was running and has now handed it back. The action may already have taken effect. Take a new screenshot and check before repeating it")
 	ErrNoTakeover   = errors.New("USER_TAKE_OVER_ACTIVE: the user did not hand back control in time. End your turn and tell the user what is left to do")
 	ErrUnknownApp   = errors.New("NO_TARGET_APP: no installed application has exactly that name")
 	ErrScriptScope  = errors.New("SECURITY_BLOCKED: scripts can reach any application, so they are not available here. Use the individual tools (click, type, open_app) instead")

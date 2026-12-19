@@ -22,8 +22,10 @@ const (
 
 // FileSource enum (assistant.mobile.robin.FileSource)
 const (
-	FileSourceToolGenerated   int32 = 2  // view_file 첨부
-	FileSourceRobinAutomation int32 = 17 // 0x11: ui_control 스크린샷 첨부
+	// FileSourceToolGenerated는 view_file과 화면 조작 스크린샷에 붙인다.
+	// 맥 앱은 스크린샷에 17(ROBIN_AUTOMATION)을 쓰지만, 우리가 17로 보내면 서버가 그림 대신
+	// screenshot_guri 참조만 모델에 넘겨서 모델이 화면을 못 보고 좌표를 지어낸다(실서버로 2와 비교해 확인).
+	FileSourceToolGenerated int32 = 2
 )
 
 // FileType enum (assistant.mobile.robin.FileType)
