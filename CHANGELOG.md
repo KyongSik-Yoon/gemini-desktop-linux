@@ -6,6 +6,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ## [Unreleased]
 
+### Features
+
+- **Computer Use Finishes Sooner**: Gemini can now open an app and type into it in one step, in both normal and fast mode. Typing starts only once the opened app's window is in front, so text cannot land in another window. Fast mode also shows its answer as soon as it is written instead of waiting for an unused spoken reply to finish, and it must have looked at the latest screen before it can answer.
+
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
 ## [v0.6.3] - 2026-12-19
