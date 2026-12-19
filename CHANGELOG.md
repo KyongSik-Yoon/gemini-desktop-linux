@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.6.2] - 2026-12-19
+
+
 ### Features
 
 - **Faster Computer Use**: Gemini can now perform several actions you can already see the targets for, such as pressing a row of calculator buttons, in one step instead of one at a time. Each action still checks that the app under it is allowed, and the rest are skipped as soon as one is refused. Screenshots are also taken and sent in about a third of the time, and opening an app now waits for its window to appear. A short calculator task that took about two minutes finishes in under one.
