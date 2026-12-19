@@ -85,3 +85,14 @@ func TestComputerActionsOnlyMatchOurServer(t *testing.T) {
 		}
 	}
 }
+
+func TestFastStepNeedsAScreenshotForCoordinates(t *testing.T) {
+	if _, err := toDesktop(map[string]any{"action": "click", "x": 1.0, "y": 2.0}, nil); err == nil {
+		t.Fatal("본 사진이 없으면 좌표를 믿으면 안 됨")
+	}
+	in := map[string]any{"action": "type", "text": "hi"}
+	out, err := toDesktop(in, nil)
+	if err != nil || out["text"] != "hi" {
+		t.Fatalf("좌표가 없는 동작은 그대로여야 함: %v %v", out, err)
+	}
+}

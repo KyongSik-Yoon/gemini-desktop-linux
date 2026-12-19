@@ -569,10 +569,7 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 		err         error
 	)
 	if actions, ok := computerActionsArgs(cleanName, call.Args); ok {
-		out, attachments, uiState, err = runComputerActions(ctx, actions, skipPostScreenshot,
-			func(ctx context.Context, name string, args map[string]any, skip bool) (map[string]any, []scotty.BlobAttachment, string, error) {
-				return e.runComputerUse(ctx, call.SessionID, name, args, skip)
-			})
+		out, attachments, uiState, err = runComputerActions(ctx, actions, skipPostScreenshot, e.stepFor(call.SessionID))
 	} else if cleanName == "ui_control" || cua.IsGranularTool(cleanName) {
 		out, attachments, uiState, err = e.runComputerUse(ctx, call.SessionID, cleanName, call.Args, skipPostScreenshot)
 	} else {

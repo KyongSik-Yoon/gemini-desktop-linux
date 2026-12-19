@@ -116,3 +116,9 @@ func runComputerActions(ctx context.Context, args map[string]any, skipPostScreen
 	}
 	return map[string]any{"success": true, "completed": len(actions)}, attachments, uiState, nil
 }
+
+func (e *Executor) stepFor(sessionID string) stepFunc {
+	return func(ctx context.Context, name string, args map[string]any, skip bool) (map[string]any, []scotty.BlobAttachment, string, error) {
+		return e.runComputerUse(ctx, sessionID, name, args, skip)
+	}
+}
