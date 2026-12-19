@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/sam/gemini-remote-linux/internal/auth"
+	"github.com/sam/gemini-remote-linux/internal/computeruse"
 	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
@@ -730,6 +731,7 @@ type fakeRemoteController struct {
 	unsubscribed atomic.Bool
 	annotateFn   func(convID string, acts []proto.RemoteToolActivity)
 	ensuredKeys  []string
+	guard        *computeruse.Guard
 }
 
 func (f *fakeRemoteController) RemoteStatus() RemoteStatusSnapshot {
@@ -765,6 +767,11 @@ func (f *fakeRemoteController) EnsureProactiveSession(routingKey string) bool {
 	}
 	f.ensuredKeys = append(f.ensuredKeys, routingKey)
 	return true
+}
+
+func (f *fakeRemoteController) ComputerUse() *computeruse.Guard { return f.guard }
+func (f *fakeRemoteController) UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error {
+	return f.guard.UpdateSettings(patch)
 }
 
 func TestHandleEnsureRemoteSession(t *testing.T) {

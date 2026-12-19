@@ -668,7 +668,16 @@ func (c *Client) RegisterDevice(ctx context.Context) (*proto.RegisterDeviceResul
 
 	var toolDecls []proto.FunctionDecl
 	var skillDecls []proto.SkillDeclarationInfo
+	computerUse := false
 	if c.executor != nil {
+		guard := c.executor.ComputerUse()
+		if c.cfg.GetComputerUse().Enabled {
+			// 계정에 새로 열렸거나 닫혔는지 등록할 때마다 확인한다. 실패하면 마지막으로 안 값을 쓴다.
+			statusCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, _ = c.GetUserStatus(statusCtx)
+			cancel()
+		}
+		computerUse = guard.Advertise()
 		toolDecls = c.executor.Declarations()
 		skillDecls = c.executor.CollectSkillDeclarations()
 	}
@@ -681,6 +690,7 @@ func (c *Client) RegisterDevice(ctx context.Context) (*proto.RegisterDeviceResul
 		BootstrapFiles:    protoBootstrap,
 		BundledMcp:        bundledMcp,
 		SkillDeclarations: skillDecls,
+		ComputerUse:       computerUse,
 	})
 
 	reqBytes := proto.EncodeRegisterDeviceRequest(c.buildMetadata(), c.appVersion(), desktopInfo)
@@ -1370,9 +1380,10 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				}
 				skipPost := i < len(ev.FunctionCalls)-1
 				callResp := c.executor.ExecuteCall(ctx, tools.CallRequest{
-					ID:   fc.ID,
-					Name: fc.Name,
-					Args: fc.Args,
+					ID:        fc.ID,
+					Name:      fc.Name,
+					Args:      fc.Args,
+					SessionID: sessionRoutingKey,
 				}, skipPost)
 				var errMsg string
 				if errVal, ok := callResp.Response["error"]; ok {

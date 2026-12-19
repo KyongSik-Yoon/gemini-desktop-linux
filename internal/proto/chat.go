@@ -1,9 +1,11 @@
 package proto
 
 import (
+	"encoding/binary"
 	"fmt"
 	"html"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -1725,6 +1727,16 @@ type UserStatusResult struct {
 	ModePickerTitle string           `json:"mode_picker_title,omitempty"`
 	Tier            string           `json:"tier,omitempty"`
 	Models          []BardModeOption `json:"models"`
+	// FeatureGates는 이 계정에 열린 기능 번호다.
+	FeatureGates []int32 `json:"-"`
+}
+
+// featureGateComputerUse는 CAN_USE_JANUS_COMPUTER_USE다 (Gemini.app 1.159.4.1815 실측).
+const featureGateComputerUse = 175
+
+// ComputerUseGate는 이 계정에 컴퓨터 사용이 열려 있는지다. 서버가 목록을 주지 않았으면 known이 거짓이다.
+func (r *UserStatusResult) ComputerUseGate() (open, known bool) {
+	return slices.Contains(r.FeatureGates, featureGateComputerUse), len(r.FeatureGates) > 0
 }
 
 // EncodeGetUserStatusRequest는 계정 상태 및 사용 가능한 모델 목록 조회 요청을 인코딩한다.
@@ -1788,6 +1800,19 @@ func DecodeGetUserStatusResponse(data []byte) (*UserStatusResult, error) {
 		case 34:
 			if f.WireType == WireBytes && strings.Contains(strings.ToLower(string(f.Bytes)), "ultra") {
 				hasUltraPolicy = true
+			}
+		case 36: // repeated FeatureGate (packed 또는 개별 varint)
+			if f.WireType == WireVarint {
+				res.FeatureGates = append(res.FeatureGates, int32(f.Varint))
+				continue
+			}
+			for rest := f.Bytes; len(rest) > 0; {
+				v, n := binary.Uvarint(rest)
+				if n <= 0 {
+					break
+				}
+				res.FeatureGates = append(res.FeatureGates, int32(v))
+				rest = rest[n:]
 			}
 		}
 	}

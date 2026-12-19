@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/computeruse"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
 )
@@ -34,6 +35,7 @@ type RemoteStatusSnapshot struct {
 	MCPServers        []RemoteMCPServerStatus `json:"mcp_servers"`
 	RecentEvents      []robin.ToolExecEvent   `json:"recent_events"`
 	LastSyncUnix      int64                   `json:"last_sync_unix,omitempty"`
+	ComputerUse       computeruse.State       `json:"computer_use"`
 }
 
 // RemoteController는 데몬의 원격 연결 제어 및 실시간 활동 구독 인터페이스다.
@@ -46,6 +48,8 @@ type RemoteController interface {
 	RemoveConnectedFolder(ctx context.Context, dir string) error
 	AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity)
 	EnsureProactiveSession(routingKey string) bool
+	ComputerUse() *computeruse.Guard
+	UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error
 }
 
 // SetRemoteController는 데몬 원격 제어 컨트롤러를 로컬 IPC 서버에 주입한다.
