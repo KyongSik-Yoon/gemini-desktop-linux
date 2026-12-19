@@ -1,6 +1,7 @@
 package localapi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -143,6 +144,9 @@ func (s *Server) streamFastComputerUse(w http.ResponseWriter, r *http.Request, p
 	text, err := s.remoteCtrl.RunFastComputerUse(r.Context(), params.Text, func(all string) error {
 		return writeSSE("chunk", compactStreamChunk(proto.ChatStreamChunk{Type: "data", Text: all}, &sent, &sentThoughts))
 	})
+	if errors.Is(err, computeruse.ErrStopped) {
+		err = errors.New("멈췄습니다") // 원래 글은 모델에게 하는 말이다
+	}
 	if err != nil {
 		_ = writeSSE("error", map[string]string{"error": err.Error()})
 		return
