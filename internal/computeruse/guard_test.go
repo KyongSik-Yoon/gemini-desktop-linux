@@ -230,6 +230,22 @@ func TestFocusMovedWhileAnswering(t *testing.T) {
 	wantErr(t, <-done, "another window is in front")
 }
 
+func TestAwaitFrontNeedsTheOpenedApp(t *testing.T) {
+	g, scr := newTestGuard(t)
+	wait := func(app string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		return g.AwaitFront(ctx, app)
+	}
+	if err := wait("Calculator"); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, wait("My Notes"), "NOT_IN_FRONT")
+	wantErr(t, wait("없는 앱"), "NO_TARGET_APP")
+	scr.Locked = true
+	wantErr(t, wait("Calculator"), "NOT_IN_FRONT")
+}
+
 func TestTakeControlStopsActionAndWaits(t *testing.T) {
 	g, _ := newTestGuard(t)
 	if err := g.UpdateSettings(SettingsPatch{Enabled: set(true), AllowAllApps: set(true)}); err != nil {

@@ -537,6 +537,24 @@ func (g *Guard) launchTarget(ctx context.Context, name string) (App, string, err
 	return app, launchID, nil
 }
 
+// AwaitFront는 방금 연 앱의 창이 키보드 입력을 받을 때까지 기다린다. 그대로면 ctx가 끝날 때 오류를 돌려준다.
+func (g *Guard) AwaitFront(ctx context.Context, name string) error {
+	app, _, err := g.launchTarget(ctx, name)
+	if err != nil {
+		return err
+	}
+	for {
+		if scr, err := g.readScreen(ctx); err == nil && !scr.Locked && scr.FocusedClass() != "" && g.appForClass(scr.FocusedClass()).ID == app.ID {
+			return nil
+		}
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+			return fmt.Errorf("NOT_IN_FRONT: the window of %s is not in front. Take a new screenshot first", app.Name)
+		}
+	}
+}
+
 // desktopApp은 창이 없는 바탕·막대를 누를 때 허락을 묻는 이름이다.
 var desktopApp = App{ID: "desktop", Name: "Desktop"}
 

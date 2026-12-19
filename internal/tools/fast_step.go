@@ -80,7 +80,7 @@ func (e *Executor) FastStep(ctx context.Context, sessionID, name string, args ma
 			}
 			moved = append(moved, action)
 		}
-		res, _, _, err := runComputerActions(ctx, map[string]any{"actions": moved}, true, e.stepFor(sessionID))
+		res, _, _, err := runComputerActions(ctx, map[string]any{"actions": moved}, true, e.stepFor(sessionID), e.awaitFront)
 		if err != nil {
 			return nil, nil, err
 		}

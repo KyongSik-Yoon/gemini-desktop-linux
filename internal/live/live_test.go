@@ -115,12 +115,14 @@ func startServer(t *testing.T, script func(p *peer)) string {
 type fakeRunner struct {
 	err   error
 	block bool
+	delay time.Duration
 	seen  []*cua.Shot
 	names []string
 }
 
 func (f *fakeRunner) FastStep(ctx context.Context, _, name string, _ map[string]any, seen *cua.Shot) (map[string]any, *cua.Shot, error) {
 	f.names, f.seen = append(f.names, name), append(f.seen, seen)
+	time.Sleep(f.delay)
 	if f.block {
 		<-ctx.Done()
 		return nil, nil, ctx.Err()
@@ -176,6 +178,53 @@ func TestRunActsAndReadsThePicture(t *testing.T) {
 	}
 	if usd := (200*0.75 + 900*1.0 + 25*4.5 + 20*12.0) / 1e6; math.Abs(s.Info().USD-usd) > 1e-12 {
 		t.Fatalf("금액이 다름: %v", s.Info().USD)
+	}
+}
+
+func TestRunEndsWithTheWrittenAnswer(t *testing.T) {
+	finish := func(id, answer string) string {
+		return `{"id":"` + id + `","name":"finish","args":{"answer":"` + answer + `"}}`
+	}
+	refused := func(p *peer) {
+		reply := p.recv()["toolResponse"].(map[string]any)["functionResponses"].([]any)[0].(map[string]any)
+		if msg, _ := reply["response"].(map[string]any)["error"].(string); !strings.HasPrefix(msg, "NOT_FINISHED") {
+			t.Errorf("마지막 사진을 보기 전의 답은 거절해야 함: %v", reply)
+		}
+	}
+	hold := make(chan struct{})
+	url := startServer(t, func(p *peer) {
+		// 동작과 함께 온 답, 동작하는 동안 온 답, 빈 답은 사진을 보고 한 말이 아니다.
+		p.send(`{"toolCall":{"functionCalls":[{"id":"1","name":"open_app","args":{"name":"Calculator"}},` + finish("2", "45") + `]}}`)
+		p.send(`{"toolCall":{"functionCalls":[` + finish("3", "44") + `]}}`)
+		p.recv()
+		refused(p)
+		refused(p)
+		p.send(`{"toolCall":{"functionCalls":[` + finish("4", " ") + `]}}`)
+		refused(p)
+		p.send(`{"serverContent":{"outputTranscription":{"text":"사십육이에요"}}}`)
+		p.send(`{"toolCall":{"functionCalls":[` + finish("5", "답은 46입니다.") + `]}}`)
+		<-hold // 답은 사용량을 기다리지 않고 나가야 한다
+		p.send(`{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"},"usageMetadata":{"promptTokenCount":70,"responseTokenCount":5}}`)
+		p.recv()
+	})
+	s, runner := testStore(t), &fakeRunner{delay: 100 * time.Millisecond}
+	var last string
+	used := make(chan struct{})
+	got, err := s.run(t.Context(), url, runner, "s", "계산해 줘", Hooks{
+		Text: func(all string) error { last = all; return nil },
+		Used: func() { close(used) },
+	})
+	if err != nil || got != "답은 46입니다." || last != got || strings.Join(runner.names, ",") != "open_app" {
+		t.Fatalf("got=%q last=%q err=%v names=%v", got, last, err, runner.names)
+	}
+	close(hold)
+	select {
+	case <-used:
+	case <-time.After(3 * time.Second):
+		t.Fatal("사용량을 적었다고 알려야 함")
+	}
+	if want := (Usage{TextIn: 70, TextOut: 5}); s.usage.Tokens != want || s.Info().Runs != 1 {
+		t.Fatalf("답 뒤에 온 사용량도 세야 함: %+v", s.usage)
 	}
 }
 
