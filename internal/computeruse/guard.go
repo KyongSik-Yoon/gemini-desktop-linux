@@ -39,6 +39,8 @@ const (
 	EligibilityUnknown Eligibility = "unknown"
 	EligibilityYes     Eligibility = "yes"
 	EligibilityNo      Eligibility = "no"
+	// EligibilityLanguage는 계정에는 열렸지만 지금 쓰는 언어에서는 닫힌 경우다.
+	EligibilityLanguage Eligibility = "language"
 )
 
 // ConsentRequest는 사용자의 답을 기다리는 앱 허락 하나다.
