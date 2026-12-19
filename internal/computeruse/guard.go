@@ -76,17 +76,18 @@ type SettingsPatch struct {
 
 // 모델에게 그대로 전달되는 거절 이유다. 앞의 이름은 macOS 앱의 오류 코드와 같다.
 var (
-	ErrDisabled    = errors.New("COMPUTER_USE_DISABLED: computer use is turned off on this computer. Do not retry; tell the user to turn it on in Settings > Computer use")
-	ErrStopped     = errors.New("USER_STOPPED: the user stopped this task. Do not retry; end your turn")
-	ErrLocked      = errors.New("SCREEN_LOCKED: computer use was stopped because the screen is locked. Ask the user to unlock it and try again")
-	ErrNoDisplay   = errors.New("NO_HOST_DISPLAY: computer use was stopped because no display is turned on. Ask the user to turn on a display and try again")
-	ErrBusy        = errors.New("USER_CONSENT_REQUIRED: another chat is using the computer right now. Try again after it finishes")
-	ErrNoAnswer    = errors.New("USER_CONSENT_REQUIRED: the user did not answer the permission request in time. Ask the user to open the Gemini app and try again")
-	ErrHandedBack  = errors.New("USER_TAKE_OVER_ACTIVE: the user took control and has now handed it back, so the screen may have changed. This action was not performed. Take a new screenshot first")
-	ErrNoTakeover  = errors.New("USER_TAKE_OVER_ACTIVE: the user did not hand back control in time. End your turn and tell the user what is left to do")
-	ErrUnknownApp  = errors.New("NO_TARGET_APP: no installed application has exactly that name")
-	ErrScriptScope = errors.New("SECURITY_BLOCKED: scripts can reach any application, so they need the \"Allow all apps\" setting. Use the individual tools (click, type, open_app) instead")
-	ErrNoWindows   = errors.New("SECURITY_BLOCKED: this desktop does not report which application would receive the input, so computer use needs the \"Allow all apps\" setting")
+	ErrDisabled     = errors.New("COMPUTER_USE_DISABLED: computer use is turned off on this computer. Do not retry; tell the user to turn it on in Settings > Computer use")
+	ErrStopped      = errors.New("USER_STOPPED: the user stopped this task. Do not retry; end your turn")
+	ErrLocked       = errors.New("SCREEN_LOCKED: computer use was stopped because the screen is locked. Ask the user to unlock it and try again")
+	ErrNoDisplay    = errors.New("NO_HOST_DISPLAY: computer use was stopped because no display is turned on. Ask the user to turn on a display and try again")
+	ErrBusy         = errors.New("USER_CONSENT_REQUIRED: another chat is using the computer right now. Try again after it finishes")
+	ErrNoAnswer     = errors.New("USER_CONSENT_REQUIRED: the user did not answer the permission request in time. Ask the user to open the Gemini app and try again")
+	ErrHandedBack   = errors.New("USER_TAKE_OVER_ACTIVE: the user took control and has now handed it back, so the screen may have changed. This action was not performed. Take a new screenshot first")
+	ErrNoTakeover   = errors.New("USER_TAKE_OVER_ACTIVE: the user did not hand back control in time. End your turn and tell the user what is left to do")
+	ErrUnknownApp   = errors.New("NO_TARGET_APP: no installed application has exactly that name")
+	ErrScriptScope  = errors.New("SECURITY_BLOCKED: scripts can reach any application, so they are not available here. Use the individual tools (click, type, open_app) instead")
+	ErrNoWindows    = errors.New("SECURITY_BLOCKED: this desktop does not report which application would receive the input, so computer use needs the \"Allow all apps\" setting")
+	ErrScreenUnread = errors.New("SECURITY_BLOCKED: the open windows could not be read just now, so this action was not performed. Try again in a moment")
 )
 
 const (
@@ -445,7 +446,7 @@ func (g *Guard) allowed(sessionID string, app App) bool {
 }
 
 func (g *Guard) blockedError(app App) error {
-	switch builtinBlock(app) {
+	switch g.catalog.block(app) {
 	case blockSecret:
 		return fmt.Errorf("SECURITY_BLOCKED: computer use cannot use %s because it handles passwords. Do not retry; ask the user to do this step", app.Name)
 	case blockTerminal:
@@ -461,7 +462,7 @@ func (g *Guard) blockedError(app App) error {
 
 // hiddenFromView는 화면을 Gemini에게 보내면 안 되는 앱인지다.
 func (g *Guard) hiddenFromView(app App) bool {
-	return builtinBlock(app) == blockSecret || containsApp(g.cfg.GetComputerUse().BlockedApps, app.ID)
+	return g.catalog.block(app) == blockSecret || containsApp(g.cfg.GetComputerUse().BlockedApps, app.ID)
 }
 
 func (g *Guard) viewError(scr *cua.Screen) error {
@@ -477,7 +478,7 @@ func (g *Guard) viewError(scr *cua.Screen) error {
 func (g *Guard) ViewAllowed(ctx context.Context) bool {
 	scr, err := g.readScreen(ctx)
 	if err != nil {
-		return g.cfg.GetComputerUse().AllowAllApps
+		return errors.Is(err, cua.ErrNoWindowList) && g.cfg.GetComputerUse().AllowAllApps
 	}
 	return !scr.Locked && g.viewError(scr) == nil
 }
@@ -580,18 +581,16 @@ func (g *Guard) Begin(ctx context.Context, sessionID, tool string, args map[stri
 			return nil, err
 		}
 	}
+	// 창을 구분할 수 없는 데스크톱에서는 막을 앱도 알아볼 수 없다. 사용자가 그 설명을 보고
+	// "모든 앱 허용"을 켰을 때만 쓴다. 구분할 수 있는 데스크톱에서 잠깐 실패한 것이면 언제나 거절한다.
+	noWindowList := errors.Is(scrErr, cua.ErrNoWindowList)
 	switch {
 	case tool == "wait":
-	case tool == "ui_control":
-		// 스크립트는 중간에 어떤 앱이든 건드릴 수 있어 앱별 허락으로 막을 수 없다.
-		if !set.AllowAllApps {
-			return nil, ErrScriptScope
-		}
-		if scrErr == nil {
-			if err := g.blockedError(g.appForClass(scr.FocusedClass())); err != nil {
-				return nil, err
-			}
-		}
+	case scrErr != nil && !noWindowList:
+		return nil, ErrScreenUnread
+	case tool == "ui_control" && (!noWindowList || !set.AllowAllApps):
+		// 스크립트는 중간에 터미널이나 비밀번호 앱도 건드릴 수 있어 여기서 막을 방법이 없다.
+		return nil, ErrScriptScope
 	case tool == "open_app":
 		app, launchID, err := g.launchTarget(ctx, cua.AppNameArg(args))
 		if err != nil {
@@ -601,7 +600,7 @@ func (g *Guard) Begin(ctx context.Context, sessionID, tool string, args map[stri
 			return nil, err
 		}
 		permit.LaunchID = launchID
-	case scrErr != nil:
+	case noWindowList:
 		if !set.AllowAllApps {
 			return nil, ErrNoWindows
 		}
@@ -625,7 +624,7 @@ func (g *Guard) Begin(ctx context.Context, sessionID, tool string, args map[stri
 		if asked {
 			now, err := g.readScreen(ctx)
 			if err != nil {
-				return nil, ErrNoWindows
+				return nil, ErrScreenUnread
 			}
 			if err := g.checkScreen(now); err != nil {
 				return nil, err
