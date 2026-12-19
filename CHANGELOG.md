@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.6.1] - 2026-12-19
+
+
 ### Fixes
 
 - **Gemini Can See the Screen During Computer Use**: Screenshots were uploaded with a label that made the server withhold the picture from the model, so Gemini guessed where to click and could ask for, or click in, the wrong app. It now receives the actual picture.
