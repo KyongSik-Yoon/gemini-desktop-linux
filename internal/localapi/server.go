@@ -88,6 +88,8 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 	mux.HandleFunc("DELETE /v1/remote/folders", s.handleRemoveRemoteFolder)
 	mux.HandleFunc("GET /v1/computer-use", s.handleGetComputerUse)
 	mux.HandleFunc("PATCH /v1/computer-use", s.handlePatchComputerUse)
+	mux.HandleFunc("PUT /v1/computer-use/live-key", s.handleSetLiveKey)
+	mux.HandleFunc("DELETE /v1/computer-use/live-key", s.handleClearLiveKey)
 	mux.HandleFunc("GET /v1/computer-use/apps", s.handleListComputerUseApps)
 	mux.HandleFunc("POST /v1/computer-use/consent", s.handleComputerUseConsent)
 	mux.HandleFunc("POST /v1/computer-use/control", s.handleComputerUseControl)
@@ -1123,6 +1125,31 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// startSSE는 이벤트 스트림을 열고 이벤트 하나를 보내는 함수를 돌려준다.
+func startSSE(w http.ResponseWriter) (func(event string, payload any) error, bool) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("스트리밍 플러시를 지원하지 않습니다"))
+		return nil, false
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	return func(event string, payload any) error {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+			return err
+		}
+		flusher.Flush()
+		return nil
+	}, true
+}
+
 func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	var params proto.ChatQueryParams
 	if err := decodeJSONBody(w, r, &params); err != nil {
@@ -1133,32 +1160,17 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("text 또는 첨부 파일이 필요합니다"))
 		return
 	}
+	if params.FastComputerUse {
+		s.streamFastComputerUse(w, r, params)
+		return
+	}
 	if !s.requireRobinClient(w) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
+	writeSSE, ok := startSSE(w)
 	if !ok {
-		writeError(w, http.StatusInternalServerError, fmt.Errorf("스트리밍 플러시를 지원하지 않습니다"))
 		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	writeSSE := func(event string, payload any) error {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
-			return err
-		}
-		flusher.Flush()
-		return nil
 	}
 
 	// Monothread(agent_direct_message) 요청은 에이전트 모드로 취급하고,

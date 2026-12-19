@@ -770,6 +770,17 @@ func (f *fakeRemoteController) EnsureProactiveSession(routingKey string) bool {
 }
 
 func (f *fakeRemoteController) ComputerUse() *computeruse.Guard { return f.guard }
+func (f *fakeRemoteController) RunFastComputerUse(_ context.Context, prompt string, onText func(string) error) (string, error) {
+	if prompt == "fail" {
+		return "", errors.New("크레딧이 떨어졌습니다")
+	}
+	_ = onText("열")
+	_ = onText("열었어요")
+	return "열었어요", nil
+}
+
+func (f *fakeRemoteController) SetLiveKey(context.Context, string) error { return nil }
+
 func (f *fakeRemoteController) UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error {
 	return f.guard.UpdateSettings(patch)
 }

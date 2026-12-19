@@ -1158,6 +1158,8 @@ type ChatQueryParams struct {
 	AgentDirectMessage   bool             `json:"agent_direct_message,omitempty"`
 	FeatureMode          int32            `json:"feature_mode,omitempty"`
 	PersonalIntelligence bool             `json:"personal_intelligence,omitempty"`
+	// FastComputerUse면 Gemini 대화 대신 실시간 API로 이 부탁 하나를 처리한다. 대화 목록에는 남지 않는다.
+	FastComputerUse bool `json:"fast_computer_use,omitempty"`
 	TargetDeviceID       string           `json:"target_device_id,omitempty"`
 	TargetDeviceName     string           `json:"target_device_name,omitempty"`
 	TargetDeliveryToken  string           `json:"-"`

@@ -64,6 +64,16 @@ type State struct {
 	Pending      *ConsentRequest `json:"pending,omitempty"`
 	// StoppedReason은 앱이 스스로 멈춘 이유다(locked, no_display).
 	StoppedReason string `json:"stopped_reason,omitempty"`
+	// FastMode는 이 앱에서 시킨 작업을 실시간 API로 처리할지다.
+	FastMode bool     `json:"fast_mode"`
+	Live     LiveInfo `json:"live"`
+}
+
+// LiveInfo는 빠른 모드의 준비 상태와 이번 달 사용량이다. 금액은 공개 요금으로 어림한 값이다.
+type LiveInfo struct {
+	HasKey bool    `json:"has_key"`
+	Runs   int     `json:"runs"`
+	USD    float64 `json:"usd"`
 }
 
 // SettingsPatch는 바꿀 설정만 담는다. nil은 그대로 둔다.
@@ -72,6 +82,7 @@ type SettingsPatch struct {
 	AllowAllApps *bool  `json:"allow_all_apps"`
 	AllowedApps  *[]App `json:"allowed_apps"`
 	BlockedApps  *[]App `json:"blocked_apps"`
+	FastMode     *bool  `json:"fast_mode"`
 }
 
 // 모델에게 그대로 전달되는 거절 이유다. 앞의 이름은 macOS 앱의 오류 코드와 같다.
@@ -113,6 +124,7 @@ type Guard struct {
 	// changed는 상태가 바뀔 때마다 닫히고 새로 만들어져, 기다리던 호출을 모두 깨운다.
 	changed       chan struct{}
 	onChange      func()
+	liveInfo      func() LiveInfo
 	seq           uint64
 	eligibility   Eligibility
 	session       string
@@ -163,6 +175,13 @@ func (g *Guard) update(fn func()) {
 	}
 }
 
+// SetLiveInfo는 빠른 모드 상태를 읽을 함수를 정한다.
+func (g *Guard) SetLiveInfo(fn func() LiveInfo) {
+	g.mu.Lock()
+	g.liveInfo = fn
+	g.mu.Unlock()
+}
+
 // State는 현재 상태의 복사본이다.
 func (g *Guard) State() State {
 	if g == nil {
@@ -176,6 +195,10 @@ func (g *Guard) State() State {
 		AllowedApps: append([]App{}, set.AllowedApps...), BlockedApps: append([]App{}, set.BlockedApps...),
 		Eligibility: g.eligibility, Active: g.session != "", SessionID: g.session,
 		Control: g.control, RequestKind: g.requestKind, StoppedReason: g.stoppedReason,
+		FastMode: set.FastMode,
+	}
+	if g.liveInfo != nil {
+		st.Live = g.liveInfo()
 	}
 	if g.pending != nil {
 		p := *g.pending
@@ -265,6 +288,9 @@ func (g *Guard) UpdateSettings(p SettingsPatch) error {
 		}
 		if p.AllowAllApps != nil {
 			c.AllowAllApps = *p.AllowAllApps
+		}
+		if p.FastMode != nil {
+			c.FastMode = *p.FastMode
 		}
 		if p.AllowedApps != nil {
 			c.AllowedApps = cleanApps(*p.AllowedApps)

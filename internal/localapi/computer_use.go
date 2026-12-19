@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/sam/gemini-remote-linux/internal/computeruse"
+	"github.com/sam/gemini-remote-linux/internal/proto"
 )
 
 func (s *Server) requireComputerUse(w http.ResponseWriter) *computeruse.Guard {
@@ -95,4 +96,58 @@ func (s *Server) handleComputerUseControl(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, guard.State())
+}
+
+// handleSetLiveKey는 빠른 모드의 API 키를 저장한다. 키를 돌려주는 길은 없다.
+func (s *Server) handleSetLiveKey(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key string `json:"key"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req.Key == "" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("key 값이 필요합니다"))
+		return
+	}
+	s.changeLiveKey(w, r, req.Key)
+}
+
+func (s *Server) handleClearLiveKey(w http.ResponseWriter, r *http.Request) {
+	s.changeLiveKey(w, r, "")
+}
+
+func (s *Server) changeLiveKey(w http.ResponseWriter, r *http.Request, key string) {
+	guard := s.requireComputerUse(w)
+	if guard == nil {
+		return
+	}
+	if err := s.remoteCtrl.SetLiveKey(r.Context(), key); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, guard.State())
+}
+
+// streamFastComputerUse는 빠른 모드의 진행을 보통 대화와 같은 모양의 이벤트로 보낸다.
+func (s *Server) streamFastComputerUse(w http.ResponseWriter, r *http.Request, params proto.ChatQueryParams) {
+	if s.requireComputerUse(w) == nil {
+		return
+	}
+	writeSSE, ok := startSSE(w)
+	if !ok {
+		return
+	}
+	var sent, sentThoughts string
+	text, err := s.remoteCtrl.RunFastComputerUse(r.Context(), params.Text, func(all string) error {
+		return writeSSE("chunk", compactStreamChunk(proto.ChatStreamChunk{Type: "data", Text: all}, &sent, &sentThoughts))
+	})
+	if err != nil {
+		_ = writeSSE("error", map[string]string{"error": err.Error()})
+		return
+	}
+	_ = writeSSE("done", proto.ChatStreamChunk{
+		Type: "end_of_data", Text: text, ModelDisplayName: "Gemini Live", CompletenessState: 2, TreeCompleted: true,
+	})
 }
