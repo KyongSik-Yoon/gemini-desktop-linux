@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.5.2] - 2026-12-19
+
+
 ### Features
 
 - **Gemini 1.159.4.1815 Compatibility & Retry for Failed Agent Tasks (#3)**: Updated `gemini-remote` to `AppVersion` `1.159.4.1815`. Failed background Agent tasks that the server marks as retryable now show a **Retry** (`다시 시도`) button in the `gemini-ui` Agent tasks panel, backed by the new `retry_run` action and `can_retry` run field. Failed tasks are also labeled in your language instead of the raw `failed` state.
