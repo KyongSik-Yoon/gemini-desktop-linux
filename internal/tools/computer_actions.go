@@ -43,6 +43,7 @@ func computerServerEntry() map[string]any {
 			"The first action can also be {\"action\": \"open_app\", \"AppName\": \"Calculator\"}; only " + strings.Join(afterOpen, ", ") + " can follow it in the same call. " +
 			"When you only need the keyboard after opening an application, and the user did not ask for clicking, ALWAYS open it this way and type in the same call instead of calling open_app first. " +
 			"Check in the screenshot that everything arrived exactly, with nothing missing or left over from before. " +
+			"Only click what you can see in the screenshot. If a target is cut off or further down, scroll first and look at the new screenshot; never guess where it is. " +
 			"Start a new call when an action changes the layout so that later positions are unknown. It stops at the first action that fails.",
 		"enabled": true,
 		"tools":   []string{computerActionsTool},
