@@ -568,7 +568,12 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 		uiState     string
 		err         error
 	)
-	if cleanName == "ui_control" || cua.IsGranularTool(cleanName) {
+	if actions, ok := computerActionsArgs(cleanName, call.Args); ok {
+		out, attachments, uiState, err = runComputerActions(ctx, actions, skipPostScreenshot,
+			func(ctx context.Context, name string, args map[string]any, skip bool) (map[string]any, []scotty.BlobAttachment, string, error) {
+				return e.runComputerUse(ctx, call.SessionID, name, args, skip)
+			})
+	} else if cleanName == "ui_control" || cua.IsGranularTool(cleanName) {
 		out, attachments, uiState, err = e.runComputerUse(ctx, call.SessionID, cleanName, call.Args, skipPostScreenshot)
 	} else {
 		out, attachments, uiState, err = e.dispatch(ctx, cleanName, call.Args)
@@ -633,15 +638,15 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 		r, err := e.toolReadSkill(args)
 		return r, nil, "", err
 	case "list_mcp":
-		return e.mcpReg.ListServersJSON(), nil, "", nil
+		list := e.mcpReg.ListServersJSON()
+		if servers, ok := list["mcp_servers"].([]map[string]any); ok && e.computerUse.Advertise() {
+			list["mcp_servers"] = append(servers, computerServerEntry())
+		}
+		return list, nil, "", nil
 	case "execute_mcp":
 		srv := strArg(args, "ServerName", "server_name", "server")
 		tool := strArg(args, "ToolName", "tool_name", "tool")
-		subArgs, _ := args["Arguments"].(map[string]any)
-		if subArgs == nil {
-			subArgs, _ = args["arguments"].(map[string]any)
-		}
-		r, err := e.mcpReg.Execute(ctx, srv, tool, subArgs)
+		r, err := e.mcpReg.Execute(ctx, srv, tool, mcpArguments(args))
 		return r, nil, "", err
 	case "upload_to_drive":
 		r, err := e.toolUploadToDrive(ctx, args)
@@ -1714,7 +1719,10 @@ func (e *Executor) uploadCUAScreenshot(ctx context.Context, imgBytes []byte, mim
 	if err != nil {
 		return nil
 	}
-	blob, err := e.uploader.Upload(ctx, token, fileName, mimeType, imgBytes, scotty.FileSourceToolGenerated)
+	blob, err := e.uploader.UploadOnce(ctx, token, fileName, mimeType, imgBytes, scotty.FileSourceToolGenerated)
+	if err != nil && ctx.Err() == nil {
+		blob, err = e.uploader.Upload(ctx, token, fileName, mimeType, imgBytes, scotty.FileSourceToolGenerated)
+	}
 	if err != nil || blob == nil {
 		return nil
 	}

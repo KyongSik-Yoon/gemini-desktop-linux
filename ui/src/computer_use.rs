@@ -83,6 +83,7 @@ fn action_label(tool: &str) -> Option<&'static str> {
         "open_app" => "앱 여는 중…",
         "take_screenshot" | "read_screen" | "read_som" => "화면 확인 중…",
         "wait" => "대기 중…",
+        "computer_actions" => "여러 동작 하는 중…",
         _ => return None,
     })
 }

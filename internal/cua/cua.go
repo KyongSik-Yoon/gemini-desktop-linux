@@ -178,6 +178,12 @@ func RunUIControl(ctx context.Context, code string, captureScreenshot bool) (*Ex
 		}
 	}
 
+	if captureScreenshot { // 눌린 결과가 화면에 그려질 틈을 준다
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
 	uiState := ""
 	if ctx.Err() == nil {
 		uiState = CollectUIState(ctx)
@@ -190,11 +196,11 @@ func RunUIControl(ctx context.Context, code string, captureScreenshot bool) (*Ex
 	}
 
 	if captureScreenshot && ctx.Err() == nil {
-		if _, err := os.Stat(shotPath); err != nil {
-			_ = takeScreenshotPNG(ctx, shotPath)
-		}
+		// 스크립트가 직접 찍은 사진이 있으면 그것을, 없으면 지금 화면을 보낸다.
 		if pngBytes, err := os.ReadFile(shotPath); err == nil && len(pngBytes) > 0 {
 			res.ScreenshotJPEG, res.ScreenshotMime = encodeScreenshot(pngBytes)
+		} else if shot, mime, err := CaptureScreenshotBytes(ctx, ""); err == nil {
+			res.ScreenshotJPEG, res.ScreenshotMime = shot, mime
 		}
 	}
 
@@ -327,6 +333,11 @@ print("\n".join(lines))
 // CaptureScreenshotBytes는 현재 화면 스크린샷을 촬영해 JPEG(폴백 PNG) 바이트와 MIME 타입을 반환한다.
 // savePath가 비어 있지 않으면 해당 경로에 원본 PNG를 저장한다.
 func CaptureScreenshotBytes(ctx context.Context, savePath string) ([]byte, string, error) {
+	if strings.TrimSpace(savePath) == "" {
+		if jpg, err := captureFastJPEG(ctx); err == nil {
+			return jpg, "image/jpeg", nil
+		}
+	}
 	tmpDir, err := os.MkdirTemp("", "gemini-cua-shot-*")
 	if err != nil {
 		return nil, "", err
@@ -991,11 +1002,32 @@ def open_app(name):
             return
     raise RuntimeError(f"application not found: {s}")
 
+def _hypr_windows():
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        shown = {c["address"] for c in json.loads(_run(["hyprctl", "clients", "-j"]).stdout) if c.get("mapped")}
+        return shown, json.loads(_run(["hyprctl", "activewindow", "-j"]).stdout).get("address")
+    except Exception:
+        return None
+
+# 창이 뜨기 전에 사진을 찍으면 모델이 앱을 못 보고 사진을 한 번 더 찍느라 10초쯤 잃는다.
+def _await_window(before, timeout=2.5):
+    end = time.monotonic() + timeout
+    while before is not None and time.monotonic() < end:
+        now = _hypr_windows()
+        if now is not None and (now[0] - before[0] or now[1] != before[1]):
+            time.sleep(0.35)
+            return
+        time.sleep(0.1)
+
 def launch_desktop(desktop_id):
     if not shutil.which("gtk-launch"):
         raise RuntimeError("gtk-launch not found")
+    before = _hypr_windows()
     if not _gtk_launch(desktop_id):
         raise RuntimeError(f"application could not be opened: {desktop_id}")
+    _await_window(before)
 
 def open_application(name):
     return open_app(name)
