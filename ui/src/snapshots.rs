@@ -384,9 +384,19 @@ fn shoot_computer_use(mode: ThemeMode, tag: &str) {
     shoot(&app, &format!("cu-settings-{tag}"));
     // 창에서는 스크롤 아래에 있는 앱 목록까지 보려고 카드만 따로 그린다.
     shoot_element(&app, app.view_computer_use_settings(), &format!("cu-settings-card-{tag}"));
+    for (name, has_key) in [("nokey", false), ("key", true)] {
+        let mut app = cu_app(mode, json!({"enabled": true, "eligibility": "yes", "fast_mode": true,
+            "live": {"has_key": has_key, "runs": 21, "usd": 0.424}}));
+        if !has_key {
+            app.computer_use.key_error = Some("API 키가 맞지 않습니다. 설정 > 컴퓨터 사용에서 다시 넣어 주세요".into());
+        }
+        shoot_element(&app, app.view_computer_use_settings(), &format!("cu-fast-{name}-{tag}"));
+    }
     app.settings_modal_open = false;
     app.computer_use.prompt = Some(Prompt::AllowAll);
     shoot(&app, &format!("cu-allow-all-{tag}"));
+    app.computer_use.prompt = Some(Prompt::FastMode);
+    shoot(&app, &format!("cu-fast-ask-{tag}"));
 }
 
 #[test]

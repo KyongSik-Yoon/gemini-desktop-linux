@@ -306,6 +306,17 @@ pub struct ComputerUseState {
     pub request_kind: String,
     pub pending: Option<ComputerUseConsent>,
     pub stopped_reason: String,
+    pub fast_mode: bool,
+    pub live: LiveInfo,
+}
+
+/// 빠른 모드 준비 상태와 이번 달 사용량. 금액은 데몬이 공개 요금으로 어림한 값이다.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LiveInfo {
+    pub has_key: bool,
+    pub runs: u32,
+    pub usd: f64,
 }
 
 #[allow(dead_code)]
@@ -850,6 +861,8 @@ pub struct ChatStreamRequest {
     pub target_device_name: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub file_paths: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fast_computer_use: bool,
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -1186,6 +1199,16 @@ pub async fn toggle_remote(enabled: bool) -> Result<RemoteStatusSnapshot, String
 pub async fn patch_computer_use(patch: serde_json::Value) -> Result<Box<ComputerUseState>, String> {
     let body = serde_json::to_vec(&patch).map_err(|e| e.to_string())?;
     request_json("PATCH", "/v1/computer-use", Some(&body)).await
+}
+
+/// 빠른 모드의 API 키를 저장한다. 빈 글이면 지운다.
+pub async fn set_live_key(key: String) -> Result<Box<ComputerUseState>, String> {
+    const PATH: &str = "/v1/computer-use/live-key";
+    if key.is_empty() {
+        return request_json("DELETE", PATH, None).await;
+    }
+    let body = serde_json::to_vec(&serde_json::json!({ "key": key })).map_err(|e| e.to_string())?;
+    request_json("PUT", PATH, Some(&body)).await
 }
 
 pub async fn list_computer_use_apps() -> Result<Vec<ComputerUseApp>, String> {
@@ -2481,6 +2504,7 @@ mod tests {
             target_device_id: String::new(),
             target_device_name: String::new(),
             file_paths: Vec::new(),
+            fast_computer_use: false,
         };
         let encoded = serde_json::to_string(&req).expect("ChatStreamRequest 직렬화");
         assert!(encoded.contains("\"agent_direct_message\":true"));
