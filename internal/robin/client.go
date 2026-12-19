@@ -1372,7 +1372,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					hooks.OnToolEvent(ToolExecEvent{
 						SessionID:     sessionRoutingKey,
 						CallID:        fc.ID,
-						ToolName:      strings.TrimPrefix(fc.Name, "client:"),
+						ToolName:      tools.DisplayToolName(fc.Name, fc.Args),
 						ArgsBrief:     argsBrief,
 						Phase:         "started",
 						TimestampUnix: startedAt.Unix(),
@@ -1398,7 +1398,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					hooks.OnToolEvent(ToolExecEvent{
 						SessionID:     sessionRoutingKey,
 						CallID:        fc.ID,
-						ToolName:      strings.TrimPrefix(fc.Name, "client:"),
+						ToolName:      tools.DisplayToolName(fc.Name, fc.Args),
 						ArgsBrief:     argsBrief,
 						Phase:         phase,
 						Error:         errMsg,

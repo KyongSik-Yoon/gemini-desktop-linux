@@ -1393,6 +1393,11 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "画面を確認中…",
             "正在查看屏幕…",
         ),
+        "여러 동작 하는 중…" => (
+            "Performing several actions…",
+            "複数の操作を実行中…",
+            "正在执行多个操作…",
+        ),
         "대기 중…" => (
             "Waiting…",
             "待機中…",

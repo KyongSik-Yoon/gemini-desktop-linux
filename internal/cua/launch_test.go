@@ -53,3 +53,34 @@ sleep 8 &
 		})
 	}
 }
+
+func TestLaunchWaitsForTheWindow(t *testing.T) {
+	dir := t.TempDir()
+	// 세 번째로 물어볼 때부터 새 창이 보이는 hyprctl.
+	hyprctl := `#!/bin/sh
+[ "$1" = "activewindow" ] && { echo '{"address":"0xa"}'; exit 0; }
+echo x >> "$ASKED"
+[ "$(wc -l < "$ASKED")" -ge 3 ] && echo '[{"address":"0xa","mapped":true},{"address":"0xb","mapped":true}]' || echo '[{"address":"0xa","mapped":true}]'
+`
+	for file, body := range map[string]string{
+		"gtk-launch": "#!/bin/sh\nexit 0\n", "systemd-run": "#!/bin/sh\nexit 0\n", "hyprctl": hyprctl,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := filepath.Join(dir, "asked")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("ASKED", asked)
+	start := time.Now()
+	res, err := RunUIControl(context.Background(), `launch_desktop("calc")`, false)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("err=%v res=%+v", err, res)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("창이 떴는데도 끝까지 기다림: %s", took)
+	}
+	if raw, _ := os.ReadFile(asked); strings.Count(string(raw), "x") < 3 {
+		t.Fatal("창이 뜨기 전에 끝남")
+	}
+}

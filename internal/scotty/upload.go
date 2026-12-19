@@ -189,6 +189,41 @@ func (u *Uploader) Upload(ctx context.Context, accessToken, fileName, mimeType s
 	}, nil
 }
 
+// UploadOnce는 요청 한 번으로 올린다. 두 번 오가는 Upload의 절반 시간이라 자주 보내는 화면 사진에 쓴다.
+func (u *Uploader) UploadOnce(ctx context.Context, accessToken, fileName, mimeType string, data []byte, fileSource int32) (*BlobAttachment, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, UploadEndpoint, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Push-ID", PushID)
+	req.Header.Set("X-Tenant-Id", TenantID)
+	req.Header.Set("X-Goog-Upload-Protocol", "raw")
+	req.Header.Set("X-Goog-Upload-File-Name", fileName)
+	req.Header.Set("X-Goog-Upload-Header-Content-Type", mimeType)
+	req.Header.Set("Content-Type", mimeType)
+	resp, err := u.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("Scotty 단일 업로드 실패: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return nil, err
+	}
+	blobID := strings.TrimSpace(string(body))
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(blobID, "/") {
+		return nil, fmt.Errorf("Scotty 단일 업로드 실패 (HTTP %d)", resp.StatusCode)
+	}
+	return &BlobAttachment{
+		BlobID:     blobID,
+		FileType:   ClassifyFileType(mimeType, fileName),
+		MimeType:   mimeType,
+		FileSource: fileSource,
+		Name:       fileName,
+	}, nil
+}
+
 func DetectMimeType(fileName string, data []byte) string {
 	ext := strings.ToLower(filepath.Ext(fileName))
 	if ext != "" {

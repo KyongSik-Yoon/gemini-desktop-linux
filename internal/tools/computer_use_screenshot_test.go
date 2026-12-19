@@ -37,12 +37,12 @@ func TestScreenshotUsesSourceTheModelCanSee(t *testing.T) {
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		h := http.Header{}
 		h.Set("X-Goog-Upload-URL", scotty.UploadEndpoint+"session")
-		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("blob-1")), Request: r}, nil
+		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("/blob/1")), Request: r}, nil
 	})
 
 	ex := NewExecutor(&config.Config{}, auth.NewManager(), scotty.NewUploader(), nil)
 	got := ex.uploadCUAScreenshot(context.Background(), []byte("jpeg"), "image/jpeg")
-	if len(got) != 1 || got[0].BlobID != "blob-1" || got[0].FileType != scotty.FileTypeImage || got[0].FileSource != 2 {
+	if len(got) != 1 || got[0].BlobID != "/blob/1" || got[0].FileType != scotty.FileTypeImage || got[0].FileSource != 2 {
 		t.Fatalf("스크린샷 첨부가 예상과 다름: %+v", got)
 	}
 }
