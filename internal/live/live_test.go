@@ -296,3 +296,19 @@ func TestUsageStartsOverEachMonth(t *testing.T) {
 		t.Fatal("새 달은 한 번부터 세야 함")
 	}
 }
+
+func TestFillerIsDropped(t *testing.T) {
+	for in, want := range map[string]string{
+		"hmm... hang on...The answer is 46.": "The answer is 46.",
+		"어... 어디 보자...답은 849입니다.":            "답은 849입니다.",
+		"음… 답은 3입니다.":                        "답은 3입니다.",
+		"답은 3.14입니다. 더 할까요...":               "답은 3.14입니다. 더 할까요...",
+		"잠시만요...":                            "잠시만요...",
+	} {
+		var sp speech
+		sp.add(in)
+		if got := sp.String(); got != want {
+			t.Errorf("%q → %q, want %q", in, got, want)
+		}
+	}
+}

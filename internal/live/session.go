@@ -165,8 +165,9 @@ type speech struct {
 	newPart bool
 }
 
-// filler는 말머리에 붙는 군말이다("hmm... hang on...", "음... 잠시만요...").
-var filler = regexp.MustCompile(`(?i)^\s*(h+m+|음+)(\.{3}|,)[^.]*\.{3}\s*`)
+// filler는 말머리에 붙는 군말이다. 낱말은 그때그때 달라서("hmm... hang on...", "어... 어디 보자...")
+// "..."로 끝나는 짧은 토막인지만 본다.
+var filler = regexp.MustCompile(`^(\s*[^.!?\n]{1,20}(\.{3}|…))+\s*`)
 
 func (s *speech) add(part string) {
 	if s.newPart {
@@ -177,7 +178,11 @@ func (s *speech) add(part string) {
 }
 
 func (s *speech) String() string {
-	return strings.TrimSpace(filler.ReplaceAllString(s.text.String(), ""))
+	all := strings.TrimSpace(s.text.String())
+	if rest := filler.ReplaceAllString(all, ""); rest != "" {
+		return rest
+	}
+	return all
 }
 
 type event struct {
