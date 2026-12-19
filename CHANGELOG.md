@@ -12,6 +12,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 - **Gemini Can See the Screen During Computer Use**: Screenshots were uploaded with a label that made the server withhold the picture from the model, so Gemini guessed where to click and could ask for, or click in, the wrong app. It now receives the actual picture.
 - **No Second Copy of an App After Taking Control**: If you took control while Gemini was opening an app, it was told that nothing had happened and opened the app again. It is now told to check the screen first.
+- **Send Button No Longer Squashed**: With the **Computer use** chip and the device chip both shown, a narrower window squeezed the send button to a sliver or hid it. The chips now move to a second line instead.
 
 ## [v0.6.0] - 2026-12-19
 
