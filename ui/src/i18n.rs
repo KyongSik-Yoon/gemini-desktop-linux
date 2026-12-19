@@ -1588,6 +1588,71 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "画面を見て、マウスとキーボードで作業します",
             "它会查看屏幕并使用鼠标和键盘工作",
         ),
+        "빠른 모드(실험)" => (
+            "Fast mode (experimental)",
+            "高速モード（試験運用）",
+            "快速模式（实验）",
+        ),
+        "실시간 API로 더 빠르게 작업합니다. API 키가 필요합니다" => (
+            "Works faster with the real-time API. Needs an API key",
+            "リアルタイム API でより速く作業します。API キーが必要です",
+            "使用实时 API 更快完成任务，需要 API 密钥",
+        ),
+        "빠른 모드(실험)를 켤까요?" => (
+            "Turn on fast mode (experimental)?",
+            "高速モード（試験運用）をオンにしますか？",
+            "要开启快速模式（实验）吗？",
+        ),
+        "Gemini 대화 대신 Google의 실시간 API로 처리해서 훨씬 빠릅니다. 내 API 키의 크레딧이나 돈을 씁니다. 부탁 하나만 처리하고 앞의 대화는 모르며, Gemini 대화 목록에 남지 않습니다. 무료 키로 쓰면 보낸 화면을 Google이 제품 개선에 씁니다. 앱마다 묻는 것은 그대로입니다." => (
+            "Tasks run on Google’s real-time API instead of a Gemini chat, which is much faster. It uses the credits or money on your API key. Each request stands alone: it does not know earlier messages and is not saved to your Gemini chats. With a free key, Google uses the screens you send to improve its products. You are still asked before each app is used.",
+            "Gemini のチャットの代わりに Google のリアルタイム API で処理するため、はるかに高速です。お使いの API キーのクレジットまたは料金を消費します。依頼は 1 件ずつ処理され、以前の会話は参照されず、Gemini のチャット一覧にも残りません。無料キーの場合、送信した画面は Google の製品改善に使われます。アプリごとの確認はこれまでどおりです。",
+            "任务将通过 Google 的实时 API 而不是 Gemini 对话处理，速度快得多。会消耗您 API 密钥的额度或费用。每个请求单独处理，不了解之前的对话，也不会保存到 Gemini 对话列表。使用免费密钥时，Google 会将您发送的屏幕画面用于改进产品。使用每个应用前仍会询问您。",
+        ),
+        "이번 달 약 ${usd} · {runs}번 (유료 키일 때)" => (
+            "About ${usd} this month · {runs} runs (with a paid key)",
+            "今月 約 ${usd} · {runs} 回（有料キーの場合）",
+            "本月约 ${usd} · {runs} 次（付费密钥）",
+        ),
+        "API 키가 저장되어 있습니다" => (
+            "API key saved",
+            "API キーを保存済みです",
+            "已保存 API 密钥",
+        ),
+        "키 지우기" => (
+            "Remove key",
+            "キーを削除",
+            "删除密钥",
+        ),
+        "남은 크레딧 보기" => (
+            "View remaining credits",
+            "残りのクレジットを見る",
+            "查看剩余额度",
+        ),
+        "이 앱이 쓴 만큼만 어림한 금액입니다. 남은 크레딧은 Google 결제 화면에서만 볼 수 있습니다." => (
+            "An estimate of what this app used. Only Google’s billing page shows your remaining credits.",
+            "このアプリが使った分の概算です。残りのクレジットは Google のお支払い画面でのみ確認できます。",
+            "这是本应用用量的估算金额。剩余额度只能在 Google 结算页面查看。",
+        ),
+        "Gemini API 키" => (
+            "Gemini API key",
+            "Gemini API キー",
+            "Gemini API 密钥",
+        ),
+        "확인 중…" => (
+            "Checking…",
+            "確認中…",
+            "正在检查…",
+        ),
+        "키 만들기" => (
+            "Create a key",
+            "キーを作成",
+            "创建密钥",
+        ),
+        "키를 넣기 전에는 보통 방식으로 작동합니다. 키는 이 컴퓨터에만 저장됩니다." => (
+            "Until you add a key, tasks run the normal way. The key is stored only on this computer.",
+            "キーを追加するまでは通常の方法で動作します。キーはこのコンピュータにのみ保存されます。",
+            "添加密钥之前按普通方式运行。密钥仅保存在这台电脑上。",
+        ),
         "모든 앱 허용" => (
             "Allow all apps",
             "すべてのアプリを許可",

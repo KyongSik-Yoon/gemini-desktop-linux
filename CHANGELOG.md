@@ -8,6 +8,11 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Features
+
+- **Fast Mode for Computer Use (Experimental)**: Turn it on under **Settings > Computer use** and add a Gemini API key, and `@Computer Use` requests sent from this app run on Google's real-time Live API instead of a Gemini chat. App permissions, blocked apps, stopping, and taking control work the same way. It is off by default, uses the credits or money on your API key, handles one request at a time without earlier messages, and does not appear in your Gemini chat list. With a free key, Google may use what is sent to improve its products.
+- **Fast Mode Usage**: Settings show an estimate of what fast mode has used this month, with a button that opens Google's billing page, the only place that shows your remaining credits.
+
 ## [v0.6.2] - 2026-12-19
 
 

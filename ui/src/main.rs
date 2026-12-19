@@ -5248,6 +5248,7 @@ impl App {
             prompt
         };
 
+        let fast_computer_use = file_paths.is_empty() && self.runs_fast(&display_text);
         let is_task = self.composer_mode == ComposerMode::Task;
         let use_remote_device =
             is_task || self.active_conv_is_monothread || self.active_conv_is_agent;
@@ -5316,6 +5317,7 @@ impl App {
             target_device_id,
             target_device_name,
             file_paths,
+            fast_computer_use,
         };
 
         let (stream_task, handle) = Task::run(ipc::stream_chat(req), move |ev| {

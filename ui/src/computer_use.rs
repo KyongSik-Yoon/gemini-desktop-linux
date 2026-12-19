@@ -21,7 +21,22 @@ pub(crate) enum Prompt {
     Enable { send: bool },
     /// 앱마다 묻지 않고 모두 허용.
     AllowAll,
+    /// 실시간 API로 빠르게 처리하기.
+    FastMode,
 }
+
+/// 로그에 찍혀도 내용이 보이지 않는 글(API 키).
+#[derive(Clone, Default)]
+pub(crate) struct Secret(String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+const KEY_URL: &str = "https://aistudio.google.com/apikey";
+const CREDIT_URL: &str = "https://aistudio.google.com/billing";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppList {
@@ -39,6 +54,8 @@ pub(crate) struct UiState {
     pub(crate) picker_query: String,
     pub(crate) apps: Vec<ComputerUseApp>,
     pub(crate) busy: bool,
+    pub(crate) key_input: Secret,
+    pub(crate) key_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +67,12 @@ pub(crate) enum Msg {
     ClosePrompt,
     ToggleEnabled,
     ToggleAllowAll,
+    ToggleFastMode,
+    KeyInput(Secret),
+    SaveKey,
+    ClearKey,
+    KeyDone(Result<Box<ComputerUseState>, String>),
+    OpenUrl(&'static str),
     ToggleRisks,
     OpenPicker(AppList),
     AppsLoaded(Result<Vec<ComputerUseApp>, String>),
@@ -119,6 +142,21 @@ impl App {
             ),
             _ => None,
         }
+    }
+
+    /// 이 글을 빠른 모드로 보낼지. 키가 없으면 보통 방식으로 보낸다.
+    pub(crate) fn runs_fast(&self, prompt: &str) -> bool {
+        let st = self.cu();
+        st.enabled && st.fast_mode && st.live.has_key && mentions_computer_use(prompt)
+    }
+
+    fn save_live_key(&mut self, key: String) -> Task<Message> {
+        if self.computer_use.busy {
+            return Task::none();
+        }
+        self.computer_use.busy = true;
+        self.computer_use.key_error = None;
+        Task::perform(ipc::set_live_key(key), |r| Message::ComputerUse(Msg::KeyDone(r)))
     }
 
     /// 컴퓨터 사용을 붙일 수 없는 이유. 없으면 바로 쓸 수 있다.
@@ -199,6 +237,9 @@ impl App {
                     Some(Prompt::AllowAll) => {
                         self.patch_computer_use(serde_json::json!({"allow_all_apps": true}), false)
                     }
+                    Some(Prompt::FastMode) => {
+                        self.patch_computer_use(serde_json::json!({"fast_mode": true}), false)
+                    }
                     None => Task::none(),
                 };
             }
@@ -216,6 +257,35 @@ impl App {
                     return Task::none();
                 }
                 return self.patch_computer_use(serde_json::json!({"allow_all_apps": false}), false);
+            }
+            Msg::ToggleFastMode => {
+                if !self.cu().fast_mode {
+                    self.computer_use.prompt = Some(Prompt::FastMode);
+                    return Task::none();
+                }
+                return self.patch_computer_use(serde_json::json!({"fast_mode": false}), false);
+            }
+            Msg::KeyInput(key) => self.computer_use.key_input = key,
+            Msg::SaveKey => {
+                let key = self.computer_use.key_input.0.trim().to_string();
+                if key.is_empty() {
+                    return Task::none();
+                }
+                return self.save_live_key(key);
+            }
+            Msg::ClearKey => return self.save_live_key(String::new()),
+            Msg::KeyDone(result) => {
+                self.computer_use.busy = false;
+                match result {
+                    Ok(state) => {
+                        self.computer_use.key_input = Secret::default();
+                        self.remote_status.computer_use = state;
+                    }
+                    Err(e) => self.computer_use.key_error = Some(e),
+                }
+            }
+            Msg::OpenUrl(url) => {
+                crate::open_safe_external_url(url);
             }
             Msg::ToggleRisks => self.computer_use.risks_open = !self.computer_use.risks_open,
             Msg::OpenPicker(list) => {
@@ -268,7 +338,9 @@ impl App {
                 // 멈춤은 조작뿐 아니라 이 대화의 답변 생성도 함께 멈춘다.
                 let st = self.cu();
                 let owner = st.pending.as_ref().map_or(&st.session_id, |p| &p.session_id);
-                if action == "stop" && self.is_streaming && self.active_conv_id.as_ref() == Some(owner) {
+                // 빠른 모드는 대화가 없어 데몬이 만든 "fast-" 번호를 쓴다.
+                let mine = self.active_conv_id.as_ref() == Some(owner) || owner.starts_with("fast-");
+                if action == "stop" && self.is_streaming && mine {
                     return Task::batch([send, self.update(Message::AbortStream)]);
                 }
                 return send;
@@ -477,6 +549,12 @@ impl App {
                 "허용",
                 "거부",
             ),
+            Prompt::FastMode => (
+                "빠른 모드(실험)를 켤까요?",
+                "Gemini 대화 대신 Google의 실시간 API로 처리해서 훨씬 빠릅니다. 내 API 키의 크레딧이나 돈을 씁니다. 부탁 하나만 처리하고 앞의 대화는 모르며, Gemini 대화 목록에 남지 않습니다. 무료 키로 쓰면 보낸 화면을 Google이 제품 개선에 씁니다. 앱마다 묻는 것은 그대로입니다.",
+                "사용 설정",
+                "아니요",
+            ),
         };
         let mut col = column![
             row![
@@ -596,6 +674,15 @@ impl App {
                 col = col.push(self.view_cu_app_list(AppList::Allowed, "허용된 앱", "묻지 않고 사용할 수 있는 앱입니다"));
             }
             col = col.push(self.view_cu_app_list(AppList::Blocked, "차단된 앱", "절대 사용할 수 없는 앱입니다"));
+            col = col.push(switch_row(
+                "빠른 모드(실험)",
+                "실시간 API로 더 빠르게 작업합니다. API 키가 필요합니다",
+                st.fast_mode,
+                Msg::ToggleFastMode,
+            ));
+            if st.fast_mode || st.live.has_key {
+                col = col.push(self.view_live_key());
+            }
         }
         container(col)
             .padding(14)
@@ -606,6 +693,74 @@ impl App {
                 ..container::Style::default()
             })
             .into()
+    }
+
+    /// 빠른 모드의 API 키와 이번 달 사용량.
+    fn view_live_key(&self) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let idle = !self.computer_use.busy;
+        let live = &self.cu().live;
+        let note = |s: String, color: Color| {
+            text(s).size(11.5).color(color).wrapping(text::Wrapping::WordOrGlyph).width(Fill)
+        };
+        let mut col = column![].spacing(8);
+        if live.has_key {
+            let used = t(loc, "이번 달 약 ${usd} · {runs}번 (유료 키일 때)")
+                .replace("{usd}", &format!("{:.2}", live.usd))
+                .replace("{runs}", &live.runs.to_string());
+            col = col
+                .push(
+                    row![
+                        note(t(loc, "API 키가 저장되어 있습니다").to_string(), pal.text_primary),
+                        self.cu_button(t(loc, "키 지우기"), false, idle.then_some(Message::ComputerUse(Msg::ClearKey))),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .push(
+                    row![
+                        note(used, pal.text_primary),
+                        self.cu_button(
+                            t(loc, "남은 크레딧 보기"),
+                            false,
+                            Some(Message::ComputerUse(Msg::OpenUrl(CREDIT_URL))),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .push(note(
+                    t(loc, "이 앱이 쓴 만큼만 어림한 금액입니다. 남은 크레딧은 Google 결제 화면에서만 볼 수 있습니다.").to_string(),
+                    pal.text_muted,
+                ));
+        } else {
+            let filled = !self.computer_use.key_input.0.trim().is_empty();
+            let save = (idle && filled).then_some(Message::ComputerUse(Msg::SaveKey));
+            col = col
+                .push(
+                    row![
+                        text_input(t(loc, "Gemini API 키"), &self.computer_use.key_input.0)
+                            .secure(true)
+                            .on_input(|k| Message::ComputerUse(Msg::KeyInput(Secret(k))))
+                            .on_submit_maybe(save.clone())
+                            .size(12.5)
+                            .padding(8),
+                        self.cu_button(t(loc, if idle { "저장" } else { "확인 중…" }), true, save),
+                        self.cu_button(t(loc, "키 만들기"), false, Some(Message::ComputerUse(Msg::OpenUrl(KEY_URL)))),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .push(note(
+                    t(loc, "키를 넣기 전에는 보통 방식으로 작동합니다. 키는 이 컴퓨터에만 저장됩니다.").to_string(),
+                    pal.text_muted,
+                ));
+        }
+        if let Some(e) = &self.computer_use.key_error {
+            col = col.push(note(e.clone(), pal.warning));
+        }
+        col.into()
     }
 
     fn view_cu_app_list(&self, list: AppList, title: &'static str, desc: &'static str) -> Element<'_, Message> {
@@ -813,5 +968,44 @@ mod tests {
             }
         }
         assert!(seen > 40);
+    }
+
+    #[test]
+    fn 빠른_모드는_켜고_키를_넣은_컴퓨터_사용에만_쓴다() {
+        let state = |on: bool, key: bool| json!({"enabled": true, "fast_mode": on, "live": {"has_key": key}});
+        let ask = "@Computer Use 계산기 열어줘";
+        assert!(app(state(true, true)).runs_fast(ask));
+        assert!(!app(state(true, true)).runs_fast("계산기 열어줘"));
+        assert!(!app(state(true, false)).runs_fast(ask));
+        assert!(!app(state(false, true)).runs_fast(ask));
+        assert!(!app(json!({"enabled": false, "fast_mode": true, "live": {"has_key": true}})).runs_fast(ask));
+    }
+
+    #[test]
+    fn 키는_로그에_보이지_않고_저장하면_칸이_빈다() {
+        let mut app = app(json!({"enabled": true, "fast_mode": true}));
+        let msg = Msg::KeyInput(Secret("AQ.secret".into()));
+        assert!(!format!("{msg:?}").contains("secret"));
+        let _ = app.update(Message::ComputerUse(msg));
+        assert!(!format!("{:?}", app.computer_use).contains("secret"));
+
+        // 틀린 키면 이유를 보이고 쓰던 글은 남긴다.
+        let _ = app.update(Message::ComputerUse(Msg::KeyDone(Err("틀림".into()))));
+        assert_eq!(app.computer_use.key_input.0, "AQ.secret");
+        assert_eq!(app.computer_use.key_error.as_deref(), Some("틀림"));
+
+        let saved = serde_json::from_value(json!({"enabled": true, "live": {"has_key": true}})).unwrap();
+        let _ = app.update(Message::ComputerUse(Msg::SaveKey));
+        assert!(app.computer_use.busy && app.computer_use.key_error.is_none());
+        let _ = app.update(Message::ComputerUse(Msg::KeyDone(Ok(Box::new(saved)))));
+        assert!(app.computer_use.key_input.0.is_empty() && app.cu().live.has_key);
+    }
+
+    #[test]
+    fn 빠른_모드는_먼저_묻고_켠다() {
+        let mut app = app(json!({"enabled": true}));
+        let _ = app.update(Message::ComputerUse(Msg::ToggleFastMode));
+        assert_eq!(app.computer_use.prompt, Some(Prompt::FastMode));
+        assert!(!app.computer_use.busy);
     }
 }
