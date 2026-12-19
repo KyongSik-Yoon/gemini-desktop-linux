@@ -21,13 +21,15 @@ type App = config.ComputerUseApp
 var secretApps = []string{
 	"keepassxc", "bitwarden", "1password", "lastpass", "dashlane", "enpass", "proton-pass", "protonpass",
 	"seahorse", "kwalletmanager", "gcr-prompter", "pinentry", "polkit", "hyprlock", "swaylock",
-	"ssh-askpass", "ksshaskpass",
+	"ssh-askpass", "ksshaskpass", "hyprpolkitagent", "keepass", "keepass2", "passwordsafe", "secrets", "authenticator", "authy",
 }
 
 // terminalApps는 명령 실행 도구(run_command)를 대신 쓰게 하려고 조작을 막는 터미널이다.
 var terminalApps = []string{
 	"ghostty", "kitty", "alacritty", "foot", "footclient", "wezterm", "konsole", "gnome-terminal", "xterm",
 	"tilix", "ptyxis", "terminator", "warp", "org.gnome.console", "kgx", "xfce4-terminal", "termite", "rio",
+	"terminal", "lxterminal", "mate-terminal", "qterminal", "guake", "yakuake", "cosmic-term", "blackbox", "tabby",
+	"urxvt", "rxvt", "uxterm", "st", "st-256color", "contour", "waveterm", "x-terminal-emulator",
 }
 
 // selfApps는 이 앱 자신이다. Gemini가 허락 버튼을 스스로 누르지 못하게 막는다.
@@ -72,6 +74,32 @@ func builtinBlock(app App) blockKind {
 	return blockNone
 }
 
+// block은 조작을 막을 앱인지 본다. 설치 정보가 있으면 실행 파일·창 이름·분류까지 봐서,
+// org.gnome.Terminal 처럼 이름만으로는 알기 어려운 앱도 잡는다.
+func (c *Catalog) block(app App) blockKind {
+	if kind := builtinBlock(app); kind != blockNone {
+		return kind
+	}
+	for _, e := range c.load() {
+		if e.app.ID == normalizeID(app.ID) {
+			return e.block()
+		}
+	}
+	return blockNone
+}
+
+func (e desktopEntry) block() blockKind {
+	for _, app := range []App{e.app, {ID: e.execBase}, {ID: e.wmClass}} {
+		if kind := builtinBlock(app); kind != blockNone {
+			return kind
+		}
+	}
+	if e.terminal {
+		return blockTerminal
+	}
+	return blockNone
+}
+
 func normalizeID(raw string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".desktop")
 }
@@ -82,6 +110,7 @@ type desktopEntry struct {
 	wmClass   string
 	execBase  string
 	noDisplay bool
+	terminal  bool // Categories에 TerminalEmulator가 있다
 }
 
 // Catalog는 설치된 앱(.desktop) 목록이다.
@@ -186,6 +215,8 @@ func parseDesktopFile(path string) (desktopEntry, bool) {
 			if fields := strings.Fields(val); len(fields) > 0 {
 				ent.execBase = strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`)))
 			}
+		case "Categories":
+			ent.terminal = strings.Contains(";"+val+";", ";TerminalEmulator;")
 		case "NoDisplay", "Hidden":
 			ent.noDisplay = ent.noDisplay || val == "true"
 		}
@@ -197,7 +228,7 @@ func parseDesktopFile(path string) (desktopEntry, bool) {
 func (c *Catalog) List() []App {
 	out := []App{}
 	for _, e := range c.load() {
-		if !e.noDisplay && builtinBlock(e.app) == blockNone {
+		if !e.noDisplay && e.block() == blockNone {
 			out = append(out, e.app)
 		}
 	}

@@ -1563,10 +1563,10 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "確認せずにすべてのアプリを許可しますか？",
             "允许所有应用而不再询问吗？",
         ),
-        "켜면 Gemini가 앱마다 물어보지 않고 바로 사용합니다. 비밀번호 앱, 터미널, 이 앱, 차단한 앱은 켜도 쓰지 못합니다." => (
-            "Gemini will use any app right away without asking. Password apps, terminals, this app, and apps you blocked stay off limits.",
-            "Gemini がアプリごとに確認せず、すぐに使用します。パスワードアプリ、ターミナル、このアプリ、ブロックしたアプリは引き続き使用できません。",
-            "Gemini 将直接使用任何应用而不再询问。密码应用、终端、本应用以及您屏蔽的应用仍无法使用。",
+        "켜면 Gemini가 앱마다 물어보지 않고 바로 사용합니다. 비밀번호 앱, 터미널, 이 앱, 차단한 앱은 켜도 쓰지 못합니다. 단, Hyprland가 아닌 데스크톱에서는 창을 구분할 수 없어 이 앱들도 막지 못합니다." => (
+            "Gemini will use any app right away without asking. Password apps, terminals, this app, and apps you blocked stay off limits. On desktops other than Hyprland, windows can’t be told apart, so those apps can’t be blocked either.",
+            "Gemini がアプリごとに確認せず、すぐに使用します。パスワードアプリ、ターミナル、このアプリ、ブロックしたアプリは引き続き使用できません。ただし Hyprland 以外のデスクトップではウィンドウを区別できないため、これらのアプリもブロックできません。",
+            "Gemini 将直接使用任何应用而不再询问。密码应用、终端、本应用以及您屏蔽的应用仍无法使用。但在 Hyprland 以外的桌面上无法区分窗口，因此也无法阻止这些应用。",
         ),
         "거부" => (
             "Deny",

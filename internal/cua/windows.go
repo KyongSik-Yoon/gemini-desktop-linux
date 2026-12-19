@@ -3,8 +3,11 @@ package cua
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -60,12 +63,19 @@ type hyprClient struct {
 	FocusHistoryID int `json:"focusHistoryID"`
 }
 
+// ErrNoWindowList는 창 목록을 알려 주지 않는 데스크톱(Hyprland이 아님)이라는 뜻이다. 잠깐의 실패와 구분한다.
+var ErrNoWindowList = errors.New("이 데스크톱은 창 목록을 알려 주지 않습니다")
+
 // ReadScreen은 잠금·모니터·보이는 창을 읽는다. 창 주인을 알 수 없는 환경이면 오류를 돌려준다.
 func ReadScreen(ctx context.Context) (*Screen, error) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	monOut, err := screenCommand(cctx, "hyprctl", "monitors", "-j").Output()
+	monitors := screenCommand(cctx, "hyprctl", "monitors", "-j")
+	if !onHyprland(monitors.Env) {
+		return nil, ErrNoWindowList
+	}
+	monOut, err := monitors.Output()
 	if err != nil {
 		return nil, fmt.Errorf("화면 정보를 읽을 수 없습니다: %w", err)
 	}
@@ -82,6 +92,21 @@ func ReadScreen(ctx context.Context) (*Screen, error) {
 		scr.Locked = strings.TrimSpace(string(out)) == "true"
 	}
 	return scr, nil
+}
+
+func onHyprland(env []string) bool {
+	if _, err := exec.LookPath("hyprctl"); err != nil {
+		return false
+	}
+	if env == nil {
+		env = os.Environ()
+	}
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "HYPRLAND_INSTANCE_SIGNATURE="); ok && v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func parseScreen(monOut, clientOut []byte) (*Screen, error) {
