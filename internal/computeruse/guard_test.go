@@ -103,7 +103,7 @@ func TestOffUntilUserEnables(t *testing.T) {
 func TestAdvertiseNeedsUserAndAccount(t *testing.T) {
 	g, _ := newTestGuard(t)
 	enable(t, g)
-	for e, want := range map[Eligibility]bool{EligibilityUnknown: false, EligibilityNo: false, EligibilityYes: true} {
+	for e, want := range map[Eligibility]bool{EligibilityUnknown: false, EligibilityNo: false, EligibilityLanguage: false, EligibilityYes: true} {
 		g.SetEligibility(e)
 		if g.Advertise() != want {
 			t.Fatalf("eligibility=%s: Advertise()=%v", e, !want)

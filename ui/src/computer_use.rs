@@ -109,10 +109,21 @@ impl App {
         &self.remote_status.computer_use
     }
 
+    /// Google이 열지 않아서 못 쓰는 이유.
+    fn cu_closed_reason(&self) -> Option<&'static str> {
+        match self.cu().eligibility.as_str() {
+            "no" => Some("Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다"),
+            "language" => Some(
+                "Google이 지금은 영어에서만 컴퓨터 사용을 엽니다. ~/.config/gemini-remote/config.json 의 locale 을 en-US 로 바꾸고 데몬을 다시 시작해 주세요.",
+            ),
+            _ => None,
+        }
+    }
+
     /// 컴퓨터 사용을 붙일 수 없는 이유. 없으면 바로 쓸 수 있다.
     fn computer_use_blocker(&self) -> Option<&'static str> {
-        if self.cu().eligibility == "no" {
-            Some("Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다")
+        if let Some(reason) = self.cu_closed_reason() {
+            Some(reason)
         } else if !self.remote_status.remote_enabled {
             Some("먼저 설정에서 이 PC의 원격 제어를 켜 주세요")
         } else {
@@ -565,9 +576,9 @@ impl App {
             ),
         ]
         .spacing(12);
-        if st.eligibility == "no" {
+        if let Some(reason) = self.cu_closed_reason() {
             col = col.push(
-                text(t(loc, "Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다"))
+                text(t(loc, reason))
                     .size(12)
                     .color(pal.warning)
                     .wrapping(text::Wrapping::WordOrGlyph),
@@ -757,9 +768,12 @@ mod tests {
 
     #[test]
     fn 계정에_열리지_않았으면_보내지_않고_알린다() {
+        for reason in ["language", "no"] {
+            let mut app = app(json!({"enabled": true, "eligibility": reason}));
+            send(&mut app, "@computer use 계산기");
+            assert!(app.messages.is_empty() && app.toast.is_some(), "{reason}");
+        }
         let mut app = app(json!({"enabled": true, "eligibility": "no"}));
-        send(&mut app, "@computer use 계산기");
-        assert!(app.messages.is_empty() && app.toast.is_some());
         app.toast = None;
         let _ = app.update(Message::ComputerUse(Msg::Pick));
         assert!(!app.computer_use.attached && app.toast.is_some());

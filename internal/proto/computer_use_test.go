@@ -29,13 +29,15 @@ func TestComputerUseCapabilitiesOnlyWhenAsked(t *testing.T) {
 
 func TestComputerUseGate(t *testing.T) {
 	packed := NewBuilder()
-	packed.AppendBytes(36, []byte{99, 0xAF, 0x01}) // 99, 175
+	packed.AppendBytes(19, []byte{99, 0xAF, 0x01}) // 99, 175
 	single := NewBuilder()
-	single.AppendInt32(36, 99)
+	single.AppendInt32(19, 99)
+	hash := NewBuilder()
+	hash.AppendString(36, "c0ffee") // 기능 번호가 아니다
 	for name, tc := range map[string]struct {
 		data        []byte
 		open, known bool
-	}{"packed": {packed.Bytes(), true, true}, "열리지 않음": {single.Bytes(), false, true}, "목록 없음": {nil, false, false}} {
+	}{"packed": {packed.Bytes(), true, true}, "열리지 않음": {single.Bytes(), false, true}, "목록 없음": {nil, false, false}, "해시만 있음": {hash.Bytes(), false, false}} {
 		res, err := DecodeGetUserStatusResponse(tc.data)
 		if err != nil {
 			t.Fatal(err)

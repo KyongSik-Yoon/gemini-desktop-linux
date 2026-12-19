@@ -1448,6 +1448,11 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "このアカウントでは、コンピュータの使用がまだ提供されていません",
             "Google 尚未向此账号开放使用电脑功能",
         ),
+        "Google이 지금은 영어에서만 컴퓨터 사용을 엽니다. ~/.config/gemini-remote/config.json 의 locale 을 en-US 로 바꾸고 데몬을 다시 시작해 주세요." => (
+            "Google currently offers computer use in English only. Set locale to en-US in ~/.config/gemini-remote/config.json and restart the daemon.",
+            "Google は現在、コンピュータの使用を英語でのみ提供しています。~/.config/gemini-remote/config.json の locale を en-US に変更し、デーモンを再起動してください。",
+            "Google 目前仅在英语环境下提供使用电脑功能。请将 ~/.config/gemini-remote/config.json 中的 locale 改为 en-US，然后重启守护进程。",
+        ),
         "먼저 설정에서 이 PC의 원격 제어를 켜 주세요" => (
             "Turn on remote control for this PC in Settings first",
             "先に設定でこの PC のリモート制御をオンにしてください",

@@ -60,11 +60,36 @@ func (c *Client) GetUserStatus(ctx context.Context) (*proto.UserStatusResult, er
 			if open, known := res.ComputerUseGate(); open {
 				c.executor.ComputerUse().SetEligibility(computeruse.EligibilityYes)
 			} else if known {
-				c.executor.ComputerUse().SetEligibility(computeruse.EligibilityNo)
+				c.setClosedComputerUse()
 			}
 		}
 		return res, err
 	})
+}
+
+// setClosedComputerUse는 컴퓨터 사용이 닫힌 이유를 구분해 기억한다.
+// Google은 언어별로 기능을 열므로(2026-12 기준 영어만), 다른 언어를 쓰면 영어에서는 열렸는지 뒤에서 한 번 더 확인한다.
+// 사용자가 언어를 바꾸기 전에는 영어인 척 켜지 않는다.
+func (c *Client) setClosedComputerUse() {
+	guard := c.executor.ComputerUse()
+	if strings.HasPrefix(strings.ToLower(c.locale()), "en") {
+		guard.SetEligibility(computeruse.EligibilityNo)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		meta := proto.EncodeChatRequestMetadata("en-US", c.timeZone(), strings.ToUpper(c.cfg.DeviceID))
+		reason := computeruse.EligibilityNo
+		if resp, err := c.invokeUnary(ctx, PathGetUserStatus, proto.EncodeGetUserStatusRequest(meta)); err == nil {
+			if res, err := proto.DecodeGetUserStatusResponse(resp); err == nil {
+				if open, _ := res.ComputerUseGate(); open {
+					reason = computeruse.EligibilityLanguage
+				}
+			}
+		}
+		guard.SetEligibility(reason)
+	}()
 }
 
 // GetUserProfile은 OAuth userinfo와 GetUserStatus를 결합해 프로필 이름·이메일·아바타 URL·구독 티어를 반환한다(60초 TTL 캐시 및 동시 호출 병합).

@@ -1801,7 +1801,7 @@ func DecodeGetUserStatusResponse(data []byte) (*UserStatusResult, error) {
 			if f.WireType == WireBytes && strings.Contains(strings.ToLower(string(f.Bytes)), "ultra") {
 				hasUltraPolicy = true
 			}
-		case 36: // repeated FeatureGate (packed 또는 개별 varint)
+		case 19: // repeated FeatureGate (packed 또는 개별 varint). 36번은 같은 자리에 오는 해시 문자열이라 다르다.
 			if f.WireType == WireVarint {
 				res.FeatureGates = append(res.FeatureGates, int32(f.Varint))
 				continue
