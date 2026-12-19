@@ -156,7 +156,7 @@ func RunUIControl(ctx context.Context, code string, captureScreenshot bool) (*Ex
 	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "python3", scriptFile)
+	cmd := screenCommand(runCtx, "python3", scriptFile)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		killProcessGroup(cmd)
@@ -215,13 +215,13 @@ func CollectUIState(ctx context.Context) string {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		if out, err := exec.CommandContext(cctx, "hyprctl", "activewindow", "-j").Output(); err == nil {
+		if out, err := screenCommand(cctx, "hyprctl", "activewindow", "-j").Output(); err == nil {
 			activeOut = out
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		if out, err := exec.CommandContext(cctx, "hyprctl", "clients", "-j").Output(); err == nil {
+		if out, err := screenCommand(cctx, "hyprctl", "clients", "-j").Output(); err == nil {
 			clientOut = out
 		}
 	}()
@@ -317,7 +317,7 @@ for app in desktop:
         break
 print("\n".join(lines))
 `
-	out, err := exec.CommandContext(actx, "python3", "-c", script).Output()
+	out, err := screenCommand(actx, "python3", "-c", script).Output()
 	if err != nil {
 		return ""
 	}
@@ -357,10 +357,10 @@ func takeScreenshotPNG(ctx context.Context, outPath string) error {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if _, err := exec.LookPath("grim"); err == nil {
-		return exec.CommandContext(cctx, "grim", outPath).Run()
+		return screenCommand(cctx, "grim", outPath).Run()
 	}
 	if _, err := exec.LookPath("import"); err == nil {
-		return exec.CommandContext(cctx, "import", "-window", "root", outPath).Run()
+		return screenCommand(cctx, "import", "-window", "root", outPath).Run()
 	}
 	return fmt.Errorf("스크린샷 도구를 찾을 수 없습니다 (grim 또는 imagemagick 필요)")
 }

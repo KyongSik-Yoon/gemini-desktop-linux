@@ -129,7 +129,7 @@ for app in desktop:
         break
 print(json.dumps(items, ensure_ascii=False))
 `
-	out, err := exec.CommandContext(actx, "python3", "-c", script).Output()
+	out, err := screenCommand(actx, "python3", "-c", script).Output()
 	if err != nil {
 		return nil, CollectUIState(ctx)
 	}
@@ -169,7 +169,7 @@ func GetClipboard(ctx context.Context) (string, error) {
 		if _, err := exec.LookPath(args[0]); err != nil {
 			continue
 		}
-		out, err := exec.CommandContext(cctx, args[0], args[1:]...).Output()
+		out, err := screenCommand(cctx, args[0], args[1:]...).Output()
 		if err == nil {
 			return string(out), nil
 		}
@@ -191,7 +191,7 @@ func SetClipboard(ctx context.Context, text string) error {
 		if _, err := exec.LookPath(args[0]); err != nil {
 			continue
 		}
-		cmd := exec.CommandContext(cctx, args[0], args[1:]...)
+		cmd := screenCommand(cctx, args[0], args[1:]...)
 		cmd.Stdin = strings.NewReader(text)
 		if err := cmd.Run(); err == nil {
 			return nil
