@@ -191,6 +191,8 @@ func TestRunEndsWithTheWrittenAnswer(t *testing.T) {
 			t.Errorf("마지막 사진을 보기 전의 답은 거절해야 함: %v", reply)
 		}
 	}
+	settleTime = 50 * time.Millisecond
+	t.Cleanup(func() { settleTime = 6 * time.Second })
 	hold := make(chan struct{})
 	url := startServer(t, func(p *peer) {
 		// 동작과 함께 온 답, 동작하는 동안 온 답, 빈 답은 사진을 보고 한 말이 아니다.
@@ -204,6 +206,9 @@ func TestRunEndsWithTheWrittenAnswer(t *testing.T) {
 		p.send(`{"serverContent":{"outputTranscription":{"text":"사십육이에요"}}}`)
 		p.send(`{"toolCall":{"functionCalls":[` + finish("5", "답은 46입니다.") + `]}}`)
 		<-hold // 답은 사용량을 기다리지 않고 나가야 한다
+		if p.recv()["toolResponse"] == nil {
+			t.Error("사용량이 안 오면 답을 받았다고 알려야 함")
+		}
 		p.send(`{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"},"usageMetadata":{"promptTokenCount":70,"responseTokenCount":5}}`)
 		p.recv()
 	})

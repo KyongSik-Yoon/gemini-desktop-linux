@@ -21,8 +21,6 @@ const (
 	maxCalls    = 30
 	// 서버는 120초 동안 아무것도 안 보내면 끊는다.
 	keepAlive = 45 * time.Second
-	// 답을 받은 뒤 서버가 사용량을 알려 줄 때까지 기다리는 시간이다.
-	settleTime = 10 * time.Second
 
 	finishTool = "finish"
 )
@@ -109,6 +107,22 @@ func (m *serverMessage) usage() Usage {
 	out.TextIn, out.TextOut = max(0, out.TextIn), max(0, out.TextOut)
 	return out
 }
+
+// idle은 일이 다 끝났다는 뜻이다. 생각을 켜면 "하겠습니다" 같은 중간 말에도 turnComplete 가 오므로 상태를 함께 본다.
+func (m *serverMessage) idle() bool {
+	c := m.ServerContent
+	if c == nil || !c.TurnComplete {
+		return false
+	}
+	status := c.InteractionStatus
+	if status == "" {
+		status = m.InteractionStatus
+	}
+	return status != "IN_PROGRESS"
+}
+
+// settleTime은 답을 받은 뒤 서버가 사용량을 알려 줄 때까지 기다리는 시간이다. 시험에서 줄인다.
+var settleTime = 6 * time.Second
 
 type obj = map[string]any
 
@@ -316,7 +330,14 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 					settling = true
 					go func() {
 						defer leave()
-						used.add(awaitUsage(events))
+						last, ok := awaitUsage(events, settleTime)
+						if !ok {
+							// 서버가 답을 잘 받았다는 말을 기다리며 사용량을 안 보낼 때가 있다. 매번 알리면
+							// 모델이 한 번 더 일해 돈이 더 들므로, 안 올 때만 알린다(실서버 확인).
+							_ = send(obj{"toolResponse": obj{"functionResponses": []obj{{"id": call.ID, "name": call.Name, "response": obj{"status": "shown to the user"}}}}})
+							last, _ = awaitUsage(events, 3*settleTime)
+						}
+						used.add(last)
 					}()
 					return said.String(), nil
 				}
@@ -359,15 +380,8 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 				shown = time.Now()
 			}
 		}
-		if c := m.ServerContent; c != nil && c.TurnComplete {
-			status := c.InteractionStatus
-			if status == "" {
-				status = m.InteractionStatus
-			}
-			// 생각을 켜면 "하겠습니다" 같은 중간 말에도 turnComplete 가 온다. 일이 끝난 것은 IDLE 이다.
-			if status != "IN_PROGRESS" {
-				return said.String(), nil
-			}
+		if m.idle() {
+			return said.String(), nil
 		}
 	}
 }
@@ -380,22 +394,21 @@ func textArg(args map[string]any, name string) string {
 	return v
 }
 
-// awaitUsage는 답을 받은 뒤 서버가 마지막 차례의 사용량을 알려 줄 때까지 기다린다.
-func awaitUsage(events <-chan event) (used Usage) {
-	limit := time.NewTimer(settleTime)
+// awaitUsage는 서버가 마지막 차례의 사용량을 알려 줄 때까지 기다린다. 그 전에 시간이 다 되면 false다.
+func awaitUsage(events <-chan event, wait time.Duration) (Usage, bool) {
+	limit := time.NewTimer(wait)
 	defer limit.Stop()
 	for {
 		select {
 		case ev := <-events:
 			if ev.err != nil {
-				return used
+				return Usage{}, true // 끊겼으니 더 올 것이 없다
 			}
-			used.add(ev.msg.usage())
-			if c := ev.msg.ServerContent; c != nil && c.TurnComplete {
-				return used
+			if u := ev.msg.usage(); u != (Usage{}) {
+				return u, true
 			}
 		case <-limit.C:
-			return used
+			return Usage{}, false
 		}
 	}
 }
