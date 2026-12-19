@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/computeruse"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 )
 
@@ -54,7 +55,15 @@ func (c *Client) GetUserStatus(ctx context.Context) (*proto.UserStatusResult, er
 		if err != nil {
 			return nil, err
 		}
-		return proto.DecodeGetUserStatusResponse(respBytes)
+		res, err := proto.DecodeGetUserStatusResponse(respBytes)
+		if err == nil && c.executor != nil {
+			if open, known := res.ComputerUseGate(); open {
+				c.executor.ComputerUse().SetEligibility(computeruse.EligibilityYes)
+			} else if known {
+				c.executor.ComputerUse().SetEligibility(computeruse.EligibilityNo)
+			}
+		}
+		return res, err
 	})
 }
 

@@ -80,9 +80,50 @@ type Config struct {
 	MCPServers        []MCPServerConfig `json:"mcp_servers"`
 	MCPBridge         MCPBridgeConfig   `json:"mcp_bridge,omitempty"`
 	RemoteEnabled     *bool             `json:"remote_enabled,omitempty"`
+	ComputerUse       ComputerUseConfig `json:"computer_use,omitzero"`
 	ObsidianVaultDir  string            `json:"obsidian_vault_dir,omitempty"`
 	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
 	OAuthClientSecret string            `json:"oauth_client_secret,omitempty"`
+}
+
+// ComputerUseApp은 컴퓨터 사용을 허락하거나 막은 앱이다.
+type ComputerUseApp struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// ComputerUseConfig는 "컴퓨터 사용" 설정이다. 사용자가 직접 켜기 전에는 꺼져 있다.
+type ComputerUseConfig struct {
+	Enabled      bool             `json:"enabled,omitempty"`
+	AllowAllApps bool             `json:"allow_all_apps,omitempty"`
+	AllowedApps  []ComputerUseApp `json:"allowed_apps,omitempty"`
+	BlockedApps  []ComputerUseApp `json:"blocked_apps,omitempty"`
+}
+
+func (c ComputerUseConfig) clone() ComputerUseConfig {
+	c.AllowedApps = append([]ComputerUseApp(nil), c.AllowedApps...)
+	c.BlockedApps = append([]ComputerUseApp(nil), c.BlockedApps...)
+	return c
+}
+
+// GetComputerUse는 컴퓨터 사용 설정의 복사본을 돌려준다.
+func (c *Config) GetComputerUse() ComputerUseConfig {
+	if c == nil {
+		return ComputerUseConfig{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ComputerUse.clone()
+}
+
+// SetComputerUse는 컴퓨터 사용 설정을 바꾼다.
+func (c *Config) SetComputerUse(v ComputerUseConfig) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ComputerUse = v.clone()
+	c.mu.Unlock()
 }
 
 // GetMCPBridge는 MCP 브릿지 기본 설정 복사본을 스레드 안전하게 반환한다.

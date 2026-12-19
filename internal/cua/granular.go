@@ -311,6 +311,13 @@ func BuildGranularActionScript(name string, args map[string]any) (string, error)
 		}
 		return fmt.Sprintf("open_app(%s)\n", strconv.Quote(appName)), nil
 
+	case "launch_desktop": // 문지기가 설치된 앱으로 확인한 open_app
+		id := strings.TrimSpace(strVal(args, "id"))
+		if id == "" {
+			return "", fmt.Errorf("launch_desktop requires id")
+		}
+		return fmt.Sprintf("launch_desktop(%s)\n", strconv.Quote(id)), nil
+
 	case "click_element":
 		idx := intVal(args, 0, "ElementIndex", "element_index", "index")
 		if idx <= 0 {

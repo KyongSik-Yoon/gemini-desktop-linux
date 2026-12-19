@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/computeruse"
 	"github.com/sam/gemini-remote-linux/internal/localapi"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
@@ -83,6 +84,7 @@ func (d *Daemon) RemoteStatus() localapi.RemoteStatusSnapshot {
 		MCPServers:        mcps,
 		RecentEvents:      events,
 		LastSyncUnix:      lastSync,
+		ComputerUse:       d.ComputerUse().State(),
 	}
 }
 
@@ -181,6 +183,7 @@ func (d *Daemon) recordToolEvent(ev robin.ToolExecEvent) {
 			}
 			d.sessionMu.Unlock()
 		case "turn_completed", "session_ended":
+			d.ComputerUse().EndTurn(sid)
 			d.sessionMu.Lock()
 			if entry := d.activeSessions[sid]; entry != nil {
 				entry.turnActive = false
@@ -305,6 +308,33 @@ func (d *Daemon) SetRemoteEnabled(ctx context.Context, enabled bool) error {
 		fmt.Printf("[daemon] 원격 제어 비활성화 및 서버 등록 해제 완료\n")
 	}
 	d.notifyStatusChanged("remote_toggle")
+	return nil
+}
+
+// ComputerUse는 화면 조작을 지키는 문지기다.
+func (d *Daemon) ComputerUse() *computeruse.Guard {
+	if d.executor == nil {
+		return nil
+	}
+	return d.executor.ComputerUse()
+}
+
+// UpdateComputerUse는 컴퓨터 사용 설정을 저장하고, 켜짐이 바뀌면 서버에 바로 알린다.
+func (d *Daemon) UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error {
+	before := d.cfg.GetComputerUse().Enabled
+	if err := d.executor.ComputerUse().UpdateSettings(patch); err != nil {
+		return err
+	}
+	if d.cfg.GetComputerUse().Enabled == before || !d.cfg.IsRemoteEnabled() {
+		return nil
+	}
+	// 저장은 이미 끝났고 문지기가 바로 막으므로, 등록이 실패해도 다음 주기 등록에 맡긴다.
+	if _, err := d.doRegisterDevice(ctx); err != nil {
+		fmt.Printf("[daemon] 컴퓨터 사용 설정 변경 후 RegisterDevice 경고: %v\n", err)
+		return nil
+	}
+	d.markSynced()
+	d.notifyStatusChanged("computer_use")
 	return nil
 }
 

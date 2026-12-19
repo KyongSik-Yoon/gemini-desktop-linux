@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sam/gemini-remote-linux/internal/auth"
+	"github.com/sam/gemini-remote-linux/internal/computeruse"
 	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/cua"
 	"github.com/sam/gemini-remote-linux/internal/mcp"
@@ -33,6 +34,8 @@ type CallRequest struct {
 	ID   string
 	Name string
 	Args map[string]any
+	// SessionID는 호출한 대화다. 컴퓨터 사용 허락을 대화별로 나누는 데 쓴다.
+	SessionID string
 }
 
 // CallResponse는 ClientFunctionCallResult.FunctionResponse 하나에 대응한다.
@@ -117,6 +120,7 @@ type Executor struct {
 	mcpReg           *mcp.Registry
 	httpClient       *http.Client
 	onFoldersChanged func()
+	computerUse      *computeruse.Guard
 
 	procMu        sync.Mutex
 	procs         map[string]*bgProcess
@@ -178,7 +182,30 @@ func NewExecutor(cfg *config.Config, authMgr *auth.Manager, uploader *scotty.Upl
 		mcpReg:     mcpReg,
 		httpClient: &http.Client{Timeout: 60 * time.Second},
 		procs:      make(map[string]*bgProcess),
+
+		computerUse: computeruse.NewGuard(cfg, NotifyDesktop),
 	}
+}
+
+// ComputerUse는 화면 조작 도구를 지키는 문지기다.
+func (e *Executor) ComputerUse() *computeruse.Guard {
+	return e.computerUse
+}
+
+// NotifyDesktop은 앱 창이 가려져 있어도 사용자가 알 수 있게 데스크톱 알림을 띄운다.
+func NotifyDesktop(title, body string) {
+	if os.Getenv("GEMINI_DISABLE_NOTIFICATIONS") == "1" {
+		return
+	}
+	bin, err := exec.LookPath("notify-send")
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, bin, "--app-name=Gemini", title, body).Run()
+	}()
 }
 
 func (e *Executor) getHTTPClient() *http.Client {
@@ -535,7 +562,17 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 		Name: call.Name, // 응답에는 원래 호출된 이름 유지
 	}
 
-	out, attachments, uiState, err := e.dispatch(ctx, cleanName, call.Args, skipPostScreenshot)
+	var (
+		out         map[string]any
+		attachments []scotty.BlobAttachment
+		uiState     string
+		err         error
+	)
+	if cleanName == "ui_control" || cua.IsGranularTool(cleanName) {
+		out, attachments, uiState, err = e.runComputerUse(ctx, call.SessionID, cleanName, call.Args, skipPostScreenshot)
+	} else {
+		out, attachments, uiState, err = e.dispatch(ctx, cleanName, call.Args)
+	}
 	if err != nil {
 		res.Response = map[string]any{"error": err.Error()}
 		return res
@@ -546,7 +583,7 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 	return res
 }
 
-func (e *Executor) dispatch(ctx context.Context, name string, args map[string]any, skipPostScreenshot bool) (map[string]any, []scotty.BlobAttachment, string, error) {
+func (e *Executor) dispatch(ctx context.Context, name string, args map[string]any) (map[string]any, []scotty.BlobAttachment, string, error) {
 	switch name {
 	case "run_command":
 		r, err := e.toolRunCommand(ctx, args)
@@ -606,8 +643,6 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 		}
 		r, err := e.mcpReg.Execute(ctx, srv, tool, subArgs)
 		return r, nil, "", err
-	case "ui_control":
-		return e.toolUIControl(ctx, args, skipPostScreenshot)
 	case "upload_to_drive":
 		r, err := e.toolUploadToDrive(ctx, args)
 		return r, nil, "", err
@@ -618,9 +653,6 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 		r, err := e.toolExportFromDrive(ctx, args)
 		return r, nil, "", err
 	default:
-		if cua.IsGranularTool(name) {
-			return e.toolGranularCUA(ctx, name, args, skipPostScreenshot)
-		}
 		// MCP 도구 직접 호출 라우팅 (git_*, obsidian_*, <server>__<tool>)
 		r, err := e.mcpReg.Execute(ctx, "", name, args)
 		return r, nil, "", err
@@ -1689,12 +1721,74 @@ func (e *Executor) uploadCUAScreenshot(ctx context.Context, imgBytes []byte, mim
 	return []scotty.BlobAttachment{*blob}
 }
 
+// runComputerUse는 문지기의 허락을 받은 뒤에만 화면 조작 도구를 실행한다.
+func (e *Executor) runComputerUse(ctx context.Context, sessionID, name string, args map[string]any, skipPostScreenshot bool) (map[string]any, []scotty.BlobAttachment, string, error) {
+	if name == "run_applescript" || name == "run_script" {
+		return e.toolGranularCUA(ctx, name, args, true) // 리눅스에는 없는 도구라 안내만 돌려준다
+	}
+	if name == "request_take_control" {
+		kind := strings.TrimSpace(strArg(args, "kind", "Kind"))
+		if kind == "" {
+			kind = "other"
+		}
+		if err := e.computerUse.RequestTakeControl(ctx, sessionID, kind); err != nil && err != computeruse.ErrHandedBack {
+			return nil, nil, "", err
+		}
+		out, attachments, uiState, err := e.runComputerUse(ctx, sessionID, "take_screenshot", map[string]any{}, skipPostScreenshot)
+		if err != nil { // 화면을 못 보내도 사용자가 다시 맡긴 사실은 알려야 한다
+			out = map[string]any{"screenshot_error": err.Error()}
+		}
+		out["status"], out["kind"] = "user_handed_back", kind
+		return out, attachments, uiState, nil
+	}
+
+	permit, err := e.computerUse.Begin(ctx, sessionID, name, args)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	defer permit.Done()
+	var (
+		out         map[string]any
+		attachments []scotty.BlobAttachment
+		uiState     string
+	)
+	switch {
+	case name == "ui_control":
+		out, attachments, uiState, err = e.toolUIControl(permit.Ctx, args, skipPostScreenshot)
+	case permit.LaunchID != "":
+		out, attachments, uiState, err = e.toolGranularCUA(permit.Ctx, "launch_desktop", map[string]any{"id": permit.LaunchID}, skipPostScreenshot)
+		if out != nil {
+			out["action"] = name
+		}
+	default:
+		out, attachments, uiState, err = e.toolGranularCUA(permit.Ctx, name, args, skipPostScreenshot)
+	}
+	if permit.Ctx.Err() != nil && ctx.Err() == nil {
+		// 사용자가 끊었다. 반쯤 된 결과 대신 이유를 알린다.
+		if reason := e.computerUse.Interrupted(ctx, sessionID); reason != nil {
+			return nil, nil, "", reason
+		}
+		return nil, nil, "", computeruse.ErrHandedBack
+	}
+	return out, attachments, uiState, err
+}
+
+// hideBlockedView는 보내면 안 되는 앱이 보이면 동작 뒤의 화면을 지운다.
+func (e *Executor) hideBlockedView(ctx context.Context, res *cua.ExecutionResult) {
+	if !e.computerUse.ViewAllowed(ctx) {
+		res.ScreenshotJPEG, res.UIState = nil, ""
+		return
+	}
+	res.UIState = e.computerUse.RedactUIState(res.UIState)
+}
+
 func (e *Executor) toolUIControl(ctx context.Context, args map[string]any, skipPostScreenshot bool) (map[string]any, []scotty.BlobAttachment, string, error) {
 	code := strArg(args, "code", "Code")
 	res, err := cua.RunUIControl(ctx, code, !skipPostScreenshot)
 	if err != nil {
 		return nil, nil, "", err
 	}
+	e.hideBlockedView(ctx, res)
 	attachments := e.uploadCUAScreenshot(ctx, res.ScreenshotJPEG, res.ScreenshotMime)
 	return map[string]any{
 		"stdout":    res.Stdout,
@@ -1722,7 +1816,7 @@ func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[st
 		return map[string]any{"success": true, "length": len(text)}, nil, "", nil
 
 	case "read_screen":
-		uiState := cua.CollectUIState(ctx)
+		uiState := e.computerUse.RedactUIState(cua.CollectUIState(ctx))
 		return map[string]any{"ui_state": uiState}, nil, uiState, nil
 
 	case "read_som":
@@ -1730,7 +1824,7 @@ func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[st
 		return map[string]any{
 			"elements": elems,
 			"count":    len(elems),
-		}, nil, uiState, nil
+		}, nil, e.computerUse.RedactUIState(uiState), nil
 
 	case "take_screenshot":
 		savePath := ""
@@ -1746,7 +1840,7 @@ func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[st
 			return nil, nil, "", err
 		}
 		attachments := e.uploadCUAScreenshot(ctx, imgBytes, mimeType)
-		uiState := cua.CollectUIState(ctx)
+		uiState := e.computerUse.RedactUIState(cua.CollectUIState(ctx))
 		out := map[string]any{
 			"success":   true,
 			"mime_type": mimeType,
@@ -1756,30 +1850,6 @@ func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[st
 			out["saved_path"] = savePath
 		}
 		return out, attachments, uiState, nil
-
-	case "request_take_control":
-		kind := strings.TrimSpace(strArg(args, "kind", "Kind"))
-		if kind == "" {
-			kind = "other"
-		}
-		phase := strings.TrimSpace(strArg(args, "phase", "Phase"))
-		msg := fmt.Sprintf("Gemini requests user control (%s)", kind)
-		if phase != "" {
-			msg = fmt.Sprintf("%s: %s", msg, phase)
-		}
-		// 데스크톱 알림이 가능하면 사용자에게 즉시 알린다(실패해도 무시).
-		_ = exec.CommandContext(ctx, "notify-send", "Gemini Computer Use", msg).Run()
-		var attachments []scotty.BlobAttachment
-		if imgBytes, mimeType, err := cua.CaptureScreenshotBytes(ctx, ""); err == nil {
-			attachments = e.uploadCUAScreenshot(ctx, imgBytes, mimeType)
-		}
-		uiState := cua.CollectUIState(ctx)
-		return map[string]any{
-			"status":  "user_control_requested",
-			"kind":    kind,
-			"phase":   phase,
-			"message": "Notified user on Linux desktop to complete the sensitive step directly.",
-		}, attachments, uiState, nil
 	}
 
 	code, err := cua.BuildGranularActionScript(name, args)
@@ -1790,6 +1860,7 @@ func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[st
 	if err != nil {
 		return nil, nil, "", err
 	}
+	e.hideBlockedView(ctx, res)
 	if res.ExitCode != 0 {
 		msg := strings.TrimSpace(res.Stderr)
 		if msg == "" {

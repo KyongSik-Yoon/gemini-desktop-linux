@@ -949,6 +949,13 @@ def open_app(name):
             return
     raise RuntimeError(f"application not found: {s}")
 
+def launch_desktop(desktop_id):
+    if not shutil.which("gtk-launch"):
+        raise RuntimeError("gtk-launch not found")
+    r = _run(["gtk-launch", "--", desktop_id])
+    if r.returncode != 0:
+        raise RuntimeError(f"application could not be opened: {r.stderr.strip()}")
+
 def open_application(name):
     return open_app(name)
 

@@ -502,7 +502,16 @@ type DesktopDeviceParams struct {
 	BootstrapFiles    []BootstrapFileInfo
 	BundledMcp        []BundledMcpServerInfo
 	SkillDeclarations []SkillDeclarationInfo
+	// ComputerUse는 컴퓨터 사용 도구를 서버에 알릴지다. 사용자가 켜고 계정에 열려 있을 때만 참이다.
+	ComputerUse bool
 }
+
+// 컴퓨터 사용 Capability ID (Gemini.app 1.159.4.1815 실측).
+const (
+	capabilityCUAVisualTools          = 492
+	capabilityCUAPointerPrimitives    = 548
+	capabilityCUAProactiveTakeControl = 631
+)
 
 // EncodeDesktopDeviceInfo는 Assistant_Proactive_DesktopDeviceInfo 메시지를 인코딩한다.
 func EncodeDesktopDeviceInfo(p DesktopDeviceParams) []byte {
@@ -529,7 +538,11 @@ func EncodeDesktopDeviceInfo(p DesktopDeviceParams) []byte {
 	b.AppendString(6, p.DeviceID)
 
 	// 7: supported_client_capabilities (macOS Gemini.app 실측 Capability ID 목록)
-	for _, capID := range []int32{379, 467, 451, 506, 524, 453} {
+	caps := []int32{379, 467, 451, 506, 524, 453}
+	if p.ComputerUse {
+		caps = append(caps, capabilityCUAVisualTools, capabilityCUAPointerPrimitives, capabilityCUAProactiveTakeControl)
+	}
+	for _, capID := range caps {
 		b.AppendInt32(7, capID)
 	}
 	b.AppendBool(8, true) // enable_remote_command = true
