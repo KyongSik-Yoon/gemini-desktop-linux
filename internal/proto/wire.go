@@ -358,18 +358,18 @@ func decodeValueDepth(data []byte, depth int) any {
 	return nil
 }
 
-// SchemaType enum (Assistant_Lamda_V2_FunctionCalling_Schema.TypeEnum @ 0xa0eeb00)
+// SchemaType enum (google.ai.generativelanguage.v1beta.Type)
 const (
 	TypeUnspecified int32 = 0
 	TypeString      int32 = 1
-	TypeInteger     int32 = 2
-	TypeNumber      int32 = 3
+	TypeNumber      int32 = 2
+	TypeInteger     int32 = 3
 	TypeBoolean     int32 = 4
 	TypeArray       int32 = 5
 	TypeObject      int32 = 6
 )
 
-// SchemaDef는 Assistant_Lamda_V2_FunctionCalling_Schema를 표현한다.
+// SchemaDef는 google.ai.generativelanguage.v1beta.Schema를 표현한다.
 type SchemaDef struct {
 	Type        int32
 	Description string
@@ -380,20 +380,21 @@ type SchemaDef struct {
 	Required    []string
 }
 
-// EncodeSchema는 Assistant_Lamda_V2_FunctionCalling_Schema 필드 번호(1~8)에 맞춰 직렬화한다.
+// EncodeSchema는 google.ai.generativelanguage.v1beta.Schema 필드 번호에 맞춰 직렬화한다.
 func EncodeSchema(s *SchemaDef) []byte {
 	if s == nil {
 		return nil
 	}
 	b := NewBuilder()
 	b.AppendInt32(1, s.Type)
-	b.AppendString(2, s.Description)
-	b.AppendBool(3, s.Nullable)
+	// 2번은 format이다. 번호가 어긋나면 서버가 엉뚱한 칸으로 읽어 모든 도구 호출을 거절할 수 있다.
+	b.AppendString(3, s.Description)
+	b.AppendBool(4, s.Nullable)
 	for _, e := range s.Enum {
-		b.AppendString(4, e)
+		b.AppendString(5, e)
 	}
 	if s.Items != nil {
-		b.AppendMessage(5, EncodeSchema(s.Items))
+		b.AppendMessage(6, EncodeSchema(s.Items))
 	}
 	if len(s.Properties) > 0 {
 		keys := make([]string, 0, len(s.Properties))
@@ -405,7 +406,7 @@ func EncodeSchema(s *SchemaDef) []byte {
 			entry := NewBuilder()
 			entry.AppendStringAlways(1, k)
 			entry.AppendMessage(2, EncodeSchema(s.Properties[k]))
-			b.AppendMessage(6, entry.Bytes())
+			b.AppendMessage(7, entry.Bytes())
 		}
 	}
 	for _, r := range s.Required {
