@@ -1200,7 +1200,7 @@ impl App {
                                 ..button::Style::default()
                             }
                         });
-                right_actions = right_actions.push(send_btn);
+                right_actions = right_actions.push(container(send_btn).id("composer-send"));
             }
         }
 
@@ -1313,10 +1313,15 @@ impl App {
             toolbar = toolbar.push(device_btn);
         }
 
-        toolbar = toolbar
-            .push(space::horizontal())
-            .push(model_btn)
-            .push(right_actions);
+        // 폭이 모자라면 왼쪽 칩이 다음 줄로 내려간다. 한 줄에 두면 맨 끝의 보내기 버튼이 눌려 납작해진다.
+        let toolbar = row![
+            container(toolbar.wrap().vertical_spacing(6)).width(Fill),
+            row![model_btn, right_actions]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(6)
+        .align_y(Alignment::End);
 
         card_col = card_col.push(toolbar);
 

@@ -363,6 +363,10 @@ fn shoot_computer_use(mode: ThemeMode, tag: &str) {
     app.computer_use.attached = true;
     shoot(&app, &format!("cu-chip-{tag}"));
 
+    app.composer_mode = crate::ComposerMode::Task;
+    app.composer_has_text = true;
+    shoot(&app, &format!("cu-chip-task-{tag}"));
+
     let mut app = cu_app(mode, cu_asking());
     app.computer_use.risks_open = true;
     shoot(&app, &format!("cu-consent-{tag}"));
@@ -643,3 +647,27 @@ fn 에이전트_클릭_및_실서버_동작_검증() {
     }
 }
 
+/// 칩이 여러 개 붙어도 맨 끝의 보내기 버튼은 제 크기여야 한다.
+#[test]
+fn 좁은_창에서도_보내기_버튼이_눌리지_않는다() {
+    let mut app = cu_app(ThemeMode::Light, json!({"enabled": true, "eligibility": "yes"}));
+    app.locale = Locale::En;
+    app.computer_use.attached = true;
+    app.composer_mode = crate::ComposerMode::Task;
+    app.composer_has_text = true;
+    for width in [780.0, 1000.0, WINDOW.0] {
+        app.window_width = width;
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        let mut sim = Simulator::with_size(
+            settings,
+            Size::new(width, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        let send = sim
+            .find(iced_test::selector::id("composer-send"))
+            .expect("보내기 버튼")
+            .bounds();
+        assert_eq!((send.width, send.height), (34.0, 34.0), "창 폭 {width}");
+        assert!(send.x + send.width <= width, "창 폭 {width}: 화면 밖으로 나감");
+    }
+}
