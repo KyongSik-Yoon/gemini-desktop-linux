@@ -17,10 +17,11 @@ var errBadPPM = errors.New("화면 사진(PPM) 형식이 예상과 다릅니다"
 
 // captureFastJPEG는 압축하지 않은 화면을 받아 바로 JPEG로 만든다.
 // 큰 화면에서 PNG로 찍고 다시 푸는 데 걸리던 시간(모니터 2대에서 2.6초)을 없앤다.
-func captureFastJPEG(ctx context.Context) ([]byte, error) {
+// grimArgs로 찍을 모니터를 고를 수 있다.
+func captureFastJPEG(ctx context.Context, grimArgs ...string) ([]byte, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	raw, err := screenCommand(cctx, "grim", "-t", "ppm", "-").Output()
+	raw, err := screenCommand(cctx, "grim", append(grimArgs, "-t", "ppm", "-")...).Output()
 	if err != nil {
 		return nil, err
 	}

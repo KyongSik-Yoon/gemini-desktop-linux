@@ -26,12 +26,16 @@ type Screen struct {
 	Locked    bool
 	NoDisplay bool
 	// Windows는 보이는 창만, 위에 놓인 순서대로 담는다.
-	Windows                   []Window
+	Windows []Window
+	// Displays는 켜진 모니터다.
+	Displays                  []Display
 	minX, minY, width, height int
 }
 
 type hyprMonitor struct {
 	ID              int     `json:"id"`
+	Name            string  `json:"name"`
+	Focused         bool    `json:"focused"`
 	X               int     `json:"x"`
 	Y               int     `json:"y"`
 	Width           int     `json:"width"`
@@ -138,9 +142,15 @@ func parseScreen(monOut, clientOut []byte) (*Screen, error) {
 		if scale <= 0 {
 			scale = 1
 		}
+		d := Display{
+			Name: m.Name, X: m.X, Y: m.Y, Focused: m.Focused,
+			W: int(math.RoundToEven(float64(m.Width) / scale)), H: int(math.RoundToEven(float64(m.Height) / scale)),
+		}
+		if m.Name != "" && d.W > 0 && d.H > 0 && (m.DPMSStatus == nil || *m.DPMSStatus) {
+			scr.Displays = append(scr.Displays, d)
+		}
 		scr.minX, scr.minY = min(scr.minX, m.X), min(scr.minY, m.Y)
-		maxX = max(maxX, m.X+int(math.RoundToEven(float64(m.Width)/scale)))
-		maxY = max(maxY, m.Y+int(math.RoundToEven(float64(m.Height)/scale)))
+		maxX, maxY = max(maxX, d.X+d.W), max(maxY, d.Y+d.H)
 	}
 	if maxX == math.MinInt {
 		scr.minX, scr.minY, maxX, maxY = 0, 0, 1, 1
