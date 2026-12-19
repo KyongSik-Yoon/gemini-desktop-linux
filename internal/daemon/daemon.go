@@ -13,6 +13,7 @@ import (
 
 	"github.com/sam/gemini-remote-linux/internal/auth"
 	"github.com/sam/gemini-remote-linux/internal/config"
+	"github.com/sam/gemini-remote-linux/internal/live"
 	"github.com/sam/gemini-remote-linux/internal/localapi"
 	"github.com/sam/gemini-remote-linux/internal/mcp"
 	"github.com/sam/gemini-remote-linux/internal/proto"
@@ -29,6 +30,7 @@ type Daemon struct {
 	executor      *tools.Executor
 	mcpReg        *mcp.Registry
 	robinCli      *robin.Client
+	live          *live.Store
 	watcher       *punctual.Watcher
 	sessionRunner func(ctx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error
 	closeOnce     sync.Once
@@ -108,12 +110,14 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 		executor:       executor,
 		mcpReg:         mcpReg,
 		robinCli:       robinCli,
+		live:           live.NewStore(),
 		watcher:        watcher,
 		sessionRunner:  robinCli.ExecuteRemoteToolsSessionWithHooks,
 		activeSessions: make(map[string]*sessionEntry),
 		lastHintProbe:  make(map[string]time.Time),
 		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
 	}
+	executor.ComputerUse().SetLiveInfo(d.live.Info)
 	executor.ComputerUse().SetOnChange(func() { d.notifyStatusChanged("computer_use") })
 	executor.SetOnFoldersChanged(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -51,3 +51,23 @@ func TestComputerUseSettingsAndControlAPI(t *testing.T) {
 	call("POST", "/v1/computer-use/control", `{"action":"stop"}`, 200)
 	call("POST", "/v1/computer-use/control", `{"action":"nope"}`, 400)
 }
+
+func TestFastComputerUseLooksLikeAChat(t *testing.T) {
+	cfg := &config.Config{DeviceID: "T"}
+	s := NewServer(cfg, nil, "") // Gemini 대화 연결이 없어도 된다
+	s.SetRemoteController(&fakeRemoteController{guard: computeruse.NewGuard(cfg, nil)})
+	ask := func(text string) string {
+		rec := httptest.NewRecorder()
+		s.handleChatStream(rec, httptest.NewRequest("POST", "/v1/chat/stream", strings.NewReader(`{"text":"`+text+`","fast_computer_use":true}`)))
+		return rec.Body.String()
+	}
+	got := ask("계산기 열어 줘")
+	for _, want := range []string{`"delta":"었어요"`, "event: done", `"text":"열었어요"`, `"model_display_name":"Gemini Live"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s 가 없음:\n%s", want, got)
+		}
+	}
+	if got := ask("fail"); !strings.Contains(got, "event: error") || !strings.Contains(got, "크레딧") || strings.Contains(got, "event: done") {
+		t.Errorf("실패 이유를 알려야 함:\n%s", got)
+	}
+}

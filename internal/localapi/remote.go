@@ -50,6 +50,8 @@ type RemoteController interface {
 	EnsureProactiveSession(routingKey string) bool
 	ComputerUse() *computeruse.Guard
 	UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error
+	RunFastComputerUse(ctx context.Context, prompt string, onText func(all string) error) (string, error)
+	SetLiveKey(ctx context.Context, key string) error
 }
 
 // SetRemoteController는 데몬 원격 제어 컨트롤러를 로컬 IPC 서버에 주입한다.
