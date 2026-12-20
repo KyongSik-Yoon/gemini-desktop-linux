@@ -73,16 +73,19 @@ const (
 
 // UIPreferences는 앱의 영속 환경설정(모델, 사고 수준, 테마, 언어, 개인 인텔리전스, 지침, 트레이 최소화, 사이드바 폭 등)이다.
 type UIPreferences struct {
-	SelectedModelID      string              `json:"selected_model_id,omitempty"`
-	ThinkingLevel        int32               `json:"thinking_level"` // 0: 자동, 1: 낮음, 4: 보통, 2: 높음
-	ThemeMode            string              `json:"theme_mode,omitempty"` // system, light, dark
-	Language             string              `json:"language,omitempty"`   // system, ko, en, ja, zh
-	PersonalIntelligence bool                `json:"personal_intelligence"`
-	CustomInstructions   string              `json:"custom_instructions,omitempty"`
-	CloseToTray          *bool               `json:"close_to_tray,omitempty"`
-	SidebarWidth         int                 `json:"sidebar_width,omitempty"` // 0이면 UI 기본값(284px) 사용
-	UnreadOverrides      map[string]bool     `json:"unread_overrides,omitempty"`
-	NotebookLinks        map[string][]string `json:"notebook_links,omitempty"`
+	SelectedModelID      string `json:"selected_model_id,omitempty"`
+	ThinkingLevel        int32  `json:"thinking_level"`       // 0: 자동, 1: 낮음, 4: 보통, 2: 높음
+	ThemeMode            string `json:"theme_mode,omitempty"` // system, light, dark
+	Language             string `json:"language,omitempty"`   // system, ko, en, ja, zh
+	PersonalIntelligence bool   `json:"personal_intelligence"`
+	CustomInstructions   string `json:"custom_instructions,omitempty"`
+	CloseToTray          *bool  `json:"close_to_tray,omitempty"`
+	SidebarWidth         int    `json:"sidebar_width,omitempty"` // 0이면 UI 기본값(284px) 사용
+	// 어디서나 부르는 작은 창이 보통 모드에서 쓸 모델과 사고 수준. 없으면 앱에서 고른 것을 따른다.
+	QuickModelID       string              `json:"quick_model_id,omitempty"`
+	QuickThinkingLevel *int32              `json:"quick_thinking_level,omitempty"`
+	UnreadOverrides    map[string]bool     `json:"unread_overrides,omitempty"`
+	NotebookLinks      map[string][]string `json:"notebook_links,omitempty"`
 }
 
 // WorkspaceStore는 노트북·예약 작업·라이브러리·UI 설정을 ~/.config/gemini-remote/ 하위에 영속 저장한다.
@@ -169,6 +172,10 @@ func (st *WorkspaceStore) clonePreferencesLocked() UIPreferences {
 		v := *st.prefs.CloseToTray
 		cp.CloseToTray = &v
 	}
+	if st.prefs.QuickThinkingLevel != nil {
+		v := *st.prefs.QuickThinkingLevel
+		cp.QuickThinkingLevel = &v
+	}
 	cp.UnreadOverrides = make(map[string]bool, len(st.prefs.UnreadOverrides))
 	for k, v := range st.prefs.UnreadOverrides {
 		cp.UnreadOverrides[k] = v
@@ -196,6 +203,13 @@ func (st *WorkspaceStore) PatchPreferences(patch map[string]any) (UIPreferences,
 	}
 	if v, ok := patch["thinking_level"].(float64); ok {
 		st.prefs.ThinkingLevel = int32(v)
+	}
+	if v, ok := patch["quick_model_id"].(string); ok {
+		st.prefs.QuickModelID = strings.TrimSpace(v)
+	}
+	if v, ok := patch["quick_thinking_level"].(float64); ok {
+		level := int32(v)
+		st.prefs.QuickThinkingLevel = &level
 	}
 	if v, ok := patch["theme_mode"].(string); ok {
 		switch v {

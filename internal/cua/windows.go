@@ -91,11 +91,51 @@ func ReadScreen(ctx context.Context) (*Screen, error) {
 	if err != nil {
 		return nil, err
 	}
+	layerOut, err := screenCommand(cctx, "hyprctl", "layers", "-j").Output()
+	if err != nil {
+		return nil, fmt.Errorf("떠 있는 창을 읽을 수 없습니다: %w", err)
+	}
+	own, err := parseOwnLayers(layerOut)
+	if err != nil {
+		return nil, err
+	}
+	scr.Windows = append(own, scr.Windows...)
 	// locked 명령이 없는 옛 버전은 "unknown request"를 돌려주므로 잠금으로 보지 않는다.
 	if out, err := screenCommand(cctx, "hyprctl", "locked").Output(); err == nil {
 		scr.Locked = strings.TrimSpace(string(out)) == "true"
 	}
 	return scr, nil
+}
+
+// QuickBarNamespace는 이 앱이 모든 창 위에 띄우는 작은 창의 이름이다(ui/src/quick.rs와 같아야 한다).
+const QuickBarNamespace = "gemini-quick"
+
+// parseOwnLayers는 이 앱이 띄운 작은 창을 찾는다. 보통 창 목록에는 나오지 않으므로 따로 읽어,
+// Gemini가 거기 있는 허락 버튼이나 설정을 스스로 누르지 못하게 이 앱의 창으로 친다.
+func parseOwnLayers(out []byte) ([]Window, error) {
+	var monitors map[string]struct {
+		Levels map[string][]struct {
+			Namespace string `json:"namespace"`
+			X         int    `json:"x"`
+			Y         int    `json:"y"`
+			W         int    `json:"w"`
+			H         int    `json:"h"`
+		} `json:"levels"`
+	}
+	if err := json.Unmarshal(out, &monitors); err != nil {
+		return nil, fmt.Errorf("떠 있는 창 해석 실패: %w", err)
+	}
+	var own []Window
+	for _, m := range monitors {
+		for _, level := range m.Levels {
+			for _, l := range level {
+				if l.Namespace == QuickBarNamespace {
+					own = append(own, Window{Class: "gemini-ui", X: l.X, Y: l.Y, W: l.W, H: l.H})
+				}
+			}
+		}
+	}
+	return own, nil
 }
 
 func onHyprland(env []string) bool {

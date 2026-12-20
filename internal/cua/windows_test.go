@@ -45,3 +45,29 @@ func TestParseScreenAllDisplaysOff(t *testing.T) {
 		t.Fatalf("꺼진 화면을 알아채야 함: %+v, %v", scr, err)
 	}
 }
+
+func TestOwnLayersCoverTheWindowsBelow(t *testing.T) {
+	scr, err := parseScreen(
+		[]byte(`[{"name":"DP-1","x":0,"y":0,"width":1000,"height":1000,"scale":1,"activeWorkspace":{"name":"1"}}]`),
+		[]byte(`[{"class":"browser","at":[0,0],"size":[1000,1000],"mapped":true,"workspace":{"name":"1"},"focusHistoryID":0}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, err := parseOwnLayers([]byte(`{"DP-1":{"levels":{
+	 "2":[{"namespace":"waybar","x":0,"y":0,"w":1000,"h":26}],
+	 "3":[{"namespace":"gemini-quick","x":300,"y":2,"w":400,"h":28}]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scr.Windows = append(own, scr.Windows...)
+	if got := scr.ClassAt(500, 10); got != "gemini-ui" {
+		t.Errorf("작은 창 위 = %q", got)
+	}
+	if got := scr.ClassAt(100, 10); got != "browser" {
+		t.Errorf("작은 창 옆 = %q", got)
+	}
+	// 작은 창이 떠 있어도 키보드는 아래 앱이 받는다.
+	if got := scr.FocusedClass(); got != "browser" {
+		t.Errorf("키보드를 받는 창 = %q", got)
+	}
+}
