@@ -233,6 +233,39 @@ func TestRunEndsWithTheWrittenAnswer(t *testing.T) {
 	}
 }
 
+// 계산기를 열라고 했는데 머리로만 계산해 답하는 일이 실제로 있었다.
+func TestRunAsksOnceToUseTheComputer(t *testing.T) {
+	const idle = `{"serverContent":{"outputTranscription":{"text":"4입니다."},"turnComplete":true,"interactionStatus":"IDLE"}}`
+	const finish = `{"toolCall":{"functionCalls":[{"id":"1","name":"finish","args":{"answer":"4"}}]}}`
+	told := func(v any) bool { s, _ := v.(string); return strings.HasPrefix(s, "NOT_STARTED") }
+	for name, script := range map[string]func(p *peer){
+		"말로만 답함": func(p *peer) {
+			p.send(idle)
+			if in, _ := p.recv()["realtimeInput"].(map[string]any); !told(in["text"]) {
+				t.Errorf("화면을 쓰라고 해야 함: %v", in)
+			}
+		},
+		"바로 끝냄": func(p *peer) {
+			p.send(finish)
+			reply := p.recv()["toolResponse"].(map[string]any)["functionResponses"].([]any)[0].(map[string]any)
+			if !told(reply["response"].(map[string]any)["error"]) {
+				t.Errorf("화면을 쓰라고 해야 함: %v", reply)
+			}
+		},
+	} {
+		// 다시 시켜도 화면이 필요 없다고 하면 그 답을 받는다.
+		url := startServer(t, func(p *peer) { script(p); p.send(idle); p.recv() })
+		if got, err := testStore(t).run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", Hooks{}); err != nil || got != "4입니다." {
+			t.Errorf("%s: got=%q err=%v", name, got, err)
+		}
+		url = startServer(t, func(p *peer) { script(p); p.send(openCall); p.recv(); p.send(idle); p.recv() })
+		runner := &fakeRunner{}
+		if _, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", Hooks{}); err != nil || len(runner.names) != 1 {
+			t.Errorf("%s: names=%v err=%v", name, runner.names, err)
+		}
+	}
+}
+
 func TestRunStopsForTheUser(t *testing.T) {
 	url := startServer(t, func(p *peer) { p.send(openCall); p.recv() })
 	if _, err := testStore(t).run(t.Context(), url, &fakeRunner{err: computeruse.ErrStopped}, "s", "계산해 줘", Hooks{}); !errors.Is(err, computeruse.ErrStopped) {
