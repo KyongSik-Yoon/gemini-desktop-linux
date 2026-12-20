@@ -557,6 +557,11 @@ pub struct UIPreferences {
     pub close_to_tray: bool,
     #[serde(default)]
     pub sidebar_width: u16,
+    /// 작은 창이 보통 모드에서 쓸 모델과 사고 수준. 없으면 앱에서 고른 것을 따른다.
+    #[serde(default)]
+    pub quick_model_id: String,
+    #[serde(default)]
+    pub quick_thinking_level: Option<i32>,
 }
 
 #[allow(dead_code)]

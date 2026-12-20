@@ -1508,6 +1508,121 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "確認せずにすべてのアプリを許可…",
             "不再询问，允许所有应用…",
         ),
+        "gemini-remote 데몬에 연결할 수 없습니다. 터미널에서 이 명령을 실행해 주세요: systemctl --user start gemini-remote" => (
+            "Can't reach the gemini-remote daemon. Run this in a terminal: systemctl --user start gemini-remote",
+            "gemini-remote デーモンに接続できません。ターミナルで次のコマンドを実行してください: systemctl --user start gemini-remote",
+            "无法连接 gemini-remote 守护进程。请在终端中运行：systemctl --user start gemini-remote",
+        ),
+        "끝났습니다" => (
+            "Done",
+            "完了しました",
+            "已完成",
+        ),
+        "단축키를 저장하지 못했습니다" => (
+            "Couldn't save the shortcut",
+            "ショートカットを保存できませんでした",
+            "无法保存快捷键",
+        ),
+        "모델과 사고 수준" => (
+            "Model and thinking level",
+            "モデルと思考レベル",
+            "模型和思考深度",
+        ),
+        "부르는 단축키" => (
+            "Shortcut to open this",
+            "呼び出しショートカット",
+            "打开快捷键",
+        ),
+        "이어서 시킬 일을 적어 주세요" => (
+            "What next?",
+            "続けて頼むことを入力",
+            "接下来要做什么？",
+        ),
+        "Gemini가 이 컴퓨터로 할 일을 적어 주세요" => (
+            "What should Gemini do on this computer?",
+            "このコンピュータで Gemini に頼むことを入力",
+            "让 Gemini 在这台电脑上做什么？",
+        ),
+        "복사했습니다" => (
+            "Copied",
+            "コピーしました",
+            "已复制",
+        ),
+        "앱에서 API 키 넣기" => (
+            "Add an API key in the app",
+            "アプリで API キーを入力",
+            "在应用中添加 API 密钥",
+        ),
+        "빠른 모드에서는 쓰지 않습니다" => (
+            "Not used in fast mode",
+            "高速モードでは使いません",
+            "快速模式下不使用",
+        ),
+        "아직 없음" => (
+            "None yet",
+            "未設定",
+            "尚未设置",
+        ),
+        "앱에서 모든 설정 보기" => (
+            "All settings in the app",
+            "アプリですべての設定を見る",
+            "在应用中查看所有设置",
+        ),
+        "모델 목록을 불러오지 못했습니다. 기본 모델로 작업합니다." => (
+            "Couldn't load the models. The default model will be used.",
+            "モデル一覧を読み込めませんでした。既定のモデルを使います。",
+            "无法加载模型列表，将使用默认模型。",
+        ),
+        "이 데스크톱에서는 앱이 단축키를 정할 수 없습니다. 시스템의 단축키 설정에서 이 명령을 걸어 주세요." => (
+            "The app can't set a shortcut on this desktop. Bind this command in your system's keyboard settings.",
+            "このデスクトップではアプリからショートカットを設定できません。システムのキーボード設定でこのコマンドを割り当ててください。",
+            "在此桌面上应用无法设置快捷键。请在系统的键盘设置中绑定此命令。",
+        ),
+        "Super, Ctrl, Alt 가운데 하나는 함께 눌러야 합니다" => (
+            "Include at least one of Super, Ctrl or Alt",
+            "Super、Ctrl、Alt のいずれかを含めてください",
+            "至少包含 Super、Ctrl 或 Alt 之一",
+        ),
+        "지금은 '{name}'에 쓰이는 단축키입니다. 저장하면 이 창을 부르게 바뀝니다." => (
+            "This is now used for '{name}'. Saving makes it open this box instead.",
+            "現在「{name}」で使われています。保存するとこのウィンドウの呼び出しに変わります。",
+            "此快捷键目前用于“{name}”。保存后将改为打开此窗口。",
+        ),
+        "지금 쓰고 있는 단축키입니다" => (
+            "This is the current shortcut",
+            "現在のショートカットです",
+            "这是当前的快捷键",
+        ),
+        "저장하면 바로 쓸 수 있습니다" => (
+            "Works as soon as you save",
+            "保存するとすぐに使えます",
+            "保存后立即可用",
+        ),
+        "쓰고 싶은 글자를 누르고, 함께 누를 것을 고르세요." => (
+            "Press the key you want, then pick what to hold with it.",
+            "使いたいキーを押し、一緒に押すキーを選んでください。",
+            "按下想用的键，再选择要一起按住的键。",
+        ),
+        "Gemini가 생각하는 중…" => (
+            "Gemini is thinking…",
+            "Gemini が考えています…",
+            "Gemini 正在思考…",
+        ),
+        "어디서나 부르기" => (
+            "Open from anywhere",
+            "どこからでも呼び出す",
+            "随处呼出",
+        ),
+        "단축키를 누르면 작은 입력칸이 떠서 바로 시킬 수 있습니다" => (
+            "Press a shortcut to get a small box and ask right away",
+            "ショートカットで小さな入力欄を開き、すぐに頼めます",
+            "按快捷键弹出小输入框，立即下达任务",
+        ),
+        "단축키 정하기" => (
+            "Set up",
+            "設定する",
+            "设置",
+        ),
         "태스크 중지" => (
             "Stop task",
             "タスクを停止",

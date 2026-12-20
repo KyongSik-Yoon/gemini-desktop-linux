@@ -6,6 +6,17 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ## [Unreleased]
 
+### Highlights
+
+- **Computer Use from Any Screen**: Press a shortcut, type what Gemini should do, and it gets to work without opening the app. While it works, a thin strip at the top of the screen shows what it is doing, with buttons to take control or stop; questions about using an app and the final answer appear there too, including for tasks started from your phone. Press the shortcut again to stop. It needs a Wayland desktop with layer-shell support, such as Hyprland or Sway; on GNOME and X11, `gemini-ui --ask` opens the main window instead.
+
+### Features
+
+- **Quick Settings in the Box**: Hover over the box and a button appears that opens fast mode, asking before each app, the model and thinking level for normal mode, and the shortcut itself.
+- **Shortcut Setup**: On Hyprland the app sets the shortcut for you, tells you if another feature already uses it, and keeps it in its own file next to your configuration. On other desktops it shows the command to bind.
+- **Computer Use for Other AI Tools**: The `gemini_remote_run` MCP tool has a new `computer_use` option (`auto`, `fast`, or `normal`), so tools like Claude Code can hand over screen tasks and use fast mode when you have turned it on.
+- **New Launch Options**: `gemini-ui --ask`, `--ask-settings`, and `--settings`.
+
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
 ## [v0.6.4] - 2026-12-19
