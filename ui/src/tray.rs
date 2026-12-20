@@ -95,7 +95,11 @@ pub fn try_activate_existing_instance(mode: LaunchMode) -> bool {
 
             match mode {
                 LaunchMode::Settings => {
-                    let _: () = proxy.call("ShowSettings", &()).await.ok()?;
+                    // 새 판을 깐 뒤에도 켜져 있는 옛 앱은 이 말을 모른다. 앱이 둘이 되지 않게 그 창을 꺼낸다.
+                    let shown: zbus::Result<()> = proxy.call("ShowSettings", &()).await;
+                    if shown.is_err() {
+                        let _: () = proxy.call("ShowWindow", &()).await.ok()?;
+                    }
                 }
                 LaunchMode::Normal | LaunchMode::Ask(_) => {
                     let _: () = proxy.call("ShowWindow", &()).await.ok()?;
