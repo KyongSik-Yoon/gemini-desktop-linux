@@ -186,6 +186,8 @@ struct Quick {
     draft: Combo,
     /// 멈추기 단축키도 걸지 사용자가 고른 것. 안 골랐으면 `stop_key`가 정한다.
     stop_choice: Option<bool>,
+    /// 빠른 모드 연결을 미리 열라고 데몬에 알렸다. 부탁을 보내거나 창을 닫으면 끝난다.
+    warmed: bool,
 }
 
 fn later(after: Duration, message: Msg) -> Task<Msg> {
@@ -222,6 +224,7 @@ impl Quick {
             keys: Keys::default(),
             draft: Combo::default(),
             stop_choice: None,
+            warmed: false,
         };
         let first = if ask == Ask::Watch {
             Task::batch([load_prefs(), later(LINGER, Msg::Quit(0))])
@@ -356,7 +359,7 @@ impl Quick {
         self.held = true;
         let open = page.map_or_else(Task::none, |p| self.go(Some(p)));
         // 앱에서 바꾼 설정과 모델을 따라간다.
-        Task::batch([open, load_prefs(), load_models(None)])
+        Task::batch([open, load_prefs(), load_models(None), self.keep_warm()])
     }
 
     fn dismiss(&mut self) -> Task<Msg> {
@@ -368,7 +371,19 @@ impl Quick {
         self.answer = None;
         self.input.clear();
         self.talk = Talk::default();
-        Task::none()
+        self.keep_warm()
+    }
+
+    /// 글을 치는 동안 빠른 모드 연결을 미리 열어 둔다. 보낼 때 연결 시간이 빠진다.
+    /// 열어 두기만 하면 요금이 들지 않는다. 데몬은 90초 안에 안 쓰면 스스로 닫는다.
+    fn keep_warm(&mut self) -> Task<Msg> {
+        let typing = self.open && self.held && self.run.is_none() && self.cu().fast_ready();
+        if typing == self.warmed {
+            return Task::none();
+        }
+        self.warmed = typing;
+        // 옛 데몬은 이 말을 몰라 오류를 내지만, 미리 못 열 뿐이니 알리지 않는다.
+        Task::perform(ipc::control_computer_use(if typing { "warm" } else { "cool" }), |_| Msg::Focused)
     }
 
     fn go(&mut self, page: Option<Page>) -> Task<Msg> {
@@ -499,6 +514,7 @@ impl Quick {
         let seq = self.seq;
         let (work, handle) = Task::run(ipc::stream_chat(body), move |ev| Msg::Stream(seq, ev)).abortable();
         self.run = Some(Run { handle, request, text: String::new(), fast });
+        self.warmed = false; // 미리 연 연결은 이 부탁이 가져간다
         self.finished = None;
         self.doing = None;
         self.answer = None;
@@ -599,7 +615,9 @@ impl Quick {
                 self.status = snapshot;
                 self.doing = action_label(&self.status.current_tool).or(self.doing);
                 let state = std::mem::take(&mut self.status.computer_use);
-                self.new_state(state)
+                let seen = self.new_state(state);
+                // 처음 뜰 때는 상태를 받은 뒤에야 빠른 모드인지 안다.
+                Task::batch([seen, self.keep_warm()])
             }
             RemoteEvent::Tool(tool) => {
                 if matches!(tool.phase.as_str(), "started" | "start") {
@@ -645,7 +663,7 @@ impl Quick {
             Msg::Clicked(id) => {
                 let on_bar = self.surface.as_ref().is_some_and(|s| s.id == id && s.shape == Shape::Bar);
                 self.held |= on_bar && self.open;
-                Task::none()
+                self.keep_warm()
             }
             Msg::Escape(id) => {
                 if !self.surface.as_ref().is_some_and(|s| s.id == id && s.shape == Shape::Bar) {
