@@ -1,0 +1,70 @@
+package computeruse
+
+import (
+	"context"
+	"errors"
+	"testing"
+)
+
+type fakeA11y struct {
+	on    bool
+	err   error
+	calls []bool
+}
+
+func (f *fakeA11y) Enabled(context.Context) (bool, error) { return f.on, f.err }
+func (f *fakeA11y) SetEnabled(_ context.Context, on bool) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.calls = append(f.calls, on)
+	f.on = on
+	return nil
+}
+
+func TestPlanModeTurnsAccessibilityOnAndBack(t *testing.T) {
+	g, _ := newTestGuard(t)
+	sw := &fakeA11y{}
+	g.SetA11y(sw)
+	enable(t, g)
+	patch := func(p SettingsPatch) {
+		t.Helper()
+		if err := g.UpdateSettings(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 빠른 모드가 꺼져 있으면 계획 모드를 켜도 아직 쓰지 않으므로 건드리지 않는다.
+	patch(SettingsPatch{FastPlan: set(true)})
+	if len(sw.calls) != 0 {
+		t.Fatalf("아직 켜면 안 됨: %v", sw.calls)
+	}
+	patch(SettingsPatch{FastMode: set(true)})
+	if st := g.State(); !sw.on || !st.FastPlan || st.A11y != "on" || !g.cfg.GetComputerUse().A11yByUs {
+		t.Fatalf("계획 모드를 쓰면 켜야 함: %+v %v", st, sw.calls)
+	}
+	patch(SettingsPatch{FastPlan: set(false)})
+	if sw.on || g.cfg.GetComputerUse().A11yByUs || g.State().A11y != "" {
+		t.Fatalf("우리가 켠 것은 도로 꺼야 함: %v", sw.calls)
+	}
+
+	// 사용자가 미리 켜 둔 것은 끄지 않는다.
+	sw.on, sw.calls = true, nil
+	patch(SettingsPatch{FastPlan: set(true)})
+	patch(SettingsPatch{Enabled: set(false)})
+	if !sw.on || len(sw.calls) != 0 {
+		t.Fatalf("사용자가 켠 것을 바꾸면 안 됨: %v", sw.calls)
+	}
+}
+
+func TestPlanModeStaysOffWithoutAccessibility(t *testing.T) {
+	g, _ := newTestGuard(t)
+	g.SetA11y(&fakeA11y{err: errors.New("busctl 없음")})
+	enable(t, g)
+	if err := g.UpdateSettings(SettingsPatch{FastMode: set(true), FastPlan: set(true)}); !errors.Is(err, ErrA11yOff) {
+		t.Fatalf("켜지 못하면 알려야 함: %v", err)
+	}
+	if st := g.State(); st.FastPlan || !st.FastMode {
+		t.Fatalf("계획 모드만 도로 꺼야 함: %+v", st)
+	}
+}

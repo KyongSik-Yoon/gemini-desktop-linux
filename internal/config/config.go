@@ -99,6 +99,10 @@ type ComputerUseConfig struct {
 	AllowedApps  []ComputerUseApp `json:"allowed_apps,omitempty"`
 	BlockedApps  []ComputerUseApp `json:"blocked_apps,omitempty"`
 	FastMode     bool             `json:"fast_mode,omitempty"`
+	// FastPlan은 빠른 모드에서 계획을 먼저 세우고 단추를 이름으로 누르는 실험 기능이다.
+	FastPlan bool `json:"fast_plan,omitempty"`
+	// A11yByUs는 PC의 접근성 스위치를 이 앱이 켰는지다. 그때만 이 앱이 다시 끈다.
+	A11yByUs bool `json:"a11y_by_us,omitempty"`
 }
 
 func (c ComputerUseConfig) clone() ComputerUseConfig {

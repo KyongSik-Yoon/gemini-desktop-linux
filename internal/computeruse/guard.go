@@ -67,6 +67,9 @@ type State struct {
 	// FastMode는 이 앱에서 시킨 작업을 실시간 API로 처리할지다.
 	FastMode bool     `json:"fast_mode"`
 	Live     LiveInfo `json:"live"`
+	// FastPlan은 계획 모드(실험)다. A11y는 그때 PC 접근성 스위치 상태다(on, off, unavailable).
+	FastPlan bool   `json:"fast_plan"`
+	A11y     string `json:"a11y,omitempty"`
 }
 
 // LiveInfo는 빠른 모드의 준비 상태와 이번 달 사용량이다. 금액은 공개 요금으로 어림한 값이다.
@@ -83,6 +86,7 @@ type SettingsPatch struct {
 	AllowedApps  *[]App `json:"allowed_apps"`
 	BlockedApps  *[]App `json:"blocked_apps"`
 	FastMode     *bool  `json:"fast_mode"`
+	FastPlan     *bool  `json:"fast_plan"`
 }
 
 // 모델에게 그대로 전달되는 거절 이유다. 앞의 이름은 macOS 앱의 오류 코드와 같다.
@@ -125,6 +129,7 @@ type Guard struct {
 	changed       chan struct{}
 	onChange      func()
 	liveInfo      func() LiveInfo
+	a11y          a11yState
 	seq           uint64
 	eligibility   Eligibility
 	session       string
@@ -188,14 +193,19 @@ func (g *Guard) State() State {
 		return State{AllowedApps: []App{}, BlockedApps: []App{}, Eligibility: EligibilityUnknown}
 	}
 	set := g.cfg.GetComputerUse()
+	var a11y string
+	if set.FastPlan {
+		a11y = g.a11yLabel() // 스위치를 묻는 동안 문지기를 잡고 있지 않는다
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	st := State{
+		A11y:    a11y,
 		Enabled: set.Enabled, AllowAllApps: set.AllowAllApps,
 		AllowedApps: append([]App{}, set.AllowedApps...), BlockedApps: append([]App{}, set.BlockedApps...),
 		Eligibility: g.eligibility, Active: g.session != "", SessionID: g.session,
 		Control: g.control, RequestKind: g.requestKind, StoppedReason: g.stoppedReason,
-		FastMode: set.FastMode,
+		FastMode: set.FastMode, FastPlan: set.FastPlan,
 	}
 	if g.liveInfo != nil {
 		st.Live = g.liveInfo()
@@ -292,6 +302,9 @@ func (g *Guard) UpdateSettings(p SettingsPatch) error {
 		if p.FastMode != nil {
 			c.FastMode = *p.FastMode
 		}
+		if p.FastPlan != nil {
+			c.FastPlan = *p.FastPlan
+		}
 		if p.AllowedApps != nil {
 			c.AllowedApps = cleanApps(*p.AllowedApps)
 			c.BlockedApps = without(c.BlockedApps, c.AllowedApps)
@@ -324,7 +337,7 @@ func (g *Guard) UpdateSettings(p SettingsPatch) error {
 			g.answer = AllowOnce
 		}
 	})
-	return nil
+	return g.syncA11y()
 }
 
 // endLocked는 조작을 끝낸다. 실행 중인 동작과 기다리던 허락도 함께 정리한다.

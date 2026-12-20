@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,8 +16,18 @@ var errNoA11y = errors.New("이 PC에서는 접근성 기능을 켜고 끌 수 �
 
 const a11yWait = 3 * time.Second
 
-// Enabled는 지금 켜져 있는지다.
+// NamesReady는 이 PC에서 이름 찾기 도우미를 쓸 수 있는지다(python3 와 gi 의 Atspi). 한 번만 확인한다.
+var NamesReady = sync.OnceValue(func() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return screenCommand(ctx, "python3", "-I", "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi").Run() == nil
+})
+
+// Enabled는 지금 켜져 있는지다. 이름을 읽을 도우미가 없으면 켜도 쓸모가 없으므로 쓸 수 없다고 한다.
 func (A11ySwitch) Enabled(ctx context.Context) (bool, error) {
+	if !NamesReady() {
+		return false, errNoA11y
+	}
 	ctx, cancel := context.WithTimeout(ctx, a11yWait)
 	defer cancel()
 	out, err := screenCommand(ctx, "busctl", "--user", "get-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled").Output()
@@ -28,6 +39,9 @@ func (A11ySwitch) Enabled(ctx context.Context) (bool, error) {
 
 // SetEnabled는 켜거나 끈다.
 func (A11ySwitch) SetEnabled(ctx context.Context, on bool) error {
+	if on && !NamesReady() {
+		return errNoA11y
+	}
 	ctx, cancel := context.WithTimeout(ctx, a11yWait)
 	defer cancel()
 	val := "false"
