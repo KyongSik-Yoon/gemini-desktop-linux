@@ -73,6 +73,7 @@ type Store struct {
 	mu    sync.Mutex
 	key   string
 	usage monthUsage
+	warm  *warmConn // 작은 창이 열릴 때 미리 연 연결
 }
 
 const keyCheckURL = "https://generativelanguage.googleapis.com/v1beta/models/" + model
@@ -145,6 +146,7 @@ func (s *Store) SetKey(ctx context.Context, key string) error {
 	s.mu.Lock()
 	s.key = key
 	s.mu.Unlock()
+	s.Cool() // 옛 키로 연 연결은 쓰지 않는다
 	return nil
 }
 
@@ -156,6 +158,7 @@ func (s *Store) ClearKey() error {
 	s.mu.Lock()
 	s.key = ""
 	s.mu.Unlock()
+	s.Cool()
 	return nil
 }
 

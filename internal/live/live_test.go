@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,6 +86,26 @@ func (p *peer) recv() map[string]any {
 }
 
 func startServer(t *testing.T, script func(p *peer)) string {
+	url, _ := liveServer(t, func(p *peer, _ int32) {
+		if setup := p.recv(); setup["setup"] == nil {
+			t.Errorf("첫 메시지는 setup 이어야 함: %v", setup)
+		}
+		p.send(`{"setupComplete":{}}`)
+		expectAsk(t, p)
+		script(p)
+	})
+	return url
+}
+
+func expectAsk(t *testing.T, p *peer) {
+	if in, _ := p.recv()["realtimeInput"].(map[string]any); in["text"] != "계산해 줘" {
+		t.Errorf("부탁이 그대로 가야 함: %v", in)
+	}
+}
+
+// liveServer는 웹소켓 연결을 받아 handle 에 넘긴다. n은 몇 번째 연결인지다.
+func liveServer(t *testing.T, handle func(p *peer, n int32)) (string, *atomic.Int32) {
+	var conns atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("x-goog-api-key") != testKey || strings.Contains(r.URL.String(), testKey) {
 			t.Error("키는 헤더로만 보내야 함")
@@ -98,18 +119,10 @@ func startServer(t *testing.T, script func(p *peer)) string {
 		defer conn.Close()
 		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
 		rw.Flush()
-		p := &peer{t: t, rw: rw, raw: conn}
-		if setup := p.recv(); setup["setup"] == nil {
-			t.Errorf("첫 메시지는 setup 이어야 함: %v", setup)
-		}
-		p.send(`{"setupComplete":{}}`)
-		if in, _ := p.recv()["realtimeInput"].(map[string]any); in["text"] != "계산해 줘" {
-			t.Errorf("부탁이 그대로 가야 함: %v", in)
-		}
-		script(p)
+		handle(&peer{t: t, rw: rw, raw: conn}, conns.Add(1))
 	}))
 	t.Cleanup(srv.Close)
-	return srv.URL // http 주소로도 업그레이드할 수 있다
+	return srv.URL, &conns // http 주소로도 업그레이드할 수 있다
 }
 
 type fakeRunner struct {
