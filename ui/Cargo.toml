@@ -23,3 +23,4 @@ codegen-units = 1
 
 [patch.crates-io]
 iced_exwlshell = { path = "patches/iced_exwlshell" }
+iced_wgpu = { path = "patches/iced_wgpu" }
