@@ -17,6 +17,11 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 - **Computer Use for Other AI Tools**: The `gemini_remote_run` MCP tool has a new `computer_use` option (`auto`, `fast`, or `normal`), so tools like Claude Code can hand over screen tasks and use fast mode when you have turned it on.
 - **New Launch Options**: `gemini-ui --ask`, `--ask-settings`, and `--settings`.
 
+### Fixes & Polish
+
+- **Fast Mode Uses the Computer**: Fast mode sometimes answered from its own head without opening the app you asked for. It is now sent back once to do the task on the screen first.
+- **Sharper Icons at 1.5x Scaling**: Small icons no longer blur or lose a line on displays with fractional scaling.
+
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
 ## [v0.6.4] - 2026-12-19

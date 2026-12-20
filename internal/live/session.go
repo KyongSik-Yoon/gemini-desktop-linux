@@ -286,6 +286,8 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 		said   speech
 		seen   *cua.Shot
 		calls  int
+		tried  bool // 화면을 쓰는 도구를 한 번이라도 불렀다
+		nudged bool
 		shown  time.Time // 마지막 도구 답을 보낸 때
 		ends   = time.Now().Add(maxThinking)
 		budget = time.NewTimer(maxThinking)
@@ -320,7 +322,7 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 		}
 		if m.ToolCall != nil {
 			for i, call := range m.ToolCall.FunctionCalls {
-				if answer := strings.TrimSpace(textArg(call.Args, "answer")); call.Name == finishTool && i == 0 && answer != "" && ev.at.After(shown) {
+				if answer := strings.TrimSpace(textArg(call.Args, "answer")); call.Name == finishTool && i == 0 && answer != "" && ev.at.After(shown) && (tried || nudged) {
 					said = speech{}
 					said.add(answer)
 					if hooks.Text != nil {
@@ -353,10 +355,15 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 					shot *cua.Shot
 					err  error
 				)
-				if call.Name == finishTool {
-					err = errTooEarly
-				} else {
+				switch {
+				case call.Name != finishTool:
+					tried = true
 					out, shot, err = s.step(ctx, runner, sessionID, call.Name, call.Args, seen, send, hooks)
+				case !tried && !nudged:
+					nudged = true
+					err = errors.New(notStarted)
+				default:
+					err = errTooEarly
 				}
 				ends = ends.Add(time.Since(paused))
 				budget.Reset(time.Until(ends))
@@ -382,10 +389,20 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 			}
 		}
 		if m.idle() {
-			return said.String(), nil
+			if tried || nudged {
+				return said.String(), nil
+			}
+			// 화면을 안 쓰고 아는 것으로 답할 때가 있다(실서버 확인). 한 번만 다시 시킨다.
+			nudged, said = true, speech{}
+			if err := send(obj{"realtimeInput": obj{"text": notStarted}}); err != nil {
+				return "", err
+			}
 		}
 	}
 }
+
+// notStarted는 도구를 하나도 안 쓰고 끝내려 할 때 모델에게 하는 말이다.
+const notStarted = "NOT_STARTED: you have not used the computer yet, so nothing was done. Do the task now with the tools and read the result from the picture. Only if it truly needs no screen, call finish with the answer."
 
 // errTooEarly는 마지막 동작 뒤의 사진을 보지 않고 끝내려 할 때 모델에게 하는 말이다.
 var errTooEarly = errors.New("NOT_FINISHED: the answer was empty or written before you saw the latest picture. Look at that picture now, then call finish by itself")
