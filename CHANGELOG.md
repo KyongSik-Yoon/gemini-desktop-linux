@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.7.1] - 2026-12-20
+
+
 ### Fixes & Polish
 
 - **Faster Start in Fast Mode**: When fast mode is on, the shortcut box connects to Gemini Live while you type, so a task starts about half a second sooner. An unused connection sends nothing, costs nothing, and closes when you close the box or after 90 seconds.
