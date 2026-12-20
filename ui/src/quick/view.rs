@@ -499,19 +499,28 @@ impl Quick {
         } else {
             note(self.say("저장하면 바로 쓸 수 있습니다"), pal.text_muted)
         };
-        let save = (self.draft.usable() && !same).then_some(Msg::SaveKeys);
-        vec![
+        let save = self.new_keys().map(|_| Msg::SaveKeys);
+        let mut lines = vec![
             note(self.say("쓰고 싶은 글자를 누르고, 함께 누를 것을 고르세요."), pal.text_secondary),
             Line::gap(10.0),
             Line::new(30.0, chips),
             Line::gap(10.0),
             told,
-            Line::gap(12.0),
-            Line::new(
-                30.0,
-                row![space::horizontal(), self.small_button(t(self.loc, "저장"), Look::Main, save)],
-            ),
-        ]
+        ];
+        if let Some((stop, on)) = self.stop_key() {
+            let note = match self.keys.taken_by(&stop) {
+                Some(other) => t(self.loc, "{key} · 지금은 '{name}'에 쓰입니다").replace("{name}", other),
+                None => t(self.loc, "{key} · 하던 일을 멈추고 창을 닫습니다").to_string(),
+            };
+            lines.push(Line::gap(12.0));
+            lines.push(self.switch("멈추는 단축키", note.replace("{key}", &stop.label()), on, Msg::StopKey));
+        }
+        lines.push(Line::gap(12.0));
+        lines.push(Line::new(
+            30.0,
+            row![space::horizontal(), self.small_button(t(self.loc, "저장"), Look::Main, save)],
+        ));
+        lines
     }
 
     /// 앱 허락 물음.

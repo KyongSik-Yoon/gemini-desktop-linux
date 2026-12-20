@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 /// 단축키 목록에 보이는 이름. 이 이름으로 우리 것을 알아본다.
 const NAME: &str = "Ask Gemini";
+const STOP_NAME: &str = "Stop Gemini";
 const FILE: &str = "gemini-desktop";
 
 // Hyprland가 쓰는 값.
@@ -46,7 +47,16 @@ impl Combo {
                 let _ = write!(out, "{name}+");
             }
         }
-        out + if self.key == "SPACE" { "Space" } else { &self.key }
+        out + match self.key.as_str() {
+            "SPACE" => "Space",
+            "ESCAPE" => "Esc",
+            key => key,
+        }
+    }
+
+    /// 함께 쓰는 멈추기 단축키. 같은 조합에 글자만 Esc다. 함께 누를 것이 없으면 Esc를 통째로 뺏으므로 안 만든다.
+    pub(crate) fn stop(&self) -> Option<Self> {
+        (self.mods & (SUPER | CTRL | ALT) != 0).then(|| Self { mods: self.mods, key: "ESCAPE".into() })
     }
 
     /// 글자 하나만으로는 안 된다. 그 글자를 어디서도 못 치게 된다.
@@ -58,6 +68,22 @@ impl Combo {
         let names: Vec<_> =
             MODIFIERS.iter().filter(|(bit, _)| self.mods & bit != 0).map(|(_, n)| n.to_uppercase()).collect();
         names.join(with)
+    }
+
+    /// Hyprland 설정 두 줄. 이미 걸린 것을 풀고 건다.
+    fn bind(&self, lua: bool, name: &str, shell: &str) -> String {
+        if lua {
+            let keys = format!("{} + {}", self.mods_joined(" + "), self.key);
+            let keys = keys.trim_start_matches(" + ");
+            let shell = shell.replace('\\', r"\\").replace('"', "\\\"");
+            format!(
+                "hl.unbind(\"{keys}\")\n\
+                 hl.bind(\"{keys}\", hl.dsp.exec_cmd(\"{shell}\"), {{ description = \"{name}\" }})\n"
+            )
+        } else {
+            let (mods, key) = (self.mods_joined(" "), &self.key);
+            format!("unbind = {mods}, {key}\nbindd = {mods}, {key}, {name}, exec, {shell}\n")
+        }
     }
 }
 
@@ -90,13 +116,16 @@ pub(crate) struct Keys {
     /// 앱이 직접 정할 수 있는 데스크톱인지.
     pub(crate) settable: bool,
     pub(crate) ours: Option<Combo>,
+    pub(crate) stop: Option<Combo>,
     taken: Vec<(Combo, String)>,
 }
 
 impl Keys {
     #[cfg(test)]
     pub(crate) fn sample(taken_by: &str) -> Self {
-        Self { settable: true, ours: None, taken: vec![(Combo::default(), taken_by.into())] }
+        let open = Combo::default();
+        let stop = open.stop().expect("멈추기");
+        Self { settable: true, taken: vec![(open, taken_by.into()), (stop, taken_by.into())], ..Self::default() }
     }
 
     /// 이 단축키를 이미 쓰는 다른 기능의 이름.
@@ -123,6 +152,8 @@ fn parse_binds(raw: &[u8]) -> Option<Keys> {
         let combo = Combo { mods: b.modmask, key: b.key.to_uppercase() };
         if b.description == NAME {
             keys.ours = Some(combo);
+        } else if b.description == STOP_NAME {
+            keys.stop = Some(combo);
         } else {
             keys.taken.push((combo, if b.description.is_empty() { b.dispatcher } else { b.description }));
         }
@@ -144,11 +175,11 @@ pub(crate) async fn read() -> Keys {
 }
 
 /// 단축키를 쓰고 바로 걸어 본다. 걸린 것을 확인한 뒤에만 성공이다.
-pub(crate) async fn save(combo: Combo, exe: PathBuf) -> Result<Keys, String> {
-    write_config(&config_dir().ok_or("~/.config/hypr")?, &combo, &exe).map_err(|e| e.to_string())?;
+pub(crate) async fn save(combo: Combo, stop: Option<Combo>, exe: PathBuf) -> Result<Keys, String> {
+    write_config(&config_dir().ok_or("~/.config/hypr")?, &combo, stop.as_ref(), &exe).map_err(|e| e.to_string())?;
     hyprctl(&["reload"]).await.ok_or("hyprctl reload")?;
     let keys = read().await;
-    if keys.ours.as_ref() == Some(&combo) { Ok(keys) } else { Err("hyprctl binds".into()) }
+    if keys.ours.as_ref() == Some(&combo) && keys.stop == stop { Ok(keys) } else { Err("hyprctl binds".into()) }
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -159,36 +190,27 @@ fn config_dir() -> Option<PathBuf> {
     Some(base.join("hypr"))
 }
 
-fn write_config(dir: &Path, combo: &Combo, exe: &Path) -> std::io::Result<()> {
+fn write_config(dir: &Path, combo: &Combo, stop: Option<&Combo>, exe: &Path) -> std::io::Result<()> {
     let lua = dir.join("hyprland.lua");
     let (main, ext) = if lua.exists() { (lua, "lua") } else { (dir.join("hyprland.conf"), "conf") };
     let ours = dir.join(format!("{FILE}.{ext}"));
-    let shell = format!("'{}' --ask", exe.display().to_string().replace('\'', r"'\''"));
-    let body = if ext == "lua" {
-        let keys = format!("{} + {}", combo.mods_joined(" + "), combo.key);
-        let keys = keys.trim_start_matches(" + ");
-        let shell = shell.replace('\\', r"\\").replace('"', "\\\"");
-        format!(
-            "-- Written by Gemini Desktop (Settings > Shortcut). Change the key there.\n\
-             hl.unbind(\"{keys}\")\n\
-             hl.bind(\"{keys}\", hl.dsp.exec_cmd(\"{shell}\"), {{ description = \"{NAME}\" }})\n"
-        )
-    } else {
-        let mods = combo.mods_joined(" ");
-        format!(
-            "# Written by Gemini Desktop (Settings > Shortcut). Change the key there.\n\
-             unbind = {mods}, {key}\n\
-             bindd = {mods}, {key}, {NAME}, exec, {shell}\n",
-            key = combo.key,
-        )
-    };
+    let lua = ext == "lua";
+    let program = format!("'{}'", exe.display().to_string().replace('\'', r"'\''"));
+    let mut body = format!(
+        "{} Written by Gemini Desktop (Settings > Shortcut). Change the key there.\n",
+        if lua { "--" } else { "#" }
+    );
+    body += &combo.bind(lua, NAME, &format!("{program} --ask"));
+    if let Some(stop) = stop {
+        body += &stop.bind(lua, STOP_NAME, &format!("{program} --ask-stop"));
+    }
     let old = std::fs::read_to_string(&main)?; // 설정 파일이 없으면 만들지 않는다
     std::fs::write(&ours, body)?;
     let path = ours.display();
     if old.contains(&format!("{FILE}.{ext}")) {
         return Ok(());
     }
-    let include = if ext == "lua" {
+    let include = if lua {
         format!("\n-- Gemini Desktop shortcut\npcall(dofile, \"{path}\")\n")
     } else {
         format!("\n# Gemini Desktop shortcut\nsource = {path}\n")
@@ -208,6 +230,7 @@ mod tests {
         assert_eq!(combo(CTRL | SHIFT, "SPACE").label(), "Ctrl+Shift+Space");
         assert!(!combo(0, "O").usable() && !combo(SHIFT, "O").usable(), "글자를 못 치게 된다");
         assert!(combo(0, "F5").usable() && combo(ALT, "SPACE").usable());
+        assert_eq!((combo(0, "F5").stop(), combo(SHIFT, "F5").stop()), (None, None), "Esc를 통째로 뺏으면 안 됨");
         assert_eq!(key_name(Physical::Code(Code::KeyO)).as_deref(), Some("O"));
         assert_eq!(key_name(Physical::Code(Code::F12)).as_deref(), Some("F12"));
         assert_eq!(key_name(Physical::Code(Code::Space)).as_deref(), Some("SPACE"));
@@ -223,11 +246,14 @@ mod tests {
                  {"modmask":64,"key":"space","submap":"","description":"","dispatcher":"global"},
                  {"modmask":72,"key":"","submap":"","description":"by keycode"},
                  {"modmask":72,"key":"P","submap":"resize","description":"elsewhere"},
-                 {"modmask":12,"key":"G","submap":"","description":"Ask Gemini"}]"#,
+                 {"modmask":12,"key":"G","submap":"","description":"Ask Gemini"},
+                 {"modmask":12,"key":"ESCAPE","submap":"","description":"Stop Gemini"}]"#,
         )
         .expect("목록");
         assert!(keys.settable);
         assert_eq!(keys.ours.as_ref().map(Combo::label).as_deref(), Some("Ctrl+Alt+G"));
+        assert_eq!(keys.stop.as_ref().map(Combo::label).as_deref(), Some("Ctrl+Alt+Esc"));
+        assert_eq!(keys.stop, keys.ours.as_ref().and_then(Combo::stop));
         assert_eq!(keys.taken_by(&Combo::default()), Some("Open Other"));
         assert_eq!(keys.taken_by(&Combo { mods: SUPER, key: "SPACE".into() }), Some("global"));
         assert_eq!(keys.taken_by(&Combo { mods: SUPER | ALT, key: "P".into() }), None);
@@ -242,17 +268,21 @@ mod tests {
             let main = dir.join(format!("hyprland.{ext}"));
             std::fs::write(&main, "mine\n").expect("원래 설정");
             let exe = Path::new("/opt/it's here/gemini-ui");
-            write_config(&dir, &Combo::default(), exe).expect("첫 저장");
-            write_config(&dir, &Combo { mods: 0, key: "F9".into() }, exe).expect("다시 저장");
+            let open = Combo::default();
+            write_config(&dir, &open, open.stop().as_ref(), exe).expect("첫 저장");
+            let file = dir.join(format!("{FILE}.{ext}"));
+            let ours = std::fs::read_to_string(&file).expect("우리 파일");
+            assert!(ours.contains("gemini-ui' --ask-stop") && ours.matches("ESCAPE").count() == 2, "{ours}");
+            write_config(&dir, &Combo { mods: 0, key: "F9".into() }, None, exe).expect("다시 저장");
 
             let kept = std::fs::read_to_string(&main).expect("설정");
             assert!(kept.starts_with("mine\n"), "{kept}");
             assert_eq!(kept.matches(FILE).count(), 1, "두 번 붙이면 안 됨: {kept}");
-            let ours = std::fs::read_to_string(dir.join(format!("{FILE}.{ext}"))).expect("우리 파일");
-            assert!(ours.contains("F9") && !ours.contains("SUPER"), "{ours}");
+            let ours = std::fs::read_to_string(&file).expect("우리 파일");
+            assert!(ours.contains("F9") && !ours.contains("SUPER") && !ours.contains("ESCAPE"), "{ours}");
             assert!(ours.contains("it'") && ours.contains("gemini-ui' --ask"), "{ours}");
         }
         std::fs::remove_dir_all(&dir).expect("치우기");
-        assert!(write_config(&dir, &Combo::default(), Path::new("/x")).is_err(), "Hyprland 설정이 없으면 만들지 않는다");
+        assert!(write_config(&dir, &Combo::default(), None, Path::new("/x")).is_err(), "Hyprland 설정이 없으면 만들지 않는다");
     }
 }

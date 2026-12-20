@@ -1528,6 +1528,21 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "モデルと思考レベル",
             "模型和思考深度",
         ),
+        "멈추는 단축키" => (
+            "Shortcut to stop",
+            "停止のショートカット",
+            "停止快捷键",
+        ),
+        "{key} · 지금은 '{name}'에 쓰입니다" => (
+            "{key} · Now used for '{name}'",
+            "{key} · 現在「{name}」で使われています",
+            "{key} · 目前用于“{name}”",
+        ),
+        "{key} · 하던 일을 멈추고 창을 닫습니다" => (
+            "{key} · Stops the task and closes this box",
+            "{key} · 作業を止めてこのウィンドウを閉じます",
+            "{key} · 停止任务并关闭此窗口",
+        ),
         "부르는 단축키" => (
             "Shortcut to open this",
             "呼び出しショートカット",

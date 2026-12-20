@@ -51,6 +51,7 @@ impl LaunchMode {
                 "--settings" => mode = Self::Settings,
                 "--ask" => mode = Self::Ask(Ask::Toggle),
                 "--ask-settings" => mode = Self::Ask(Ask::Settings),
+                "--ask-stop" => mode = Self::Ask(Ask::Stop),
                 "--ask-watch" => mode = Self::Ask(Ask::Watch),
                 "-h" | "--help" => {
                     return Err(concat!(
@@ -61,6 +62,7 @@ impl LaunchMode {
                         "  --settings                          Open the settings\n",
                         "  --ask                               Open the small Computer Use box, or stop the running task\n",
                         "  --ask-settings                      Open the small box with its settings\n",
+                        "  --ask-stop                          Stop the running Computer Use task\n",
                         "  -h, --help                          Show this help message\n",
                     )
                     .to_string());
@@ -1040,6 +1042,7 @@ mod tests {
             ("--settings", LaunchMode::Settings),
             ("--ask", LaunchMode::Ask(Ask::Toggle)),
             ("--ask-settings", LaunchMode::Ask(Ask::Settings)),
+            ("--ask-stop", LaunchMode::Ask(Ask::Stop)),
             ("--ask-watch", LaunchMode::Ask(Ask::Watch)),
         ] {
             assert_eq!(LaunchMode::from_args(["gemini-ui".into(), arg.into()]).unwrap(), mode);
