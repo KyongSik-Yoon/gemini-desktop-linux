@@ -13,8 +13,11 @@ import (
 )
 
 const (
-	model    = "gemini-live-1"
-	endpoint = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+	model = "gemini-live-1"
+	// planModel은 계획 모드의 모델이다. 생각을 끄고 이름으로 누를 때 가짜 화면 시험에서 4번 다 맞았다
+	// (gemini-live-1 은 생각을 끄면 4번 중 3번). 요금은 gemini-live-1 과 같다.
+	planModel = "gemini-4-live"
+	endpoint  = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
 	maxThinking = 3 * time.Minute // 허락이나 직접 제어를 기다린 시간은 빼고 센다
 	maxCalls    = 30
@@ -37,6 +40,17 @@ For passwords, sign-in, verification codes, CAPTCHAs, payments and legal agreeme
 Ask before anything that cannot be undone, such as sending, buying or deleting, unless the user clearly asked for exactly that.
 If a tool reports that the user denied or stopped something, do not try another way; finish.
 Do not speak. Report only by calling finish, once, after you have seen the picture that shows the result, or when you cannot go on or need to ask the user something.`
+
+// planSentence는 계획 모드에서 바꿔 끼우는 안내 문장이다.
+const planSentence = "When you only need the keyboard after opening an application, and the user did not ask for clicking, do it all in one computer_actions call that starts with the open_app action."
+
+// planInstruction은 계획을 먼저 세우고 이름으로 한 번에 누르라는 안내다. 마지막 문장이 없으면 모델이
+// open_app 이나 take_screenshot 을 먼저 따로 불러 왕복이 하나 는다(실서버 확인).
+var planInstruction = strings.Replace(instruction, planSentence,
+	"Plan the whole task before acting. When you can name every control you need (a button's text, a menu item), click it by target instead of x and y, "+
+		"and do the whole plan in one computer_actions call, starting with open_app if needed, even on screens you have not seen yet. "+
+		"If a target is not found, the call stops there and you get the picture to continue from. "+
+		"Put open_app inside that same computer_actions call as its first action; do not call the open_app or take_screenshot tool first just to look.", 1)
 
 // Runner는 문지기를 거쳐 도구를 실행하는 쪽이다(tools.Executor).
 type Runner interface {
@@ -121,6 +135,10 @@ func (m *serverMessage) idle() bool {
 	return status != "IN_PROGRESS"
 }
 
+// planQuiet는 계획 모드에서 차례가 끝난 뒤 다음 도구 호출을 기다리는 시간이다. 생각을 끄면 도구를 부를
+// 때마다 차례가 끝나므로 바로 끝내지 않는다. 시험에서 줄인다.
+var planQuiet = 3 * time.Second
+
 // settleTime은 답을 받은 뒤 서버가 사용량을 알려 줄 때까지 기다리는 시간이다. 시험에서 줄인다.
 var settleTime = 6 * time.Second
 
@@ -134,14 +152,19 @@ func schema(props obj, required ...string) obj {
 	return s
 }
 
-func setupMessage() obj {
+// setupMessage는 연결 설정이다. plan이면 계획 모드(생각 끔, 이름으로 누르기)다.
+func setupMessage(plan bool) obj {
 	str := func(desc string) obj { return obj{"type": "STRING", "description": desc} }
 	num := func(desc string) obj { return obj{"type": "INTEGER", "description": desc} }
 	enum := func(desc string, values ...string) obj {
 		return obj{"type": "STRING", "description": desc, "enum": values}
 	}
-	action := schema(obj{
-		"action":  enum("What to do. open_app can only come first, and only type, press_key, hotkey and wait can follow it.", "open_app", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag_and_drop", "scroll", "type", "press_key", "hotkey", "wait"),
+	actionDesc := "What to do. open_app can only come first, and only type, press_key, hotkey and wait can follow it."
+	if plan {
+		actionDesc = "What to do. open_app can only come first; clicks after it must use target."
+	}
+	props := obj{
+		"action":  enum(actionDesc, "open_app", "click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag_and_drop", "scroll", "type", "press_key", "hotkey", "wait"),
 		"name":    str("Application name, for open_app."),
 		"x":       num("0-999, for click, move and scroll actions."),
 		"y":       num("0-999, for click, move and scroll actions."),
@@ -152,7 +175,11 @@ func setupMessage() obj {
 		"key":       str("For press_key, such as Return, Escape or Tab."),
 		"keys":      obj{"type": "ARRAY", "items": obj{"type": "STRING"}, "description": "For hotkey, such as [\"ctrl\", \"l\"]."},
 		"seconds":   obj{"type": "NUMBER", "description": "For wait."},
-	}, "action")
+	}
+	if plan {
+		props["target"] = str("For click actions: the visible name of the element, such as a button's text. Use it instead of x and y. It also works on a screen you have not seen yet.")
+	}
+	action := schema(props, "action")
 	fn := func(name, desc string, params obj) obj {
 		f := obj{"name": name, "description": desc, "behavior": "NON_BLOCKING"} // 생각을 켜면 이것만 받아 준다
 		if params != nil {
@@ -160,14 +187,20 @@ func setupMessage() obj {
 		}
 		return f
 	}
+	gen := obj{
+		"responseModalities": []string{"AUDIO"}, // 글만 받는 방식은 지원하지 않는다. 소리는 버리고 받아쓴 글을 쓴다
+		"thinkingConfig":     obj{"thinkingLevel": "LOW"},
+	}
+	name, text := model, instruction
+	if plan {
+		delete(gen, "thinkingConfig") // 생각을 끄면 첫 동작까지 1초 안팎이다
+		name, text = planModel, planInstruction
+	}
 	return obj{"setup": obj{
-		"model": "models/" + model,
-		"generationConfig": obj{
-			"responseModalities": []string{"AUDIO"}, // 글만 받는 방식은 지원하지 않는다. 소리는 버리고 받아쓴 글을 쓴다
-			"thinkingConfig":     obj{"thinkingLevel": "LOW"},
-		},
+		"model":                    "models/" + name,
+		"generationConfig":         gen,
 		"outputAudioTranscription": obj{},
-		"systemInstruction":        obj{"parts": []obj{{"text": instruction}}},
+		"systemInstruction":        obj{"parts": []obj{{"text": text}}},
 		"tools": []obj{{"functionDeclarations": []obj{
 			fn("open_app", "Open an application, or bring it forward, by its name.", schema(obj{"name": str("Application name, such as Calculator.")}, "name")),
 			fn("take_screenshot", "Look at a display without doing anything.", schema(obj{"display": num("Display number, starting at 1. Leave out for the one in use.")})),
@@ -214,24 +247,24 @@ type event struct {
 	at  time.Time // 받은 때
 }
 
-// Run은 부탁 하나를 처음부터 끝까지 처리하고 마지막 말을 돌려준다.
+// Run은 부탁 하나를 처음부터 끝까지 처리하고 마지막 말을 돌려준다. plan이면 계획 모드다.
 // 실패하거나 멈춰도 그때까지 쓴 만큼은 사용량에 더한다.
-func (s *Store) Run(ctx context.Context, runner Runner, sessionID, prompt string, hooks Hooks) (string, error) {
-	return s.run(ctx, endpoint, runner, sessionID, prompt, hooks)
+func (s *Store) Run(ctx context.Context, runner Runner, sessionID, prompt string, plan bool, hooks Hooks) (string, error) {
+	return s.run(ctx, endpoint, runner, sessionID, prompt, plan, hooks)
 }
 
-func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, prompt string, hooks Hooks) (string, error) {
+func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, prompt string, plan bool, hooks Hooks) (string, error) {
 	key := s.currentKey()
 	if key == "" {
 		return "", ErrNoKey
 	}
 	ask := obj{"realtimeInput": obj{"text": prompt}}
 	// 작은 창이 열릴 때 미리 열어 둔 연결이 있으면 그것을 쓴다.
-	conn := s.takeWarm(ctx, url, key)
+	conn := s.takeWarm(ctx, url, key, plan)
 	warm := conn != nil
 	if !warm {
 		var err error
-		if conn, err = connect(ctx, url, key); err != nil {
+		if conn, err = connect(ctx, url, key, plan); err != nil {
 			return "", err
 		}
 	}
@@ -243,7 +276,7 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 		// 미리 연 연결이 그새 끊겼다. 새로 연다.
 		conn.close()
 		warm = false
-		if conn, err = connect(ctx, url, key); err != nil {
+		if conn, err = connect(ctx, url, key, plan); err != nil {
 			return "", err
 		}
 		if err := conn.send(ask); err != nil {
@@ -282,12 +315,16 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 		shown  time.Time // 마지막 도구 답을 보낸 때
 		ends   = time.Now().Add(maxThinking)
 		budget = time.NewTimer(maxThinking)
+		quiet  <-chan time.Time // 계획 모드에서 차례가 끝난 뒤 조용하면 끝낸다
 	)
 	defer budget.Stop()
 	for {
 		var ev event
 		select {
 		case ev = <-conn.events:
+			quiet = nil
+		case <-quiet:
+			return said.String(), nil
 		case <-ctx.Done():
 			return said.String(), ctx.Err()
 		case <-budget.C:
@@ -299,7 +336,7 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 				warm = false
 				conn.close()
 				var err error
-				if conn, err = connect(ctx, url, key); err != nil {
+				if conn, err = connect(ctx, url, key, plan); err != nil {
 					return "", err
 				}
 				if err := conn.send(ask); err != nil {
@@ -389,6 +426,14 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 			}
 		}
 		if m.idle() {
+			if plan && (tried || nudged) {
+				// 생각을 끄면 도구를 부를 때마다 차례가 끝난다. 도구 답을 보내기 전에 끝난 차례는 지난 것이고,
+				// 그 뒤에 끝났어도 다음 도구 호출이 올 수 있어 잠깐 기다린다.
+				if !ev.at.Before(shown) {
+					quiet = time.After(planQuiet)
+				}
+				continue
+			}
 			if tried || nudged {
 				return said.String(), nil
 			}
