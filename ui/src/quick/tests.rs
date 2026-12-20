@@ -247,6 +247,9 @@ fn 위험한_설정만_한_번_더_묻는다() {
     let _ = quick.update(Msg::Remote(status(used)));
     let _ = quick.update(Msg::Fast(true));
     assert_eq!(quick.confirm, None);
+    let _ = quick.update(Msg::Plan(true));
+    assert_eq!(quick.confirm, Some(Prompt::FastPlan), "PC 설정을 바꾸는 계획 모드는 늘 확인한다");
+    let _ = quick.update(Msg::Confirm(false));
     let _ = quick.update(Msg::AllowAll(true));
     assert_eq!(quick.confirm, Some(Prompt::AllowAll), "묻지 않기는 늘 확인한다");
     let _ = quick.update(Msg::Confirm(false));
@@ -342,6 +345,8 @@ fn 작은_창_스냅샷() {
                 quick.page = Some(Page::Main);
                 shoot(&quick, &name(&format!("settings-{part}")));
             }
+            let _ = quick.remote(state(true, true, json!({"fast_plan": true, "a11y": "off"})));
+            shoot(&quick, &name("settings-plan"));
             quick.page = Some(Page::Model);
             shoot(&quick, &name("model"));
             quick.page = Some(Page::Shortcut);
@@ -351,7 +356,12 @@ fn 작은_창_스냅샷() {
             quick.draft.mods = 0;
             shoot(&quick, &name("keys-bad"));
             quick.page = Some(Page::Main);
-            for (part, prompt) in [("allow", Prompt::AllowAll), ("fast", Prompt::FastMode), ("enable", Prompt::Enable { send: true })] {
+            for (part, prompt) in [
+                ("allow", Prompt::AllowAll),
+                ("fast", Prompt::FastMode),
+                ("plan", Prompt::FastPlan),
+                ("enable", Prompt::Enable { send: true }),
+            ] {
                 quick.confirm = Some(prompt);
                 shoot(&quick, &name(&format!("ask-{part}")));
             }

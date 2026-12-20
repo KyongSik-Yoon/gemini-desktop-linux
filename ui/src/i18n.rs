@@ -1738,6 +1738,36 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Gemini のチャットの代わりに Google のリアルタイム API で処理するため、はるかに高速です。お使いの API キーのクレジットまたは料金を消費します。依頼は 1 件ずつ処理され、以前の会話は参照されず、Gemini のチャット一覧にも残りません。無料キーの場合、送信した画面は Google の製品改善に使われます。アプリごとの確認はこれまでどおりです。",
             "任务将通过 Google 的实时 API 而不是 Gemini 对话处理，速度快得多。会消耗您 API 密钥的额度或费用。每个请求单独处理，不了解之前的对话，也不会保存到 Gemini 对话列表。使用免费密钥时，Google 会将您发送的屏幕画面用于改进产品。使用每个应用前仍会询问您。",
         ),
+        "계획 모드(실험)" => (
+            "Plan mode (experimental)",
+            "プランモード（試験運用）",
+            "计划模式（实验）",
+        ),
+        "계획을 먼저 세우고 단추를 이름으로 한 번에 눌러 더 빠릅니다" => (
+            "Plans first, then presses buttons by name in one go, which is faster",
+            "先に計画を立て、ボタンを名前でまとめて押すので速くなります",
+            "先制定计划，再按名称一次性点击按钮，速度更快",
+        ),
+        "계획 모드(실험)를 켤까요?" => (
+            "Turn on plan mode (experimental)?",
+            "プランモード（試験運用）をオンにしますか？",
+            "要开启计划模式（实验）吗？",
+        ),
+        "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 단추 이름을 읽으려고 PC의 접근성 기능을 켭니다. 크롬 같은 앱이 조금 무거워질 수 있고, 이미 켜 둔 앱은 다시 켜야 이름을 알려 줍니다. 생각을 줄여서 이름이 없는 화면에서는 덜 정확할 수 있습니다. 끄면 이 앱이 켠 접근성 기능도 끕니다." => (
+            "Gemini plans first, then finds buttons by name and presses them in one go, which is faster. To read button names, this turns on your PC’s accessibility features. Apps like Chrome may get a little heavier, and apps that are already open must be restarted before they share names. It thinks less, so it can be less accurate on screens without names. Turning it off also turns off the accessibility features this app turned on.",
+            "Gemini が先に計画を立て、ボタンを名前で探してまとめて押すので速くなります。ボタン名を読むために PC のアクセシビリティ機能をオンにします。Chrome などのアプリが少し重くなることがあり、すでに開いているアプリは再起動するまで名前を伝えません。考える量を減らすため、名前のない画面では精度が下がることがあります。オフにすると、このアプリがオンにしたアクセシビリティ機能もオフにします。",
+            "Gemini 会先制定计划，再按名称找到按钮并一次性点击，速度更快。为读取按钮名称，将开启电脑的无障碍功能。Chrome 等应用可能会稍微变慢，已打开的应用需要重新启动后才会提供名称。由于思考较少，在没有名称的界面上可能不够准确。关闭后，也会关闭此应用开启的无障碍功能。",
+        ),
+        "PC의 접근성 기능이 꺼져 있어 일부 앱의 단추 이름을 읽지 못합니다. 계획 모드를 껐다 다시 켜 주세요" => (
+            "Your PC’s accessibility features are off, so some apps’ button names cannot be read. Turn plan mode off and on again",
+            "PC のアクセシビリティ機能がオフのため、一部のアプリのボタン名を読めません。プランモードをオフにしてから、もう一度オンにしてください",
+            "电脑的无障碍功能已关闭，无法读取部分应用的按钮名称。请关闭计划模式后重新开启",
+        ),
+        "이 PC에서는 단추 이름을 읽을 수 없어 보통 빠른 모드로 작업합니다" => (
+            "Button names cannot be read on this PC, so it works like normal fast mode",
+            "この PC ではボタン名を読めないため、通常の高速モードで作業します",
+            "此电脑无法读取按钮名称，因此将按普通快速模式工作",
+        ),
         "이번 달 약 ${usd} · {runs}번 (유료 키일 때)" => (
             "About ${usd} this month · {runs} runs (with a paid key)",
             "今月 約 ${usd} · {runs} 回（有料キーの場合）",

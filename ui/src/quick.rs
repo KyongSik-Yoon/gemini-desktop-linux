@@ -100,6 +100,7 @@ pub(crate) enum Msg {
     Open(Option<Page>),
     Back,
     Fast(bool),
+    Plan(bool),
     AllowAll(bool),
     Confirm(bool),
     Model(String),
@@ -763,6 +764,14 @@ impl Quick {
                     return Task::none();
                 }
                 self.patch(serde_json::json!({ "fast_mode": on }))
+            }
+            Msg::Plan(on) => {
+                // PC 설정(접근성 기능)을 바꾸므로 켤 때마다 묻는다.
+                if on {
+                    self.confirm = Some(Prompt::FastPlan);
+                    return Task::none();
+                }
+                self.patch(serde_json::json!({ "fast_plan": false }))
             }
             Msg::AllowAll(on) => {
                 if on {
