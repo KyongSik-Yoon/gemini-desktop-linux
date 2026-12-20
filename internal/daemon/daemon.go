@@ -13,6 +13,7 @@ import (
 
 	"github.com/sam/gemini-remote-linux/internal/auth"
 	"github.com/sam/gemini-remote-linux/internal/config"
+	"github.com/sam/gemini-remote-linux/internal/cua"
 	"github.com/sam/gemini-remote-linux/internal/live"
 	"github.com/sam/gemini-remote-linux/internal/localapi"
 	"github.com/sam/gemini-remote-linux/internal/mcp"
@@ -122,6 +123,7 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
 	}
 	executor.ComputerUse().SetLiveInfo(d.live.Info)
+	executor.ComputerUse().SetA11y(cua.A11ySwitch{})
 	executor.ComputerUse().SetOnChange(d.computerUseChanged)
 	executor.SetOnFoldersChanged(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

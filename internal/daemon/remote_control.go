@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -322,20 +323,22 @@ func (d *Daemon) ComputerUse() *computeruse.Guard {
 // UpdateComputerUse는 컴퓨터 사용 설정을 저장하고, 켜짐이 바뀌면 서버에 바로 알린다.
 func (d *Daemon) UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error {
 	before := d.cfg.GetComputerUse().Enabled
-	if err := d.executor.ComputerUse().UpdateSettings(patch); err != nil {
-		return err
+	// 접근성 기능을 못 켠 것은 계획 모드만의 일이다. 나머지 설정은 저장됐으므로 등록은 마저 하고 알린다.
+	saved := d.executor.ComputerUse().UpdateSettings(patch)
+	if saved != nil && !errors.Is(saved, computeruse.ErrA11yOff) {
+		return saved
 	}
 	if d.cfg.GetComputerUse().Enabled == before || !d.cfg.IsRemoteEnabled() {
-		return nil
+		return saved
 	}
 	// 저장은 이미 끝났고 문지기가 바로 막으므로, 등록이 실패해도 다음 주기 등록에 맡긴다.
 	if _, err := d.doRegisterDevice(ctx); err != nil {
 		fmt.Printf("[daemon] 컴퓨터 사용 설정 변경 후 RegisterDevice 경고: %v\n", err)
-		return nil
+		return saved
 	}
 	d.markSynced()
 	d.notifyStatusChanged("computer_use")
-	return nil
+	return saved
 }
 
 // SyncRegistration은 현재 설정(허용 폴더·도구·MCP)을 서버에 즉시 재등록한다.
