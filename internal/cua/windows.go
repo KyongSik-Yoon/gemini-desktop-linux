@@ -19,6 +19,9 @@ type Window struct {
 	X, Y    int
 	W, H    int
 	Focused bool
+	// PID와 Title은 단추 이름을 찾을 때 창을 가려내는 데 쓴다. 이 앱의 작은 창에는 없다.
+	PID   int
+	Title string
 }
 
 // Screen은 앱 허락을 판단하는 데 쓰는 화면 상태다.
@@ -53,6 +56,8 @@ type hyprMonitor struct {
 
 type hyprClient struct {
 	Class     string `json:"class"`
+	PID       int    `json:"pid"`
+	Title     string `json:"title"`
 	At        [2]int `json:"at"`
 	Size      [2]int `json:"size"`
 	Mapped    bool   `json:"mapped"`
@@ -221,7 +226,7 @@ func parseScreen(monOut, clientOut []byte) (*Screen, error) {
 		shown = append(shown, stacked{
 			win: Window{
 				Class: c.Class, X: c.At[0], Y: c.At[1], W: c.Size[0], H: c.Size[1],
-				Focused: c.FocusHistoryID == 0,
+				Focused: c.FocusHistoryID == 0, PID: c.PID, Title: c.Title,
 			},
 			layer: layer, order: c.FocusHistoryID,
 		})
