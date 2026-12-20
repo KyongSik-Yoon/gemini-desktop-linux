@@ -37,8 +37,9 @@ func launchQuickBar() {
 	defer cancel()
 	args := []string{bin, "--ask-watch"}
 	// 데몬을 다시 켤 때 함께 꺼지지 않도록 따로 된 서비스로 띄운다.
+	// 작은 창에서 연 앱 창은 작은 창이 끝나도 남아야 한다(KillMode).
 	if _, err := exec.LookPath("systemd-run"); err == nil {
-		args = append([]string{"systemd-run", "--user", "--collect", "--quiet", "--unit=gemini-quick", "--"}, args...)
+		args = append([]string{"systemd-run", "--user", "--collect", "--quiet", "--unit=gemini-quick", "--property=KillMode=process", "--"}, args...)
 		_ = cua.SessionCommand(ctx, args[0], args[1:]...).Run()
 		return
 	}
