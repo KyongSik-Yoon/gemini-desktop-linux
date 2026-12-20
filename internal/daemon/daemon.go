@@ -49,6 +49,10 @@ type Daemon struct {
 	initialRegistering  atomic.Bool
 	periodicRegInFlight atomic.Bool
 
+	// showQuickBar는 작은 창을 띄운다. Serve 전(시험)에는 nil이라 아무것도 띄우지 않는다.
+	showQuickBar func()
+	screenBusy   atomic.Bool
+
 	cfgMu          sync.RWMutex
 	serveCtxMu     sync.RWMutex
 	serveCtx       context.Context
@@ -118,7 +122,7 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
 	}
 	executor.ComputerUse().SetLiveInfo(d.live.Info)
-	executor.ComputerUse().SetOnChange(func() { d.notifyStatusChanged("computer_use") })
+	executor.ComputerUse().SetOnChange(d.computerUseChanged)
 	executor.SetOnFoldersChanged(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -324,6 +328,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	defer d.Close()
 	d.setServeCtx(ctx)
 	defer d.setServeCtx(nil)
+	d.showQuickBar = launchQuickBar
 	fmt.Printf("[daemon] 리눅스 원격 제어 데몬 시작\n")
 
 	// 오프라인·초기 네트워크 장애 시에도 로컬 UI 연결이 유지되도록 로컬 IPC 소켓 서버를 먼저 기동한다.

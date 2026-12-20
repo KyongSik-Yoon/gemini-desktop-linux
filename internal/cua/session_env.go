@@ -77,6 +77,11 @@ func parseSessionEnv(output string) map[string]string {
 	return values
 }
 
+// SessionCommand는 현재 그래픽 세션에 창을 띄우는 외부 명령을 만든다.
+func SessionCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return screenCommand(ctx, name, args...)
+}
+
 // screenCommand는 현재 그래픽 세션에 붙는 외부 명령을 만든다.
 func screenCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
