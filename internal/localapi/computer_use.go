@@ -88,6 +88,8 @@ func (s *Server) handleComputerUseControl(w http.ResponseWriter, r *http.Request
 		guard.Stop()
 	case "dismiss":
 		guard.DismissStopped()
+	case "warm", "cool": // 작은 창이 열리고 닫힐 때. 빠른 모드 연결을 미리 열거나 닫는다
+		s.remoteCtrl.WarmFastComputerUse(req.Action == "warm")
 	default:
 		writeError(w, http.StatusBadRequest, fmt.Errorf("알 수 없는 동작입니다: %q", req.Action))
 		return

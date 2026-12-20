@@ -51,6 +51,7 @@ type RemoteController interface {
 	ComputerUse() *computeruse.Guard
 	UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error
 	RunFastComputerUse(ctx context.Context, prompt string, onText func(all string) error) (string, error)
+	WarmFastComputerUse(on bool)
 	SetLiveKey(ctx context.Context, key string) error
 }
 

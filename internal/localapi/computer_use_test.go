@@ -15,7 +15,8 @@ func TestComputerUseSettingsAndControlAPI(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	cfg := &config.Config{DeviceID: "T"}
 	s := NewServer(cfg, nil, "")
-	s.SetRemoteController(&fakeRemoteController{guard: computeruse.NewGuard(cfg, nil)})
+	ctrl := &fakeRemoteController{guard: computeruse.NewGuard(cfg, nil)}
+	s.SetRemoteController(ctrl)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/computer-use", s.handleGetComputerUse)
 	mux.HandleFunc("PATCH /v1/computer-use", s.handlePatchComputerUse)
@@ -50,6 +51,11 @@ func TestComputerUseSettingsAndControlAPI(t *testing.T) {
 	call("POST", "/v1/computer-use/control", `{"action":"take"}`, 409)
 	call("POST", "/v1/computer-use/control", `{"action":"stop"}`, 200)
 	call("POST", "/v1/computer-use/control", `{"action":"nope"}`, 400)
+	call("POST", "/v1/computer-use/control", `{"action":"warm"}`, 200)
+	call("POST", "/v1/computer-use/control", `{"action":"cool"}`, 200)
+	if len(ctrl.warm) != 2 || !ctrl.warm[0] || ctrl.warm[1] {
+		t.Fatalf("작은 창이 열리고 닫힌 것을 데몬에 알려야 함: %v", ctrl.warm)
+	}
 }
 
 func TestFastComputerUseLooksLikeAChat(t *testing.T) {

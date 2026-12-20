@@ -39,6 +39,18 @@ func (d *Daemon) RunFastComputerUse(ctx context.Context, prompt string, onText f
 	})
 }
 
+// WarmFastComputerUse는 작은 창이 열리면 빠른 모드 연결을 미리 열고, 부탁 없이 닫히면 닫는다.
+// 빠른 모드가 꺼져 있으면 열지 않는다.
+func (d *Daemon) WarmFastComputerUse(on bool) {
+	if !on {
+		d.live.Cool()
+		return
+	}
+	if set := d.cfg.GetComputerUse(); set.Enabled && set.FastMode {
+		d.live.Warm()
+	}
+}
+
 // SetLiveKey는 빠른 모드의 API 키를 확인하고 저장한다. 빈 문자열이면 지운다.
 func (d *Daemon) SetLiveKey(ctx context.Context, key string) error {
 	var err error
