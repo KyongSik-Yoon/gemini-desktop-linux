@@ -7,15 +7,19 @@ import (
 )
 
 type fakeA11y struct {
-	on    bool
-	err   error
-	calls []bool
+	on     bool
+	err    error
+	calls  []bool
+	before func() // 스위치를 바꾸기 직전에 부른다
 }
 
 func (f *fakeA11y) Enabled(context.Context) (bool, error) { return f.on, f.err }
 func (f *fakeA11y) SetEnabled(_ context.Context, on bool) error {
 	if f.err != nil {
 		return f.err
+	}
+	if f.before != nil {
+		f.before()
 	}
 	f.calls = append(f.calls, on)
 	f.on = on
@@ -35,6 +39,8 @@ func TestPlanModeTurnsAccessibilityOnAndBack(t *testing.T) {
 	}
 
 	// 빠른 모드가 꺼져 있으면 계획 모드를 켜도 아직 쓰지 않으므로 건드리지 않는다.
+	// 화면은 알림을 받으면 따로 상태를 읽어 간다. 스위치가 바뀌기 직전에 읽은 "꺼짐"이 남으면 안 된다.
+	sw.before = func() { _ = g.State() }
 	patch(SettingsPatch{FastPlan: set(true)})
 	if len(sw.calls) != 0 {
 		t.Fatalf("아직 켜면 안 됨: %v", sw.calls)

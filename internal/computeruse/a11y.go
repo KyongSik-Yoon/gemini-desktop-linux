@@ -59,11 +59,12 @@ func (g *Guard) a11yLabel() string {
 func (g *Guard) syncA11y() error {
 	g.a11y.mu.Lock()
 	sw := g.a11y.sw
-	g.a11y.at = time.Time{} // 다음에 다시 읽는다
 	g.a11y.mu.Unlock()
 	if sw == nil {
 		return nil
 	}
+	// 앞의 설정 저장을 알리는 동안 다른 쪽이 바꾸기 전 상태를 읽어 기억했을 수 있다. 바꾼 뒤에 다시 읽게 한다.
+	defer g.forgetA11y()
 	set := g.cfg.GetComputerUse()
 	want := set.Enabled && set.FastMode && set.FastPlan
 	ctx := context.Background()
@@ -94,6 +95,13 @@ func (g *Guard) syncA11y() error {
 	default:
 		return nil
 	}
+	g.forgetA11y()
 	g.update(func() {})
 	return nil
+}
+
+func (g *Guard) forgetA11y() {
+	g.a11y.mu.Lock()
+	g.a11y.at = time.Time{}
+	g.a11y.mu.Unlock()
 }
