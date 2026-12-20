@@ -23,6 +23,8 @@ pub(crate) enum Prompt {
     AllowAll,
     /// 실시간 API로 빠르게 처리하기.
     FastMode,
+    /// 빠른 모드에서 계획을 먼저 세우고 이름으로 누르기. PC 접근성 기능을 켠다.
+    FastPlan,
 }
 
 impl Prompt {
@@ -47,6 +49,12 @@ impl Prompt {
                 "사용 설정",
                 "아니요",
             ],
+            Self::FastPlan => [
+                "계획 모드(실험)를 켤까요?",
+                "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 단추 이름을 읽으려고 PC의 접근성 기능을 켭니다. 크롬 같은 앱이 조금 무거워질 수 있고, 이미 켜 둔 앱은 다시 켜야 이름을 알려 줍니다. 생각을 줄여서 이름이 없는 화면에서는 덜 정확할 수 있습니다. 끄면 이 앱이 켠 접근성 기능도 끕니다.",
+                "사용 설정",
+                "아니요",
+            ],
         }
     }
 
@@ -56,6 +64,7 @@ impl Prompt {
             Self::Enable { .. } => serde_json::json!({"enabled": true}),
             Self::AllowAll => serde_json::json!({"allow_all_apps": true}),
             Self::FastMode => serde_json::json!({"fast_mode": true}),
+            Self::FastPlan => serde_json::json!({"fast_plan": true}),
         }
     }
 }
@@ -75,6 +84,18 @@ impl ComputerUseState {
     /// 빠른 모드로 보낼 수 있는지. 키가 없으면 보통 방식으로 보낸다.
     pub(crate) fn fast_ready(&self) -> bool {
         self.enabled && self.fast_mode && self.live.has_key
+    }
+
+    /// 계획 모드를 켰는데 단추 이름을 다 읽지 못하는 이유.
+    pub(crate) fn plan_warning(&self) -> Option<&'static str> {
+        if !self.fast_plan {
+            return None;
+        }
+        match self.a11y.as_str() {
+            "off" => Some("PC의 접근성 기능이 꺼져 있어 일부 앱의 단추 이름을 읽지 못합니다. 계획 모드를 껐다 다시 켜 주세요"),
+            "unavailable" => Some("이 PC에서는 단추 이름을 읽을 수 없어 보통 빠른 모드로 작업합니다"),
+            _ => None,
+        }
     }
 
     /// 이번 달 빠른 모드 사용량.
@@ -137,6 +158,7 @@ pub(crate) enum Msg {
     ToggleEnabled,
     ToggleAllowAll,
     ToggleFastMode,
+    ToggleFastPlan,
     KeyInput(Secret),
     SaveKey,
     ClearKey,
@@ -307,6 +329,14 @@ impl App {
                     return Task::none();
                 }
                 return self.patch_computer_use(serde_json::json!({"fast_mode": false}), false);
+            }
+            Msg::ToggleFastPlan => {
+                // PC 설정(접근성 기능)을 바꾸므로 켤 때마다 묻는다.
+                if !self.cu().fast_plan {
+                    self.computer_use.prompt = Some(Prompt::FastPlan);
+                    return Task::none();
+                }
+                return self.patch_computer_use(serde_json::json!({"fast_plan": false}), false);
             }
             Msg::KeyInput(key) => self.computer_use.key_input = key,
             Msg::SaveKey => {
@@ -705,6 +735,22 @@ impl App {
                 st.fast_mode,
                 Msg::ToggleFastMode,
             ));
+            if st.fast_mode {
+                col = col.push(switch_row(
+                    "계획 모드(실험)",
+                    "계획을 먼저 세우고 단추를 이름으로 한 번에 눌러 더 빠릅니다",
+                    st.fast_plan,
+                    Msg::ToggleFastPlan,
+                ));
+                if let Some(warning) = st.plan_warning() {
+                    col = col.push(
+                        text(t(loc, warning))
+                            .size(12)
+                            .color(pal.warning)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+            }
             if st.fast_mode || st.live.has_key {
                 col = col.push(self.view_live_key());
             }
@@ -1017,6 +1063,24 @@ mod tests {
         assert!(!app(state(true, false)).runs_fast(ask));
         assert!(!app(state(false, true)).runs_fast(ask));
         assert!(!app(json!({"enabled": false, "fast_mode": true, "live": {"has_key": true}})).runs_fast(ask));
+    }
+
+    #[test]
+    fn 계획_모드는_켤_때마다_묻고_못_읽으면_알린다() {
+        let mut app = app(json!({"enabled": true, "fast_mode": true}));
+        let _ = app.update(Message::ComputerUse(Msg::ToggleFastPlan));
+        assert_eq!(app.computer_use.prompt, Some(Prompt::FastPlan), "PC 설정을 바꾸므로 먼저 묻는다");
+        assert!(!app.computer_use.busy, "확인 전에는 데몬에 보내면 안 됨");
+        assert_eq!(Prompt::FastPlan.patch(), json!({"fast_plan": true}));
+
+        let state = |a11y: &str| -> ComputerUseState {
+            serde_json::from_value(json!({"enabled": true, "fast_mode": true, "fast_plan": true, "a11y": a11y})).expect("상태")
+        };
+        assert_eq!(state("on").plan_warning(), None);
+        assert!(state("off").plan_warning().is_some_and(|w| w.contains("꺼져")));
+        assert!(state("unavailable").plan_warning().is_some_and(|w| w.contains("보통 빠른 모드")));
+        let off: ComputerUseState = serde_json::from_value(json!({"fast_plan": false, "a11y": "off"})).expect("상태");
+        assert_eq!(off.plan_warning(), None, "계획 모드가 꺼져 있으면 알릴 것이 없다");
     }
 
     #[test]

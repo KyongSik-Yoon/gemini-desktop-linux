@@ -393,11 +393,16 @@ fn shoot_computer_use(mode: ThemeMode, tag: &str) {
         }
         shoot_element(&app, app.view_computer_use_settings(), &format!("cu-fast-{name}-{tag}"));
     }
+    let plan = cu_app(mode, json!({"enabled": true, "eligibility": "yes", "fast_mode": true, "fast_plan": true, "a11y": "off",
+        "live": {"has_key": true, "runs": 21, "usd": 0.424}}));
+    shoot_element(&plan, plan.view_computer_use_settings(), &format!("cu-plan-{tag}"));
     app.settings_modal_open = false;
     app.computer_use.prompt = Some(Prompt::AllowAll);
     shoot(&app, &format!("cu-allow-all-{tag}"));
     app.computer_use.prompt = Some(Prompt::FastMode);
     shoot(&app, &format!("cu-fast-ask-{tag}"));
+    app.computer_use.prompt = Some(Prompt::FastPlan);
+    shoot(&app, &format!("cu-plan-ask-{tag}"));
 }
 
 #[test]

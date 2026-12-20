@@ -308,6 +308,9 @@ pub struct ComputerUseState {
     pub stopped_reason: String,
     pub fast_mode: bool,
     pub live: LiveInfo,
+    /// 계획 모드(실험). `a11y`는 그때 PC 접근성 스위치 상태다(on, off, unavailable).
+    pub fast_plan: bool,
+    pub a11y: String,
 }
 
 /// 빠른 모드 준비 상태와 이번 달 사용량. 금액은 데몬이 공개 요금으로 어림한 값이다.

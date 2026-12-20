@@ -378,6 +378,11 @@ impl Quick {
             self.say("실시간 API로 더 빠르게 작업합니다. API 키가 필요합니다")
         };
         let mut lines = vec![Line::gap(4.0), self.switch("빠른 모드(실험)", usage, cu.fast_mode, Msg::Fast)];
+        if cu.fast_mode {
+            let note = self.say(cu.plan_warning().unwrap_or("계획을 먼저 세우고 단추를 이름으로 한 번에 눌러 더 빠릅니다"));
+            lines.push(Line::gap(8.0));
+            lines.push(self.switch("계획 모드(실험)", note, cu.fast_plan, Msg::Plan));
+        }
         if !live.has_key {
             lines.push(Line::gap(8.0));
             let label = t(self.loc, "앱에서 API 키 넣기");
