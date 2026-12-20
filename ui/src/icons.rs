@@ -94,6 +94,7 @@ pub enum Icon {
     Branch,
     ArrowDown,
     Cursor,
+    ChevronLeft,
 }
 
 impl Icon {
@@ -162,6 +163,7 @@ impl Icon {
             Self::ChevronUp => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>"#,
             // 우측 쉐브론
             Self::ChevronRight => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>"#,
+            Self::ChevronLeft => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 6 9 12 15 18"/></svg>"#,
             // 임시 채팅 (원본 우측 상단 점선 말풍선 + 연필)
             Self::TempChat => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path stroke-dasharray="2.8 2.6" d="M20.5 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L3 20.5l1.4-5.1A8.5 8.5 0 1 1 20.5 11.5z"/><path d="M9.5 14.5l4.8-4.8a1.2 1.2 0 0 1 1.7 1.7l-4.8 4.8-2.2.5.5-2.2z"/></svg>"#,
             // 첨부 파일
@@ -205,7 +207,7 @@ impl Icon {
         }
     }
 
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 53] = [
         Self::Sparkle,
         Self::SidebarToggle,
         Self::NewChat,
@@ -258,10 +260,11 @@ impl Icon {
         Self::Branch,
         Self::ArrowDown,
         Self::Cursor,
+        Self::ChevronLeft,
     ];
 
     fn cached_handle(self) -> svg::Handle {
-        static HANDLES: OnceLock<[svg::Handle; 52]> = OnceLock::new();
+        static HANDLES: OnceLock<[svg::Handle; 53]> = OnceLock::new();
         let table = HANDLES.get_or_init(|| Self::ALL.map(|icon| svg::Handle::from_memory(icon.raw_svg())));
         table[self as usize].clone()
     }

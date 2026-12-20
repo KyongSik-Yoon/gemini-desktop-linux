@@ -7,7 +7,7 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Shadow, 
 
 use crate::i18n::{Locale, t};
 use crate::icons::Icon;
-use crate::ipc::{self, ComputerUseApp, ComputerUseState};
+use crate::ipc::{self, ComputerUseApp, ComputerUseState, RemoteStatusSnapshot};
 use crate::theme::{font_medium, font_semibold};
 use crate::{App, ComposerMode, Message, ghost_btn_style};
 
@@ -23,6 +23,75 @@ pub(crate) enum Prompt {
     AllowAll,
     /// 실시간 API로 빠르게 처리하기.
     FastMode,
+}
+
+impl Prompt {
+    /// 제목, 설명, 예, 아니요.
+    pub(crate) fn texts(self) -> [&'static str; 4] {
+        match self {
+            Self::Enable { .. } => [
+                "컴퓨터 사용을 켤까요?",
+                "켜면 Gemini가 이 컴퓨터의 화면을 보고 마우스와 키보드를 사용하여 작업할 수 있습니다. 앱마다 먼저 물어봅니다. 언제든지 설정에서 끌 수 있습니다.",
+                "사용 설정",
+                "아니요",
+            ],
+            Self::AllowAll => [
+                "모든 앱을 묻지 않고 허용할까요?",
+                "켜면 Gemini가 앱마다 물어보지 않고 바로 사용합니다. 비밀번호 앱, 터미널, 이 앱, 차단한 앱은 켜도 쓰지 못합니다. 단, Hyprland가 아닌 데스크톱에서는 창을 구분할 수 없어 이 앱들도 막지 못합니다.",
+                "허용",
+                "거부",
+            ],
+            Self::FastMode => [
+                "빠른 모드(실험)를 켤까요?",
+                "Gemini 대화 대신 Google의 실시간 API로 처리해서 훨씬 빠릅니다. 내 API 키의 크레딧이나 돈을 씁니다. 부탁 하나만 처리하고 앞의 대화는 모르며, Gemini 대화 목록에 남지 않습니다. 무료 키로 쓰면 보낸 화면을 Google이 제품 개선에 씁니다. 앱마다 묻는 것은 그대로입니다.",
+                "사용 설정",
+                "아니요",
+            ],
+        }
+    }
+
+    /// 예를 눌렀을 때 바꿀 설정.
+    pub(crate) fn patch(self) -> serde_json::Value {
+        match self {
+            Self::Enable { .. } => serde_json::json!({"enabled": true}),
+            Self::AllowAll => serde_json::json!({"allow_all_apps": true}),
+            Self::FastMode => serde_json::json!({"fast_mode": true}),
+        }
+    }
+}
+
+impl ComputerUseState {
+    /// Google이 열지 않아서 못 쓰는 이유.
+    fn closed_reason(&self) -> Option<&'static str> {
+        match self.eligibility.as_str() {
+            "no" => Some("Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다"),
+            "language" => Some(
+                "Google이 지금은 영어에서만 컴퓨터 사용을 엽니다. ~/.config/gemini-remote/config.json 의 locale 을 en-US 로 바꾸고 데몬을 다시 시작해 주세요.",
+            ),
+            _ => None,
+        }
+    }
+
+    /// 빠른 모드로 보낼 수 있는지. 키가 없으면 보통 방식으로 보낸다.
+    pub(crate) fn fast_ready(&self) -> bool {
+        self.enabled && self.fast_mode && self.live.has_key
+    }
+
+    /// 이번 달 빠른 모드 사용량.
+    pub(crate) fn live_usage(&self, loc: Locale) -> String {
+        t(loc, "이번 달 약 ${usd} · {runs}번 (유료 키일 때)")
+            .replace("{usd}", &format!("{:.2}", self.live.usd))
+            .replace("{runs}", &self.live.runs.to_string())
+    }
+}
+
+impl RemoteStatusSnapshot {
+    /// 보통 방식의 컴퓨터 사용을 쓸 수 없는 이유. 없으면 바로 쓸 수 있다.
+    pub(crate) fn computer_use_blocker(&self) -> Option<&'static str> {
+        self.computer_use
+            .closed_reason()
+            .or_else(|| (!self.remote_enabled).then_some("먼저 설정에서 이 PC의 원격 제어를 켜 주세요"))
+    }
 }
 
 /// 로그에 찍혀도 내용이 보이지 않는 글(API 키).
@@ -73,6 +142,8 @@ pub(crate) enum Msg {
     ClearKey,
     KeyDone(Result<Box<ComputerUseState>, String>),
     OpenUrl(&'static str),
+    /// 어디서나 부르는 작은 창을 설정이 열린 채로 띄운다.
+    OpenQuick,
     ToggleRisks,
     OpenPicker(AppList),
     AppsLoaded(Result<Vec<ComputerUseApp>, String>),
@@ -94,7 +165,7 @@ pub(crate) fn mentions_computer_use(prompt: &str) -> bool {
 }
 
 /// 지금 하는 동작을 짧은 말로 바꾼다.
-fn action_label(tool: &str) -> Option<&'static str> {
+pub(crate) fn action_label(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "click" | "click_element" => "클릭 중…",
         "double_click" | "triple_click" => "더블클릭 중…",
@@ -111,7 +182,7 @@ fn action_label(tool: &str) -> Option<&'static str> {
     })
 }
 
-fn request_text(kind: &str) -> &'static str {
+pub(crate) fn request_text(kind: &str) -> &'static str {
     match kind {
         "password_field" | "sign_in" => "비밀번호를 입력해야 합니다. 직접 입력하려면 '직접 제어'를 누르세요.",
         "two_factor" => "인증 번호가 필요합니다. '직접 제어'를 누르고 입력해 주세요.",
@@ -121,7 +192,7 @@ fn request_text(kind: &str) -> &'static str {
     }
 }
 
-const RISKS: [&str; 4] = [
+pub(crate) const RISKS: [&str; 4] = [
     "Gemini는 민감한 작업을 하기 전에 물어보도록 만들어졌지만, 실수할 수 있습니다.",
     "작업을 하려고 이름, 파일, 위치처럼 민감한 정보를 앱에 입력할 수 있습니다.",
     "작업하는 동안 화면 전체의 사진이 Google에 전송됩니다.",
@@ -133,21 +204,9 @@ impl App {
         &self.remote_status.computer_use
     }
 
-    /// Google이 열지 않아서 못 쓰는 이유.
-    fn cu_closed_reason(&self) -> Option<&'static str> {
-        match self.cu().eligibility.as_str() {
-            "no" => Some("Google이 아직 이 계정에 컴퓨터 사용을 열지 않았습니다"),
-            "language" => Some(
-                "Google이 지금은 영어에서만 컴퓨터 사용을 엽니다. ~/.config/gemini-remote/config.json 의 locale 을 en-US 로 바꾸고 데몬을 다시 시작해 주세요.",
-            ),
-            _ => None,
-        }
-    }
-
     /// 이 글을 빠른 모드로 보낼지. 키가 없으면 보통 방식으로 보낸다.
     pub(crate) fn runs_fast(&self, prompt: &str) -> bool {
-        let st = self.cu();
-        st.enabled && st.fast_mode && st.live.has_key && mentions_computer_use(prompt)
+        self.cu().fast_ready() && mentions_computer_use(prompt)
     }
 
     fn save_live_key(&mut self, key: String) -> Task<Message> {
@@ -157,17 +216,6 @@ impl App {
         self.computer_use.busy = true;
         self.computer_use.key_error = None;
         Task::perform(ipc::set_live_key(key), |r| Message::ComputerUse(Msg::KeyDone(r)))
-    }
-
-    /// 컴퓨터 사용을 붙일 수 없는 이유. 없으면 바로 쓸 수 있다.
-    fn computer_use_blocker(&self) -> Option<&'static str> {
-        if let Some(reason) = self.cu_closed_reason() {
-            Some(reason)
-        } else if !self.remote_status.remote_enabled {
-            Some("먼저 설정에서 이 PC의 원격 제어를 켜 주세요")
-        } else {
-            None
-        }
     }
 
     fn patch_computer_use(&mut self, patch: serde_json::Value, then_send: bool) -> Task<Message> {
@@ -181,7 +229,7 @@ impl App {
     }
 
     fn attach_computer_use(&mut self) {
-        if let Some(reason) = self.computer_use_blocker() {
+        if let Some(reason) = self.remote_status.computer_use_blocker() {
             self.computer_use.attached = false;
             let msg = t(self.locale, reason).to_string();
             self.show_toast(msg);
@@ -228,20 +276,15 @@ impl App {
             }
             Msg::ClosePrompt => self.computer_use.prompt = None,
             Msg::ConfirmPrompt => {
-                return match self.computer_use.prompt.take() {
-                    Some(Prompt::Enable { send }) => {
-                        // 설정 창에서 켠 것이 아니라면 켠 뒤 바로 쓸 수 있게 붙인다.
-                        self.computer_use.attached = !self.settings_modal_open;
-                        self.patch_computer_use(serde_json::json!({"enabled": true}), send)
-                    }
-                    Some(Prompt::AllowAll) => {
-                        self.patch_computer_use(serde_json::json!({"allow_all_apps": true}), false)
-                    }
-                    Some(Prompt::FastMode) => {
-                        self.patch_computer_use(serde_json::json!({"fast_mode": true}), false)
-                    }
-                    None => Task::none(),
+                let Some(prompt) = self.computer_use.prompt.take() else {
+                    return Task::none();
                 };
+                let then_send = matches!(prompt, Prompt::Enable { send: true });
+                if matches!(prompt, Prompt::Enable { .. }) {
+                    // 설정 창에서 켠 것이 아니라면 켠 뒤 바로 쓸 수 있게 붙인다.
+                    self.computer_use.attached = !self.settings_modal_open;
+                }
+                return self.patch_computer_use(prompt.patch(), then_send);
             }
             Msg::ToggleEnabled => {
                 if !self.cu().enabled {
@@ -287,6 +330,7 @@ impl App {
             Msg::OpenUrl(url) => {
                 crate::open_safe_external_url(url);
             }
+            Msg::OpenQuick => crate::quick::open_app("--ask-settings"),
             Msg::ToggleRisks => self.computer_use.risks_open = !self.computer_use.risks_open,
             Msg::OpenPicker(list) => {
                 self.computer_use.picker_query.clear();
@@ -536,26 +580,7 @@ impl App {
         let loc = self.locale;
         let pal = &self.palette;
         let (bg, border) = (pal.bg_popover, pal.border_subtle);
-        let (title, body, yes, no) = match prompt {
-            Prompt::Enable { .. } => (
-                "컴퓨터 사용을 켤까요?",
-                "켜면 Gemini가 이 컴퓨터의 화면을 보고 마우스와 키보드를 사용하여 작업할 수 있습니다. 앱마다 먼저 물어봅니다. 언제든지 설정에서 끌 수 있습니다.",
-                "사용 설정",
-                "아니요",
-            ),
-            Prompt::AllowAll => (
-                "모든 앱을 묻지 않고 허용할까요?",
-                "켜면 Gemini가 앱마다 물어보지 않고 바로 사용합니다. 비밀번호 앱, 터미널, 이 앱, 차단한 앱은 켜도 쓰지 못합니다. 단, Hyprland가 아닌 데스크톱에서는 창을 구분할 수 없어 이 앱들도 막지 못합니다.",
-                "허용",
-                "거부",
-            ),
-            Prompt::FastMode => (
-                "빠른 모드(실험)를 켤까요?",
-                "Gemini 대화 대신 Google의 실시간 API로 처리해서 훨씬 빠릅니다. 내 API 키의 크레딧이나 돈을 씁니다. 부탁 하나만 처리하고 앞의 대화는 모르며, Gemini 대화 목록에 남지 않습니다. 무료 키로 쓰면 보낸 화면을 Google이 제품 개선에 씁니다. 앱마다 묻는 것은 그대로입니다.",
-                "사용 설정",
-                "아니요",
-            ),
-        };
+        let [title, body, yes, no] = prompt.texts();
         let mut col = column![
             row![
                 Icon::Cursor.view(20.0, pal.accent),
@@ -571,7 +596,7 @@ impl App {
         ]
         .spacing(13);
         if matches!(prompt, Prompt::Enable { .. })
-            && let Some(reason) = self.computer_use_blocker()
+            && let Some(reason) = self.remote_status.computer_use_blocker()
         {
             col = col.push(
                 text(t(loc, reason))
@@ -655,7 +680,7 @@ impl App {
             ),
         ]
         .spacing(12);
-        if let Some(reason) = self.cu_closed_reason() {
+        if let Some(reason) = self.cu().closed_reason() {
             col = col.push(
                 text(t(loc, reason))
                     .size(12)
@@ -683,6 +708,22 @@ impl App {
             if st.fast_mode || st.live.has_key {
                 col = col.push(self.view_live_key());
             }
+            col = col.push(
+                row![
+                    column![
+                        text(t(loc, "어디서나 부르기")).size(12.5).font(font_medium()).color(pal.text_primary),
+                        text(t(loc, "단축키를 누르면 작은 입력칸이 떠서 바로 시킬 수 있습니다"))
+                            .size(11.5)
+                            .color(pal.text_muted)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                    self.cu_button(t(loc, "단축키 정하기"), false, Some(Message::ComputerUse(Msg::OpenQuick))),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            );
         }
         container(col)
             .padding(14)
@@ -706,9 +747,6 @@ impl App {
         };
         let mut col = column![].spacing(8);
         if live.has_key {
-            let used = t(loc, "이번 달 약 ${usd} · {runs}번 (유료 키일 때)")
-                .replace("{usd}", &format!("{:.2}", live.usd))
-                .replace("{runs}", &live.runs.to_string());
             col = col
                 .push(
                     row![
@@ -720,7 +758,7 @@ impl App {
                 )
                 .push(
                     row![
-                        note(used, pal.text_primary),
+                        note(self.cu().live_usage(loc), pal.text_primary),
                         self.cu_button(
                             t(loc, "남은 크레딧 보기"),
                             false,

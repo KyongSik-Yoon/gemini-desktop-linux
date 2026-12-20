@@ -3,6 +3,7 @@ mod chat_view;
 mod computer_use;
 mod filepicker;
 mod glow;
+mod hotkey;
 mod i18n;
 mod icons;
 mod ipc;
@@ -11,6 +12,7 @@ mod markdown_view;
 mod modals;
 mod pages;
 mod popovers;
+mod quick;
 mod sidebar;
 #[cfg(test)]
 mod snapshots;
@@ -125,13 +127,21 @@ pub(crate) fn feature_mode_label(mode: i32) -> Option<&'static str> {
 }
 
 fn main() -> iced::Result {
-    let launch_mode = match tray::LaunchMode::from_args(std::env::args()) {
+    let mut launch_mode = match tray::LaunchMode::from_args(std::env::args()) {
         Ok(mode) => mode,
         Err(help) => {
             print!("{help}");
             return Ok(());
         }
     };
+
+    if let tray::LaunchMode::Ask(ask) = launch_mode {
+        // 창 위에 띄울 수 없는 데스크톱이면 앱 창을 대신 연다. 데몬이 부른 것이면 조용히 끝낸다.
+        if quick::launch(ask) || ask == quick::Ask::Watch {
+            return Ok(());
+        }
+        launch_mode = tray::LaunchMode::Normal;
+    }
 
     if tray::try_activate_existing_instance(launch_mode) {
         return Ok(());
@@ -140,7 +150,15 @@ fn main() -> iced::Result {
     let _ = capture::cleanup_stale_media_files();
 
     let start_hidden = launch_mode == tray::LaunchMode::StartInTray;
-    iced::daemon(move || App::new(start_hidden), App::update, App::view)
+    let open_settings = launch_mode == tray::LaunchMode::Settings;
+    let boot = move || {
+        let (app, start) = App::new(start_hidden);
+        if open_settings {
+            return (app, start.chain(Task::done(Message::OpenSettingsModal)));
+        }
+        (app, start)
+    };
+    iced::daemon(boot, App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
         .theme(App::theme)

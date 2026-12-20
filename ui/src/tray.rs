@@ -1,4 +1,5 @@
 use crate::i18n::{Locale, pick};
+use crate::quick::Ask;
 use iced::futures::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,6 +35,10 @@ pub enum LaunchMode {
     Normal,
     StartInTray,
     Toggle,
+    /// 설정을 연 채로 앱 창을 띄운다.
+    Settings,
+    /// 어디서나 부르는 작은 창.
+    Ask(Ask),
 }
 
 impl LaunchMode {
@@ -43,12 +48,19 @@ impl LaunchMode {
             match arg.as_str() {
                 "--tray" | "--minimized" | "--background" => mode = Self::StartInTray,
                 "--toggle" => mode = Self::Toggle,
+                "--settings" => mode = Self::Settings,
+                "--ask" => mode = Self::Ask(Ask::Toggle),
+                "--ask-settings" => mode = Self::Ask(Ask::Settings),
+                "--ask-watch" => mode = Self::Ask(Ask::Watch),
                 "-h" | "--help" => {
                     return Err(concat!(
                         "Usage: gemini-ui [OPTIONS]\n\n",
                         "Options:\n",
                         "  --tray, --minimized, --background   Start minimized in the system tray\n",
                         "  --toggle                            Toggle existing window or launch\n",
+                        "  --settings                          Open the settings\n",
+                        "  --ask                               Open the small Computer Use box, or stop the running task\n",
+                        "  --ask-settings                      Open the small box with its settings\n",
                         "  -h, --help                          Show this help message\n",
                     )
                     .to_string());
@@ -82,7 +94,10 @@ pub fn try_activate_existing_instance(mode: LaunchMode) -> bool {
             .ok()?;
 
             match mode {
-                LaunchMode::Normal => {
+                LaunchMode::Settings => {
+                    let _: () = proxy.call("ShowSettings", &()).await.ok()?;
+                }
+                LaunchMode::Normal | LaunchMode::Ask(_) => {
                     let _: () = proxy.call("ShowWindow", &()).await.ok()?;
                 }
                 LaunchMode::Toggle => {
@@ -678,6 +693,10 @@ impl SingleInstanceBridge {
         let _ = self.action_tx.send(TrayAction::ToggleWindow);
     }
 
+    async fn show_settings(&self) {
+        let _ = self.action_tx.send(TrayAction::OpenSettings);
+    }
+
     async fn new_chat(&self) {
         let _ = self.action_tx.send(TrayAction::NewChat);
     }
@@ -1013,6 +1032,14 @@ mod tests {
             LaunchMode::from_args(["gemini-ui".into(), "--toggle".into()]).unwrap(),
             LaunchMode::Toggle
         );
+        for (arg, mode) in [
+            ("--settings", LaunchMode::Settings),
+            ("--ask", LaunchMode::Ask(Ask::Toggle)),
+            ("--ask-settings", LaunchMode::Ask(Ask::Settings)),
+            ("--ask-watch", LaunchMode::Ask(Ask::Watch)),
+        ] {
+            assert_eq!(LaunchMode::from_args(["gemini-ui".into(), arg.into()]).unwrap(), mode);
+        }
         assert!(LaunchMode::from_args(["gemini-ui".into(), "--help".into()]).is_err());
     }
 

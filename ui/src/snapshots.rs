@@ -159,6 +159,11 @@ fn shoot(app: &App, name: &str) {
 }
 
 fn shoot_element(app: &App, view: iced::Element<'_, crate::Message>, name: &str) {
+    shoot_sized(view, WINDOW, &app.cached_iced_theme, name);
+}
+
+/// 화면 하나를 그 크기대로 그린다. 작은 창(`quick`)도 이것을 쓴다.
+pub(crate) fn shoot_sized<M>(view: iced::Element<'_, M>, size: (f32, f32), theme: &iced::Theme, name: &str) {
     let Some(dir) = out_dir() else { return };
     if !wanted(name) {
         return;
@@ -168,12 +173,8 @@ fn shoot_element(app: &App, view: iced::Element<'_, crate::Message>, name: &str)
         default_font: font_regular(),
         ..iced_test::core::Settings::default()
     };
-    let mut sim = Simulator::with_size(
-        settings,
-        Size::new(WINDOW.0, WINDOW.1),
-        view,
-    );
-    let snapshot = sim.snapshot(&app.cached_iced_theme).expect("스냅샷 렌더링");
+    let mut sim = Simulator::with_size(settings, Size::new(size.0, size.1), view);
+    let snapshot = sim.snapshot(theme).expect("스냅샷 렌더링");
     // `matches_image`는 파일이 없을 때만 새로 쓰므로, 매번 최신 화면이 남도록 먼저 지운다.
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
@@ -188,7 +189,7 @@ fn shoot_element(app: &App, view: iced::Element<'_, crate::Message>, name: &str)
         .expect("스냅샷 저장");
 }
 
-const MODES: [(ThemeMode, &str); 3] = [
+pub(crate) const MODES: [(ThemeMode, &str); 3] = [
     (ThemeMode::Light, "light"),
     (ThemeMode::Dark, "dark"),
     (ThemeMode::System, "system"),

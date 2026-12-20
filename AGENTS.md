@@ -29,6 +29,8 @@
    - 아이콘 크기 × 배율이 정수가 아니면(19 × 1.5 = 28.5) 그린 그림(29픽셀)과 놓는 자리(28픽셀)가 어긋난다. 아이콘 크기는 짝수만 쓴다.
    - `iced_wgpu 0.14.0` 의 `src/shader/image.wgsl` 은 귀퉁이를 `round`(.5 는 짝수 쪽)로 따로 맞춰서, 반 픽셀 자리에 놓인 그림이 1픽셀 늘거나 준다(선 한 줄이 빠져 흐려진다). `floor(x + 0.5)` 로 패치해야 고쳐진다. 고친 예: 형제 저장소 `slack-desktop-linux` 의 `patches/iced_wgpu`(커밋 `6421bcb`).
 
+7. **작은 창(`ui/src/quick.rs`)**: 앱 창과 따로 도는 프로그램이다(`gemini-ui --ask`). 쉴 때는 표면도 타이머도 없어야 한다. 표면 크기는 그린 것과 같아야 하므로 줄마다 높이를 먼저 잰다(`quick/measure.rs`). 표면 이름 `gemini-quick`은 `internal/cua/windows.go`의 `QuickBarNamespace`와 같아야 한다. 다르면 Gemini가 허락 단추를 스스로 누를 수 있다.
+
 ## 3. 보안 및 위생
 
 - 기기 UUID, 호스트명, OAuth 토큰 등 민감 정보는 로그·문서·커밋 메시지에 노출하지 않는다.

@@ -4,7 +4,9 @@ version = "0.6.4"
 edition = "2024"
 
 [dependencies]
-iced = { version = "0.14.0", features = ["markdown", "highlighter", "svg", "image", "canvas", "tokio"] }
+iced = { version = "0.14.0", features = ["markdown", "highlighter", "svg", "image", "canvas", "tokio", "advanced"] }
+# 어디서나 부르는 작은 창(Wayland layer-shell). 조합 중인 한글이 보이도록 고친 것을 쓴다(patches/).
+iced_exwlshell = "0.21.4"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -18,3 +20,6 @@ iced_test = "0.14.0"
 # 코어덤프 역추적 보존을 위해 strip 은 넣지 않는다.
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+iced_exwlshell = { path = "patches/iced_exwlshell" }
