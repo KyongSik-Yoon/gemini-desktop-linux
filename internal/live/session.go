@@ -2,7 +2,6 @@ package live
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -226,19 +225,39 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 	if key == "" {
 		return "", ErrNoKey
 	}
-	conn, err := dial(ctx, url, key)
-	if err != nil {
-		return "", explain(err)
+	ask := obj{"realtimeInput": obj{"text": prompt}}
+	// 작은 창이 열릴 때 미리 열어 둔 연결이 있으면 그것을 쓴다.
+	conn := s.takeWarm(ctx, url, key)
+	warm := conn != nil
+	if !warm {
+		var err error
+		if conn, err = connect(ctx, url, key); err != nil {
+			return "", err
+		}
+	}
+	if err := conn.send(ask); err != nil {
+		if !warm {
+			conn.close()
+			return "", err
+		}
+		// 미리 연 연결이 그새 끊겼다. 새로 연다.
+		conn.close()
+		warm = false
+		if conn, err = connect(ctx, url, key); err != nil {
+			return "", err
+		}
+		if err := conn.send(ask); err != nil {
+			conn.close()
+			return "", err
+		}
 	}
 
 	var (
 		used     Usage
 		settling bool // 답은 이미 돌려주었고 사용량만 기다린다
-		gone     = make(chan struct{})
-		events   = make(chan event, 256)
+		heard    bool // 부탁을 보낸 뒤 서버에서 무엇이든 받았다
 	)
 	leave := func() {
-		close(gone)
 		conn.close()
 		if used != (Usage{}) {
 			s.record(used)
@@ -252,35 +271,7 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 			leave()
 		}
 	}()
-
-	go func() {
-		for {
-			raw, err := conn.read()
-			ev := event{err: err, at: time.Now()}
-			if err == nil {
-				ev.msg = &serverMessage{}
-				ev.err = json.Unmarshal(raw, ev.msg)
-			}
-			select {
-			case events <- ev:
-			case <-gone:
-				return
-			}
-			if ev.err != nil {
-				return
-			}
-		}
-	}()
-	send := func(v any) error {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		return explain(conn.write(opText, raw))
-	}
-	if err := send(setupMessage()); err != nil {
-		return "", err
-	}
+	send := func(v any) error { return conn.send(v) }
 
 	var (
 		said   speech
@@ -296,22 +287,31 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 	for {
 		var ev event
 		select {
-		case ev = <-events:
+		case ev = <-conn.events:
 		case <-ctx.Done():
 			return said.String(), ctx.Err()
 		case <-budget.C:
 			return said.String(), errors.New("빠른 모드 작업이 3분을 넘겨 멈췄습니다")
 		}
 		if ev.err != nil {
+			if warm && !heard {
+				// 미리 연 연결이 부탁을 받기 전에 끊겼다. 모델은 아무것도 안 했으니 새로 열어 다시 보낸다.
+				warm = false
+				conn.close()
+				var err error
+				if conn, err = connect(ctx, url, key); err != nil {
+					return "", err
+				}
+				if err := conn.send(ask); err != nil {
+					return "", err
+				}
+				continue
+			}
 			return said.String(), explain(ev.err)
 		}
+		heard = true
 		m := ev.msg
 		used.add(m.usage())
-		if m.SetupComplete != nil {
-			if err := send(obj{"realtimeInput": obj{"text": prompt}}); err != nil {
-				return "", err
-			}
-		}
 		if c := m.ServerContent; c != nil && c.OutputTranscription != nil && c.OutputTranscription.Text != "" {
 			said.add(c.OutputTranscription.Text)
 			if hooks.Text != nil {
@@ -333,12 +333,12 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 					settling = true
 					go func() {
 						defer leave()
-						last, ok := awaitUsage(events, settleTime)
+						last, ok := awaitUsage(conn.events, settleTime)
 						if !ok {
 							// 서버가 답을 잘 받았다는 말을 기다리며 사용량을 안 보낼 때가 있다. 매번 알리면
 							// 모델이 한 번 더 일해 돈이 더 들므로, 안 올 때만 알린다(실서버 확인).
 							_ = send(obj{"toolResponse": obj{"functionResponses": []obj{{"id": call.ID, "name": call.Name, "response": obj{"status": "shown to the user"}}}}})
-							last, _ = awaitUsage(events, 3*settleTime)
+							last, _ = awaitUsage(conn.events, 3*settleTime)
 						}
 						used.add(last)
 					}()
