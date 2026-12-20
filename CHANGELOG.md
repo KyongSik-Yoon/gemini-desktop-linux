@@ -6,6 +6,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ## [Unreleased]
 
+<!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
+
+## [v0.7.0] - 2026-12-20
+
 ### Highlights
 
 - **Computer Use from Any Screen**: Press a shortcut, type what Gemini should do, and it gets to work without opening the app. While it works, a thin strip at the top of the screen shows what it is doing, with buttons to take control or stop; questions about using an app and the final answer appear there too, including for tasks started from your phone. Press the shortcut again to stop. It needs a Wayland desktop with layer-shell support, such as Hyprland or Sway; on GNOME and X11, `gemini-ui --ask` opens the main window instead.
