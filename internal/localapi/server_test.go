@@ -732,6 +732,7 @@ type fakeRemoteController struct {
 	annotateFn   func(convID string, acts []proto.RemoteToolActivity)
 	ensuredKeys  []string
 	guard        *computeruse.Guard
+	warm         []bool
 }
 
 func (f *fakeRemoteController) RemoteStatus() RemoteStatusSnapshot {
@@ -780,6 +781,8 @@ func (f *fakeRemoteController) RunFastComputerUse(_ context.Context, prompt stri
 }
 
 func (f *fakeRemoteController) SetLiveKey(context.Context, string) error { return nil }
+
+func (f *fakeRemoteController) WarmFastComputerUse(on bool) { f.warm = append(f.warm, on) }
 
 func (f *fakeRemoteController) UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error {
 	return f.guard.UpdateSettings(patch)
