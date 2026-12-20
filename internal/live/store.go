@@ -18,6 +18,7 @@ import (
 )
 
 // 100만 토큰당 달러. gemini-live-1 유료 요금이며 2026-12-19 에 확인했다.
+// 계획 모드의 gemini-4-live 도 같은 값이다(2026-12-21 확인).
 // https://aistudio.google.com/docs/pricing#gemini-live-1
 const (
 	usdTextIn   = 0.75

@@ -27,14 +27,14 @@ type liveConn struct {
 
 // connect는 연결하고 설정을 보낸 뒤 서버가 준비될 때까지 기다린다.
 // 설정만 보내는 동안은 요금이 들지 않는다. 토큰은 부탁과 대답이 오가는 차례마다 센다.
-func connect(ctx context.Context, url, key string) (*liveConn, error) {
+func connect(ctx context.Context, url, key string, plan bool) (*liveConn, error) {
 	ws, err := dial(ctx, url, key)
 	if err != nil {
 		return nil, explain(err)
 	}
 	c := &liveConn{ws: ws, events: make(chan event, 256), gone: make(chan struct{}), down: make(chan struct{})}
 	go c.readLoop()
-	if err := c.send(setupMessage()); err != nil {
+	if err := c.send(setupMessage(plan)); err != nil {
 		c.close()
 		return nil, err
 	}
@@ -108,6 +108,7 @@ func (c *liveConn) close() {
 // warmConn은 부탁이 오기 전에 미리 열고 있는 연결이다.
 type warmConn struct {
 	key, url string
+	plan     bool // 계획 모드는 모델과 설정이 달라 따로 연다
 	born     time.Time
 	expire   *time.Timer
 	ready    chan struct{}
@@ -116,22 +117,22 @@ type warmConn struct {
 }
 
 // Warm은 작은 창이 열렸을 때 연결과 설정을 미리 해 둔다. 부탁을 보낼 때 연결 시간(0.5~0.7초)이 빠진다.
-// 이미 열어 둔 것이 아직 새것이면 그대로 둔다.
-func (s *Store) Warm() { s.warmAt(endpoint) }
+// 이미 열어 둔 것이 아직 새것이면 그대로 둔다. plan이면 계획 모드 설정으로 연다.
+func (s *Store) Warm(plan bool) { s.warmAt(endpoint, plan) }
 
-func (s *Store) warmAt(url string) {
+func (s *Store) warmAt(url string, plan bool) {
 	s.mu.Lock()
 	key := s.key
 	if key == "" {
 		s.mu.Unlock()
 		return
 	}
-	if w := s.warm; w != nil && w.key == key && w.url == url && time.Since(w.born) < warmTTL/2 {
+	if w := s.warm; w != nil && w.key == key && w.url == url && w.plan == plan && time.Since(w.born) < warmTTL/2 {
 		s.mu.Unlock()
 		return
 	}
 	old := s.warm
-	w := &warmConn{key: key, url: url, born: time.Now(), ready: make(chan struct{})}
+	w := &warmConn{key: key, url: url, plan: plan, born: time.Now(), ready: make(chan struct{})}
 	w.expire = time.AfterFunc(warmTTL, func() { s.dropWarm(w) })
 	s.warm = w
 	s.mu.Unlock()
@@ -139,7 +140,7 @@ func (s *Store) warmAt(url string) {
 	go func() {
 		// 부탁이 이 연결을 넘겨받아 계속 쓰므로 끝나는 시간이 있는 ctx 를 쓰지 않는다.
 		// 연결과 설정에 걸리는 시간은 httpClient 와 setupWait 가 묶는다.
-		w.conn, w.err = connect(context.Background(), url, key)
+		w.conn, w.err = connect(context.Background(), url, key, plan)
 		close(w.ready)
 	}()
 }
@@ -166,7 +167,7 @@ func (s *Store) dropWarm(w *warmConn) {
 }
 
 // takeWarm은 미리 열어 둔 연결을 꺼낸다. 아직 여는 중이면 기다린다. 쓸 수 없으면 nil 이다.
-func (s *Store) takeWarm(ctx context.Context, url, key string) *liveConn {
+func (s *Store) takeWarm(ctx context.Context, url, key string, plan bool) *liveConn {
 	s.mu.Lock()
 	w := s.warm
 	s.warm = nil
@@ -175,7 +176,7 @@ func (s *Store) takeWarm(ctx context.Context, url, key string) *liveConn {
 		return nil
 	}
 	w.expire.Stop()
-	if w.key != key || w.url != url {
+	if w.key != key || w.url != url || w.plan != plan {
 		w.discard()
 		return nil
 	}
