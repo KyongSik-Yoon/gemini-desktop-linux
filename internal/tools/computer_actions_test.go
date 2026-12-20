@@ -3,9 +3,11 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/sam/gemini-remote-linux/internal/cua"
 	"github.com/sam/gemini-remote-linux/internal/scotty"
 )
 
@@ -36,7 +38,7 @@ func TestComputerActionsRunInOrderWithOneScreenshot(t *testing.T) {
 	}
 	run := func(actions ...any) (map[string]any, []scotty.BlobAttachment, error) {
 		ran, shots = nil, 0
-		out, att, _, err := runComputerActions(context.Background(), map[string]any{"actions": actions}, false, step, front)
+		out, att, _, err := runComputerActions(context.Background(), map[string]any{"actions": actions}, false, step, front, nil)
 		return out, att, err
 	}
 
@@ -78,6 +80,7 @@ func TestComputerActionsRunInOrderWithOneScreenshot(t *testing.T) {
 		"열고 굴리기": {open, act("type", "text", "a"), act("scroll", "direction", "down")},
 		"중첩":     {act(computerActionsTool)},
 		"좌표 없음":  {act("type", "text", "a"), act("click")},
+		"이름 안 됨": {act("click", "target", "Add")}, // 보통 모드는 이름을 모른다
 		"객체 아님":  {"click"},
 	} {
 		if _, _, err := run(actions...); err == nil || len(ran) != 0 {
@@ -111,5 +114,59 @@ func TestFastStepNeedsAScreenshotForCoordinates(t *testing.T) {
 	out, err := toDesktop(in, nil)
 	if err != nil || out["text"] != "hi" {
 		t.Fatalf("좌표가 없는 동작은 그대로여야 함: %v %v", out, err)
+	}
+}
+
+func TestComputerActionsClickByName(t *testing.T) {
+	var ran []string
+	step := func(_ context.Context, name string, args map[string]any, _ bool) (map[string]any, []scotty.BlobAttachment, string, error) {
+		if _, has := args["target"]; has {
+			t.Fatal("문지기에는 이름이 아니라 자리를 넘겨야 함")
+		}
+		ran = append(ran, fmt.Sprintf("%s(%v,%v)", name, args["x"], args["y"]))
+		return nil, nil, "", nil
+	}
+	front := func(_ context.Context, app string) error { ran = append(ran, "앞:"+app); return nil }
+	places := map[string][2]float64{"1": {10, 20}, "Add": {30, 40}}
+	find := func(_ context.Context, target string) (float64, float64, error) {
+		ran = append(ran, "찾기:"+target)
+		p, ok := places[target]
+		if !ok {
+			return 0, 0, &cua.TargetError{}
+		}
+		return p[0], p[1], nil
+	}
+	run := func(actions ...any) (map[string]any, error) {
+		ran = nil
+		out, _, _, err := runComputerActions(context.Background(), map[string]any{"actions": actions}, true, step, front, find)
+		return out, err
+	}
+
+	// 앱을 연 뒤에도 이름으로는 누를 수 있다. 자리는 앞의 동작을 다 한 뒤에 찾는다.
+	open := act("open_app", "AppName", "Calculator")
+	out, err := run(open, act("click", "target", "1"), act("type", "text", "2"), act("click", "target", "Add"))
+	want := "open_app(<nil>,<nil>),앞:Calculator,찾기:1,click(10,20),type(<nil>,<nil>),찾기:Add,click(30,40)"
+	if err != nil || out["completed"] != 4 || strings.Join(ran, ",") != want {
+		t.Fatalf("이름으로 차례대로 눌러야 함:\n%v\n%v", strings.Join(ran, ","), err)
+	}
+
+	// 못 찾으면 거기서 멈추고, 앞에 몇 개를 했는지 알린다.
+	_, err = run(act("click", "target", "1"), act("click", "target", "Equals"), act("click", "target", "Add"))
+	done, missed := missedTarget(err)
+	if !missed || done != 1 || !strings.Contains(err.Error(), `action 2 of 3 (click "Equals") stopped`) || len(ran) != 3 {
+		t.Fatalf("못 찾은 곳에서 멈춰야 함: ran=%v err=%v", ran, err)
+	}
+	if _, missed := missedTarget(errors.New("USER_CONSENT_DENIED")); missed {
+		t.Fatal("거절은 못 찾은 것이 아님")
+	}
+
+	for name, actions := range map[string][]any{
+		"열고 자리로": {open, act("click", "x", 1.0, "y", 2.0)},
+		"치기에 이름": {act("type", "text", "a", "target", "Box")},
+		"끌기에 이름": {act("drag_and_drop", "target", "Box")},
+	} {
+		if _, err := run(actions...); err == nil || len(ran) != 0 {
+			t.Fatalf("%s: 시작 전에 거절해야 함 ran=%v err=%v", name, ran, err)
+		}
 	}
 }

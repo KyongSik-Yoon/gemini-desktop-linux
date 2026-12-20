@@ -569,7 +569,7 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 		err         error
 	)
 	if actions, ok := computerActionsArgs(cleanName, call.Args); ok {
-		out, attachments, uiState, err = runComputerActions(ctx, actions, skipPostScreenshot, e.stepFor(call.SessionID), e.awaitFront)
+		out, attachments, uiState, err = runComputerActions(ctx, actions, skipPostScreenshot, e.stepFor(call.SessionID), e.awaitFront, nil)
 	} else if cleanName == "ui_control" || cua.IsGranularTool(cleanName) {
 		out, attachments, uiState, err = e.runComputerUse(ctx, call.SessionID, cleanName, call.Args, skipPostScreenshot)
 	} else {

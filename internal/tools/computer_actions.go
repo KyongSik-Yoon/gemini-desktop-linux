@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -26,7 +27,14 @@ var batchable = []string{
 const openAppAction = "open_app"
 
 // afterOpen은 앱을 연 뒤 화면을 보지 않고도 할 수 있는 동작이다. 어디를 눌러야 하는지는 사진을 봐야 안다.
+// 단, 이름(target)으로 누르는 동작은 누르기 직전에 자리를 찾으므로 따라올 수 있다.
 var afterOpen = []string{"type", "press_key", "hotkey", "wait"}
+
+// targetable은 x, y 대신 이름(target)으로 자리를 정할 수 있는 동작이다.
+var targetable = []string{"click", "double_click", "triple_click", "right_click", "middle_click", "move"}
+
+// findFunc는 이름으로 누를 곳을 찾아 데스크톱 0..999 좌표를 돌려준다. nil 이면 이름을 쓸 수 없다.
+type findFunc func(ctx context.Context, target string) (float64, float64, error)
 
 // computerServerEntry는 list_mcp 로 알리는 내장 서버다. 서버는 공식 목록에 없는 도구 선언을 모델에
 // 보여 주지 않아서, 우리 도구는 execute_mcp 로만 부를 수 있다(실서버 확인).
@@ -78,12 +86,14 @@ func DisplayToolName(name string, args map[string]any) string {
 }
 
 type computerAction struct {
-	name string
-	args map[string]any
+	name   string
+	target string // 이름으로 누를 때. 자리는 누르기 직전에 찾는다
+	args   map[string]any
 }
 
 // parseComputerActions는 하나라도 잘못된 동작이 있으면 아무것도 하기 전에 거절한다.
-func parseComputerActions(args map[string]any) ([]computerAction, error) {
+// named가 거짓이면 이름(target)으로 누르기를 받지 않는다.
+func parseComputerActions(args map[string]any, named bool) ([]computerAction, error) {
 	list, _ := args["actions"].([]any)
 	if len(list) == 0 || len(list) > maxComputerActions {
 		return nil, fmt.Errorf("computer_actions requires 1 to %d actions", maxComputerActions)
@@ -92,20 +102,45 @@ func parseComputerActions(args map[string]any) ([]computerAction, error) {
 	for i, raw := range list {
 		item, _ := raw.(map[string]any)
 		name := strings.TrimSpace(strArg(item, "action", "name"))
+		target := strings.TrimSpace(strArg(item, "target"))
+		check := item
+		if target != "" {
+			if !named {
+				return nil, fmt.Errorf("action %d: target is not available here; use x and y. Nothing was performed", i+1)
+			}
+			if !slices.Contains(targetable, name) {
+				return nil, fmt.Errorf("action %d: only %s can use target. Nothing was performed", i+1, strings.Join(targetable, ", "))
+			}
+			// 자리는 누르기 직전에 채우므로 지금은 모양만 본다.
+			check = maps.Clone(item)
+			check["x"], check["y"] = 0.0, 0.0
+		}
 		opened := len(actions) > 0 && actions[0].name == openAppAction
-		if opened && !slices.Contains(afterOpen, name) {
+		if opened && !slices.Contains(afterOpen, name) && target == "" {
+			if named && slices.Contains(targetable, name) {
+				return nil, fmt.Errorf("action %d: %s with x and y cannot follow open_app in the same call, because you have not seen the application yet. Use target with the element's name instead. Nothing was performed", i+1, name)
+			}
 			return nil, fmt.Errorf("action %d: %s cannot follow open_app in the same call, because you have not seen the application yet. Nothing was performed", i+1, name)
 		}
 		if !slices.Contains(batchable, name) && (i > 0 || name != openAppAction) {
 			return nil, fmt.Errorf("action %d: %q cannot be used in computer_actions. Nothing was performed", i+1, name)
 		}
-		if _, err := cua.BuildGranularActionScript(name, item); err != nil {
+		if _, err := cua.BuildGranularActionScript(name, check); err != nil {
 			return nil, fmt.Errorf("action %d: %w. Nothing was performed", i+1, err)
 		}
-		actions = append(actions, computerAction{name: name, args: item})
+		actions = append(actions, computerAction{name: name, target: target, args: item})
 	}
 	return actions, nil
 }
+
+// batchStop은 묶음이 중간에 멈췄다는 뜻이다. 앞의 done 개는 이미 했다.
+type batchStop struct {
+	done int
+	err  error
+}
+
+func (e *batchStop) Error() string { return e.err.Error() }
+func (e *batchStop) Unwrap() error { return e.err }
 
 type stepFunc func(ctx context.Context, name string, args map[string]any, skipPostScreenshot bool) (map[string]any, []scotty.BlobAttachment, string, error)
 
@@ -113,8 +148,9 @@ type stepFunc func(ctx context.Context, name string, args map[string]any, skipPo
 type frontFunc func(ctx context.Context, appName string) error
 
 // runComputerActions는 동작마다 step(문지기 확인 포함)을 거치고, 사진은 마지막에 한 번만 찍는다.
-func runComputerActions(ctx context.Context, args map[string]any, skipPostScreenshot bool, step stepFunc, front frontFunc) (map[string]any, []scotty.BlobAttachment, string, error) {
-	actions, err := parseComputerActions(args)
+// find가 있으면 이름(target)으로 누를 수 있다. 자리는 앞의 동작을 다 한 뒤, 누르기 직전에 찾는다.
+func runComputerActions(ctx context.Context, args map[string]any, skipPostScreenshot bool, step stepFunc, front frontFunc, find findFunc) (map[string]any, []scotty.BlobAttachment, string, error) {
+	actions, err := parseComputerActions(args, find != nil)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -124,6 +160,15 @@ func runComputerActions(ctx context.Context, args map[string]any, skipPostScreen
 	)
 	for i, a := range actions {
 		last := i == len(actions)-1
+		if a.target != "" {
+			x, y, err := find(ctx, a.target)
+			if err != nil {
+				return nil, nil, "", &batchStop{done: i, err: fmt.Errorf("action %d of %d (%s %q) stopped: %w. Actions before it were performed; later ones were not", i+1, len(actions), a.name, a.target, err)}
+			}
+			a.args = maps.Clone(a.args)
+			delete(a.args, "target")
+			a.args["x"], a.args["y"] = x, y
+		}
 		if _, attachments, uiState, err = step(ctx, a.name, a.args, skipPostScreenshot || !last); err != nil {
 			return nil, nil, "", fmt.Errorf("action %d of %d (%s) stopped: %w. Actions before it were performed; later ones were not", i+1, len(actions), a.name, err)
 		}
