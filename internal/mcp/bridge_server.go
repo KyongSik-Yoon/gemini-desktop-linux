@@ -25,7 +25,7 @@ import (
 const (
 	bridgeDefaultProtocolVersion = "2024-11-05"
 	bridgeServerName             = "gemini-remote"
-	bridgeServerVersion          = "1.3.0"
+	bridgeServerVersion          = "1.4.0"
 
 	// 첫 gemini_remote_run은 20~25초 내 일반 작업을 단일 턴으로 끝내고(장기 작업은 20~25초 사이 첫 브리핑),
 	// 후속 gemini_remote_wait는 변화가 있을 때 45초, 변화가 없을 때 최대 75초까지 대기해
@@ -1139,6 +1139,11 @@ func (s *BridgeServer) toolDefinitions() []bridgeToolDef {
 						"type":        "string",
 						"description": "Absolute path of the caller's current project/workspace. Pass it so the remote agent runs commands and resolves files there. Must be inside a connected folder. Defaults to the bridge process cwd when that is inside a connected folder.",
 					},
+					"computer_use": map[string]any{
+						"type":        "string",
+						"enum":        []string{computerUseAuto, computerUseFast, computerUseNormal},
+						"description": "Set this to let Gemini see this computer's screen and use the mouse and keyboard for the prompt. auto follows the user's own setting. fast (about 10-40s, needs the user's API key and costs them a little) handles one self-contained request and cannot be combined with conversation_id, file_paths, model or thinking_level. normal goes through a Gemini chat. The user is asked before an app is used, unless they allowed it; only one task can use the screen at a time.",
+					},
 				},
 				"required": []string{"prompt"},
 			},
@@ -1265,6 +1270,7 @@ type bridgeRunArgs struct {
 	FilePaths      []string `json:"file_paths,omitempty"`
 	WaitSeconds    *int     `json:"wait_seconds,omitempty"`
 	WorkingDir     string   `json:"working_directory,omitempty"`
+	ComputerUse    string   `json:"computer_use,omitempty"`
 }
 
 type bridgeWaitArgs struct {
@@ -1678,7 +1684,7 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 			turnDone  atomic.Bool
 			sseAlive  atomic.Bool
 		)
-		if agentTask && s.subscribeHints == nil && strings.TrimSpace(s.daemonSocketPath) != "" {
+		if (agentTask || queryParams.FastComputerUse) && s.subscribeHints == nil && strings.TrimSpace(s.daemonSocketPath) != "" {
 			hints := make(chan struct{}, 1)
 			liveHints = hints
 			// 데몬 소켓 지연/장애가 StreamQuery 시작을 블로킹하지 않도록 비동기로 SSE 구독을 연결한다.
@@ -1697,6 +1703,9 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 					job.mu.Lock()
 					wantConv := job.conversationID
 					matchConv := wantConv != "" && ev.SessionID == wantConv
+					if queryParams.FastComputerUse { // 대화 번호가 없다. 화면은 한 번에 한 작업만 쓴다
+						matchConv = strings.HasPrefix(ev.SessionID, fastSessionPrefix)
+					}
 					isHint := ev.ToolName == "conversations_updated" && (ev.SessionID == "" || matchConv)
 					isTurnDone := matchConv && (ev.Phase == "turn_completed" || ev.Phase == "session_ended")
 					if matchConv {
@@ -1724,7 +1733,11 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 		}
 
 		proactiveRequested := queryParams.ConversationID != ""
-		final, err := s.backend.StreamQuery(jobCtx, queryParams, func(ch proto.ChatStreamChunk) error {
+		stream := s.backend.StreamQuery
+		if queryParams.FastComputerUse {
+			stream = s.streamFastComputerUse
+		}
+		final, err := stream(jobCtx, queryParams, func(ch proto.ChatStreamChunk) error {
 			if queryParams.TargetIsLocalSession && !proactiveRequested {
 				if cid := strings.TrimSpace(ch.ConversationID); cid != "" {
 					proactiveRequested = true
@@ -2494,6 +2507,20 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 	cfg, err := s.loadConfig()
 	if err != nil {
 		return bridgeErrorResult(fmt.Errorf("설정 로드 실패: %w", err))
+	}
+	if mode := strings.ToLower(strings.TrimSpace(args.ComputerUse)); mode != "" {
+		fast, err := s.pickComputerUse(ctx, mode, args)
+		if err != nil {
+			return bridgeErrorResult(err)
+		}
+		args.Prompt = withComputerUseMention(args.Prompt)
+		if fast {
+			job := s.startJob(proto.ChatQueryParams{Text: args.Prompt, FastComputerUse: true}, false, cfg.DeviceName, clientConvID)
+			return s.waitForJob(ctx, job, s.resolveRunWaitPolicy(args.WaitSeconds), progressToken, notify)
+		}
+		// 화면은 이 PC의 것이므로 기본 기기가 다른 PC로 되어 있어도 여기로 보낸다.
+		here := true
+		args.AgentTask, args.DeviceID = &here, cfg.DeviceID
 	}
 	bridge := cfg.GetMCPBridge()
 
