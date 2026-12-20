@@ -13,9 +13,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 ### Features
 
 - **Quick Settings in the Box**: Hover over the box and a button appears that opens fast mode, asking before each app, the model and thinking level for normal mode, and the shortcut itself.
-- **Shortcut Setup**: On Hyprland the app sets the shortcut for you, tells you if another feature already uses it, and keeps it in its own file next to your configuration. On other desktops it shows the command to bind.
+- **Shortcut Setup**: On Hyprland the app sets the shortcut for you, tells you if another feature already uses it, and keeps it in its own file next to your configuration. A matching stop shortcut uses the same keys with `Esc`, and replaces another feature's shortcut only if you switch it on. On other desktops the app shows the command to bind.
 - **Computer Use for Other AI Tools**: The `gemini_remote_run` MCP tool has a new `computer_use` option (`auto`, `fast`, or `normal`), so tools like Claude Code can hand over screen tasks and use fast mode when you have turned it on.
-- **New Launch Options**: `gemini-ui --ask`, `--ask-settings`, and `--settings`.
+- **New Launch Options**: `gemini-ui --ask`, `--ask-settings`, `--ask-stop`, and `--settings`.
 
 ### Fixes & Polish
 

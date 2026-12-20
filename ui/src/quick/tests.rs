@@ -186,6 +186,38 @@ fn 일하는_중에_부르면_멈춘다() {
 }
 
 #[test]
+fn 멈추기_단축키는_멈추기만_한다() {
+    let mut quick = summoned(ready());
+    ask(&mut quick, "계산기");
+    let _ = quick.update(Msg::Call(Ask::Stop));
+    assert!(quick.run.is_none() && shape(&quick).is_none());
+    let _ = quick.update(Msg::Call(Ask::Stop));
+    assert_eq!(shape(&quick), None, "쉴 때 눌러도 창이 뜨면 안 됨");
+    let _ = quick.update(Msg::Call(Ask::Toggle));
+    let _ = quick.update(Msg::Call(Ask::Stop));
+    assert_eq!(shape(&quick), None, "떠 있던 입력칸도 거둔다");
+}
+
+#[test]
+fn 남이_쓰는_멈추기_단축키는_켜야만_바꾼다() {
+    let mut quick = summoned(ready());
+    let _ = quick.update(Msg::Open(Some(Page::Shortcut)));
+    quick.keys.settable = true;
+    let open = Combo::default();
+    assert_eq!(quick.new_keys(), Some((open.clone(), open.stop())), "비어 있으면 함께 건다");
+    quick.keys = Keys::sample("Other");
+    assert_eq!(quick.new_keys(), Some((open.clone(), None)));
+    let _ = quick.update(Msg::StopKey(true));
+    assert_eq!(quick.new_keys(), Some((open.clone(), open.stop())));
+
+    // 부르는 단축키가 그대로여도 멈추기만 켜서 저장할 수 있다.
+    quick.keys.ours = Some(open.clone());
+    assert!(quick.new_keys().is_some());
+    quick.keys.stop = open.stop();
+    assert_eq!(quick.new_keys(), None);
+}
+
+#[test]
 fn 위험한_설정만_한_번_더_묻는다() {
     let mut quick = summoned(json!({"enabled": true, "live": {"has_key": true, "runs": 0}}));
     let _ = quick.update(Msg::Open(Some(Page::Main)));

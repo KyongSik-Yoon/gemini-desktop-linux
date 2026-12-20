@@ -49,6 +49,8 @@ pub(crate) enum Ask {
     Toggle,
     /// 설정을 연 채로 부른다.
     Settings,
+    /// 멈추기 단축키. 하던 일을 멈추고 창을 거둔다. 아무것도 띄우지 않는다.
+    Stop,
     /// 데몬이 부른다. 물음과 진행 상황만 보여 준다.
     Watch,
 }
@@ -103,6 +105,7 @@ pub(crate) enum Msg {
     Model(String),
     Level(i32),
     Modifier(u32),
+    StopKey(bool),
     Keys(Keys),
     SaveKeys,
     KeysSaved(Result<Keys, String>),
@@ -181,6 +184,8 @@ struct Quick {
 
     keys: Keys,
     draft: Combo,
+    /// 멈추기 단축키도 걸지 사용자가 고른 것. 안 골랐으면 `stop_key`가 정한다.
+    stop_choice: Option<bool>,
 }
 
 fn later(after: Duration, message: Msg) -> Task<Msg> {
@@ -216,6 +221,7 @@ impl Quick {
             talk: Talk::default(),
             keys: Keys::default(),
             draft: Combo::default(),
+            stop_choice: None,
         };
         let first = if ask == Ask::Watch {
             Task::batch([load_prefs(), later(LINGER, Msg::Quit(0))])
@@ -371,6 +377,7 @@ impl Quick {
         match page {
             Some(Page::Main | Page::Shortcut) => {
                 self.draft = self.keys.ours.clone().unwrap_or_default();
+                self.stop_choice = None;
                 Task::batch([Task::perform(hotkey::read(), Msg::Keys), focus()])
             }
             Some(Page::Model) => Task::none(),
@@ -414,6 +421,21 @@ impl Quick {
             return load_models(Some(request));
         }
         self.start(request)
+    }
+
+    /// 멈추기 단축키와, 그것을 걸지. 남이 쓰는 것은 사용자가 켜야만 바꾼다.
+    fn stop_key(&self) -> Option<(Combo, bool)> {
+        let combo = self.draft.stop()?;
+        let free = self.keys.taken_by(&combo).is_none();
+        let on = self.stop_choice.unwrap_or(free && (self.keys.stop.is_some() || self.keys.ours.is_none()));
+        Some((combo, on))
+    }
+
+    /// 새로 저장할 단축키들. 바뀐 것이 없거나 쓸 수 없으면 없다.
+    fn new_keys(&self) -> Option<(Combo, Option<Combo>)> {
+        let stop = self.stop_key().and_then(|(combo, on)| on.then_some(combo));
+        let same = self.keys.ours.as_ref() == Some(&self.draft) && self.keys.stop == stop;
+        (self.draft.usable() && !same).then(|| (self.draft.clone(), stop))
     }
 
     /// 보통 모드에서 쓸 모델. 따로 고르지 않았으면 앱에서 고른 것이다.
@@ -591,8 +613,10 @@ impl Quick {
     fn react(&mut self, message: Msg) -> Task<Msg> {
         match message {
             Msg::Call(ask) => {
-                if ask == Ask::Watch {
-                    return Task::none();
+                match ask {
+                    Ask::Watch => return Task::none(),
+                    Ask::Stop => return if self.working() { self.stop() } else { self.dismiss() },
+                    Ask::Toggle | Ask::Settings => {}
                 }
                 self.resident = true;
                 if self.working() {
@@ -750,6 +774,11 @@ impl Quick {
                 self.draft.mods ^= bit;
                 Task::none()
             }
+            Msg::StopKey(on) => {
+                self.trouble = None;
+                self.stop_choice = Some(on);
+                Task::none()
+            }
             Msg::Keys(keys) => {
                 if let Some(ours) = &keys.ours {
                     self.draft.clone_from(ours);
@@ -758,13 +787,10 @@ impl Quick {
                 Task::none()
             }
             Msg::SaveKeys => {
-                if !self.draft.usable() || self.keys.ours.as_ref() == Some(&self.draft) {
-                    return Task::none();
-                }
-                let Some((exe, _)) = exe() else {
+                let (Some((open, stop)), Some((exe, _))) = (self.new_keys(), exe()) else {
                     return Task::none();
                 };
-                Task::perform(hotkey::save(self.draft.clone(), exe), Msg::KeysSaved)
+                Task::perform(hotkey::save(open, stop, exe), Msg::KeysSaved)
             }
             Msg::KeysSaved(Ok(keys)) => {
                 self.keys = keys;
@@ -881,6 +907,7 @@ fn tell(socket: &Path, word: &str) -> bool {
 
 const TOGGLE: &str = "toggle";
 const SETTINGS: &str = "settings";
+const STOP: &str = "stop";
 
 /// 단축키가 보낸 한마디를 듣는다. 이 길로는 부르고 멈추는 것만 되고, 아무것도 허락할 수 없다.
 fn listen() -> impl Stream<Item = Msg> {
@@ -898,6 +925,7 @@ fn listen() -> impl Stream<Item = Msg> {
                 let ask = match word.as_str() {
                     TOGGLE => Ask::Toggle,
                     SETTINGS => Ask::Settings,
+                    STOP => Ask::Stop,
                     _ => continue,
                 };
                 if tx.send(ask).is_err() {
@@ -917,8 +945,27 @@ fn supported() -> bool {
     !var("WAYLAND_DISPLAY").is_empty() && !var("XDG_CURRENT_DESKTOP").to_uppercase().contains("GNOME")
 }
 
+/// 하던 일을 멈춘다. 작은 창이 떠 있지 않거나 대답이 없어도 되도록 데몬에 바로 말한다.
+fn stop_now() {
+    let running = runtime_file("gemini-quick.lock")
+        .and_then(|lock| File::open(lock).ok())
+        .is_some_and(|lock| lock.try_lock().is_err());
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        let stop = async { tokio::time::timeout(Duration::from_secs(3), ipc::control_computer_use("stop")).await };
+        let _ = rt.block_on(stop); // 하던 일이 없으면 멈출 것도 없다
+    }
+    // 작은 창은 기다리던 답을 버리고 들어간다.
+    if let Some(socket) = runtime_file("gemini-quick.sock").filter(|_| running) {
+        tell(&socket, STOP);
+    }
+}
+
 /// 작은 창을 띄우거나 이미 있는 것을 부른다. 띄울 수 없는 데스크톱이면 `false`.
 pub(crate) fn launch(ask: Ask) -> bool {
+    if ask == Ask::Stop {
+        stop_now();
+        return true;
+    }
     if !supported() {
         return false;
     }
@@ -931,7 +978,7 @@ pub(crate) fn launch(ask: Ask) -> bool {
     // 자물쇠는 이 프로그램이 끝날 때 저절로 풀린다.
     if lock.try_lock().is_err() {
         return match ask {
-            Ask::Watch => true,
+            Ask::Watch | Ask::Stop => true,
             Ask::Toggle => tell(&socket, TOGGLE),
             Ask::Settings => tell(&socket, SETTINGS),
         };
