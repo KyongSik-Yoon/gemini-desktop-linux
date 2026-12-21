@@ -67,9 +67,12 @@ type State struct {
 	// FastMode는 이 앱에서 시킨 작업을 실시간 API로 처리할지다.
 	FastMode bool     `json:"fast_mode"`
 	Live     LiveInfo `json:"live"`
-	// FastPlan은 계획 모드(실험)다. A11y는 그때 PC 접근성 스위치 상태다(on, off, unavailable).
-	FastPlan bool   `json:"fast_plan"`
-	A11y     string `json:"a11y,omitempty"`
+	// FastPlan은 계획 모드(실험)다.
+	FastPlan bool `json:"fast_plan"`
+	// PlanUnready는 계획 모드를 켰지만 이 PC에 이름을 읽을 도우미가 없어 보통 빠른 모드로 한다는 뜻이다.
+	PlanUnready bool `json:"plan_unready,omitempty"`
+	// A11yOn은 누군가 PC의 접근성 스위치를 켜 두었다는 뜻이다. 크롬이 느려질 수 있어 화면에 알린다.
+	A11yOn bool `json:"a11y_on,omitempty"`
 }
 
 // LiveInfo는 빠른 모드의 준비 상태와 이번 달 사용량이다. 금액은 공개 요금으로 어림한 값이다.
@@ -193,14 +196,11 @@ func (g *Guard) State() State {
 		return State{AllowedApps: []App{}, BlockedApps: []App{}, Eligibility: EligibilityUnknown}
 	}
 	set := g.cfg.GetComputerUse()
-	var a11y string
-	if set.FastPlan {
-		a11y = g.a11yLabel() // 스위치를 묻는 동안 문지기를 잡고 있지 않는다
-	}
+	a11yOn := set.Enabled && g.a11yOn() // 스위치를 묻는 동안 문지기를 잡고 있지 않는다
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	st := State{
-		A11y:    a11y,
+		A11yOn: a11yOn, PlanUnready: set.FastPlan && !cua.NamesReady(),
 		Enabled: set.Enabled, AllowAllApps: set.AllowAllApps,
 		AllowedApps: append([]App{}, set.AllowedApps...), BlockedApps: append([]App{}, set.BlockedApps...),
 		Eligibility: g.eligibility, Active: g.session != "", SessionID: g.session,
@@ -337,7 +337,8 @@ func (g *Guard) UpdateSettings(p SettingsPatch) error {
 			g.answer = AllowOnce
 		}
 	})
-	return g.syncA11y()
+	g.releaseA11y()
+	return nil
 }
 
 // endLocked는 조작을 끝낸다. 실행 중인 동작과 기다리던 허락도 함께 정리한다.

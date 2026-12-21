@@ -393,7 +393,7 @@ fn shoot_computer_use(mode: ThemeMode, tag: &str) {
         }
         shoot_element(&app, app.view_computer_use_settings(), &format!("cu-fast-{name}-{tag}"));
     }
-    let plan = cu_app(mode, json!({"enabled": true, "eligibility": "yes", "fast_mode": true, "fast_plan": true, "a11y": "off",
+    let plan = cu_app(mode, json!({"enabled": true, "eligibility": "yes", "fast_mode": true, "fast_plan": true, "a11y_on": true,
         "live": {"has_key": true, "runs": 21, "usd": 0.424}}));
     shoot_element(&plan, plan.view_computer_use_settings(), &format!("cu-plan-{tag}"));
     app.settings_modal_open = false;

@@ -93,12 +93,17 @@ if [[ -n "$go04_hits" ]]; then
   report_violation "GO-04" "직전 문맥(6줄 이내)에 GEMINI_DEBUG_WIRE 가드가 없는 hex=%x 와이어 로그가 있습니다." "${go04_hits%$'\n'}"
 fi
 
+# [GO-05] PC 전체의 접근성 스위치를 켜는 코드 금지 (크롬이 느려지고 사용자가 알아채기 어렵다)
+if hits="$(rg -n 'toolkit-accessibility|force-renderer-accessibility|GNOME_ACCESSIBILITY|ScreenReaderEnabled|"IsEnabled", *"b", *("true"|[^" ])' internal/ cmd/ ui/src/ --glob '!*_test.go' 2>/dev/null || true)" && [[ -n "$hits" ]]; then
+  report_violation "GO-05" "PC의 접근성 스위치를 켜지 마세요 — 크롬 같은 앱이 느려집니다. 끄기(TurnOff)만 허용합니다." "$hits"
+fi
+
 if [[ "$violations" -gt 0 ]]; then
   echo "성능 가드 위반 ${violations}건이 감지되었습니다." >&2
   exit 1
 fi
 
-echo "[OK] 정적 성능 회귀 가드 10개 항목 통과"
+echo "[OK] 정적 성능 회귀 가드 11개 항목 통과"
 
 if [[ "$RUN_FULL" -eq 1 ]]; then
   echo "[1/4] go vet ./..."
