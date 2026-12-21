@@ -184,6 +184,9 @@ func (f *Finder) Find(ctx context.Context, target string) (float64, float64, err
 	}
 }
 
+// errNoWindows는 창 목록을 읽지 못했다는 뜻이다. 까닭(ErrNoWindowList 등)을 함께 담는다.
+var errNoWindows = errors.New("window list unreadable")
+
 // missError는 아직 못 찾았다는 뜻이다. 다시 찾아볼 만하다.
 type missError struct{ msg string }
 
@@ -193,7 +196,7 @@ func (e *missError) Error() string { return e.msg }
 func (f *Finder) frontItems(ctx context.Context) (*Screen, *Window, []nameItem, error) {
 	scr, err := f.screen(ctx)
 	if err != nil {
-		return nil, nil, nil, &TargetError{msg: "the window list cannot be read, so target does not work here. Use x and y from the picture instead"}
+		return nil, nil, nil, fmt.Errorf("%w: %w", errNoWindows, err)
 	}
 	var win *Window
 	for i := range scr.Windows {
@@ -239,6 +242,9 @@ func (f *Finder) findOnce(ctx context.Context, target string) (float64, float64,
 	if errors.As(err, &miss) {
 		return 0, 0, &missError{msg: fmt.Sprintf("%s, so %q was not found", strings.TrimSuffix(miss.msg, ". Use x and y from the picture instead"), target)}
 	}
+	if errors.Is(err, errNoWindows) {
+		return 0, 0, &TargetError{msg: "the window list cannot be read, so target does not work here. Use x and y from the picture instead"}
+	}
 	if err != nil {
 		return 0, 0, err
 	}
@@ -252,7 +258,7 @@ func (f *Finder) findOnce(ctx context.Context, target string) (float64, float64,
 	}
 	it := hits[0]
 	px, py := win.X+it.X+it.W/2, win.Y+it.Y+it.H/2
-	if px < win.X || py < win.Y || px >= win.X+win.W || py >= win.Y+win.H {
+	if !win.contains(px, py) {
 		return 0, 0, &missError{msg: fmt.Sprintf("%q is outside the visible part of the %s window. Scroll to it or use x and y from the picture", target, win.Class)}
 	}
 	nx, ny := scr.normOf(px, py)
@@ -322,19 +328,17 @@ func matchName(items []nameItem, target string) []nameItem {
 func dropOverlaps(items []nameItem) []nameItem {
 	var out []nameItem
 	for _, it := range items {
-		cx, cy := it.X+it.W/2, it.Y+it.H/2
-		inside := false
-		for _, o := range out {
-			if cx >= o.X && cx < o.X+o.W && cy >= o.Y && cy < o.Y+o.H {
-				inside = true
-				break
-			}
-		}
-		if !inside {
+		if !slices.ContainsFunc(out, it.middleIn) {
 			out = append(out, it)
 		}
 	}
 	return out
+}
+
+// middleIn은 가운데가 o 안에 들어가는지다.
+func (it nameItem) middleIn(o nameItem) bool {
+	cx, cy := it.X+it.W/2, it.Y+it.H/2
+	return cx >= o.X && cx < o.X+o.W && cy >= o.Y && cy < o.Y+o.H
 }
 
 // symbolNames는 단추 글자와 접근성 이름이 다른 경우다(계산기는 "+"를 "Add"로 알린다).

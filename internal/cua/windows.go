@@ -256,11 +256,15 @@ func (s *Screen) FocusedClass() string {
 // ClassAt은 화면 좌표에 보이는 맨 위 창의 클래스다. 빈 바탕이면 빈 문자열이다.
 func (s *Screen) ClassAt(x, y int) string {
 	for _, w := range s.Windows {
-		if x >= w.X && x < w.X+w.W && y >= w.Y && y < w.Y+w.H {
+		if w.contains(x, y) {
 			return w.Class
 		}
 	}
 	return ""
+}
+
+func (w *Window) contains(x, y int) bool {
+	return x >= w.X && x < w.X+w.W && y >= w.Y && y < w.Y+w.H
 }
 
 // ClassAtNorm은 도구가 쓰는 0..999 좌표를 norm_to_abs(파이썬)와 같은 식으로 바꿔 창을 찾는다.

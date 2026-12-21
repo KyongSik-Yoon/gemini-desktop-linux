@@ -394,8 +394,8 @@ func TestSecretWindowHidesScreen(t *testing.T) {
 	if g.ViewAllowed(context.Background()) {
 		t.Fatal("동작 뒤 화면도 보내면 안 됨")
 	}
-	in := "Windows:\n  - [NotesApp] \"a\"\n  - [org.keepassxc.KeePassXC] \"bank\""
-	if out := g.RedactUIState(in); strings.Contains(out, "bank") || !strings.Contains(out, "NotesApp") {
+	in := "Windows:\n  - [NotesApp] \"a\"\n  - [org.keepassxc.KeePassXC] \"bank\"\nAccessibilityTree:\n  - \"[org.keepassxc.KeePassXC]\" button x=1 y=2"
+	if out := g.RedactUIState(in); strings.Contains(out, "bank") || !strings.Contains(out, "NotesApp") || !strings.Contains(out, "button x=1") {
 		t.Fatalf("가려야 할 창 제목이 남음: %q", out)
 	}
 }

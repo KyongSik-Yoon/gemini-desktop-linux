@@ -1778,6 +1778,9 @@ func (e *Executor) runComputerUse(ctx context.Context, sessionID, name string, a
 	return out, attachments, uiState, err
 }
 
+// errViewHidden은 화면을 읽는 사이에 보내면 안 되는 앱이 나타났다는 뜻이다.
+var errViewHidden = fmt.Errorf("SECURITY_BLOCKED: the screen cannot be read now because a hidden application is visible or the screen is locked. Ask the user and try again")
+
 // hideBlockedView는 보내면 안 되는 앱이 보이면 동작 뒤의 화면을 지운다.
 func (e *Executor) hideBlockedView(ctx context.Context, res *cua.ExecutionResult) {
 	if !e.computerUse.ViewAllowed(ctx) {
@@ -1821,11 +1824,18 @@ func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[st
 		return map[string]any{"success": true, "length": len(text)}, nil, "", nil
 
 	case "read_screen":
-		uiState := e.computerUse.RedactUIState(cua.CollectUIState(ctx))
+		uiState := cua.CollectUIState(ctx)
+		if !e.computerUse.ViewAllowed(ctx) {
+			return nil, nil, "", errViewHidden
+		}
+		uiState = e.computerUse.RedactUIState(uiState)
 		return map[string]any{"ui_state": uiState}, nil, uiState, nil
 
 	case "read_som":
 		elems, uiState := cua.CollectSOMElements(ctx)
+		if !e.computerUse.ViewAllowed(ctx) {
+			return nil, nil, "", errViewHidden
+		}
 		return map[string]any{
 			"elements": elems,
 			"count":    len(elems),
@@ -1844,8 +1854,18 @@ func (e *Executor) toolGranularCUA(ctx context.Context, name string, args map[st
 		if err != nil {
 			return nil, nil, "", err
 		}
+		// 이름 읽기는 사진을 올리는 동안 함께 한다.
+		var (
+			uiState string
+			reading sync.WaitGroup
+		)
+		reading.Go(func() { uiState = cua.CollectUIState(ctx) })
 		attachments := e.uploadCUAScreenshot(ctx, imgBytes, mimeType)
-		uiState := e.computerUse.RedactUIState(cua.CollectUIState(ctx))
+		reading.Wait()
+		if !e.computerUse.ViewAllowed(ctx) {
+			uiState = ""
+		}
+		uiState = e.computerUse.RedactUIState(uiState)
 		out := map[string]any{
 			"success":   true,
 			"mime_type": mimeType,
