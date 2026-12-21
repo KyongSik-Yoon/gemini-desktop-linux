@@ -21,17 +21,17 @@ import (
 )
 
 const (
-	PathGetUserStatus         = "/assistant.mobile.robin.RobinService/GetUserStatus"
+	PathGetUserStatus            = "/assistant.mobile.robin.RobinService/GetUserStatus"
 	PathGetTermsOfServiceVersion = "/assistant.mobile.robin.RobinService/GetTermsOfServiceVersion"
 	PathAcceptTermsOfService     = "/assistant.mobile.robin.RobinService/AcceptTermsOfService"
-	PathListConversations     = "/assistant.mobile.robin.RobinService/ListConversations"
-	PathListConversationTurns = "/assistant.mobile.robin.RobinService/ListConversationTurns"
-	PathListBots              = "/assistant.mobile.robin.RobinService/ListBots"
-	PathSearchConversations   = "/assistant.mobile.robin.RobinService/SearchConversationHistory"
-	PathProcessQuery          = "/assistant.mobile.robin.RobinService/ProcessQuery"
-	PathAbortGeneration       = "/assistant.mobile.robin.RobinService/AbortGeneration"
-	PathDeleteConversation    = "/assistant.mobile.robin.RobinService/DeleteConversation"
-	PathUpdateConversation    = "/assistant.mobile.robin.RobinService/UpdateConversation"
+	PathListConversations        = "/assistant.mobile.robin.RobinService/ListConversations"
+	PathListConversationTurns    = "/assistant.mobile.robin.RobinService/ListConversationTurns"
+	PathListBots                 = "/assistant.mobile.robin.RobinService/ListBots"
+	PathSearchConversations      = "/assistant.mobile.robin.RobinService/SearchConversationHistory"
+	PathProcessQuery             = "/assistant.mobile.robin.RobinService/ProcessQuery"
+	PathAbortGeneration          = "/assistant.mobile.robin.RobinService/AbortGeneration"
+	PathDeleteConversation       = "/assistant.mobile.robin.RobinService/DeleteConversation"
+	PathUpdateConversation       = "/assistant.mobile.robin.RobinService/UpdateConversation"
 
 	RobinStatusCodeTosRequired int32 = 1040
 )
