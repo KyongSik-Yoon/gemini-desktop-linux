@@ -45,6 +45,17 @@ func findNum(args map[string]any, keys []string) (string, float64, bool) {
 	return "", 0, false
 }
 
+// FrontNames는 앞 창에서 이름으로 누를 수 있는 것들이다. 이 작업이 허락받은 앱일 때만 읽는다(계획 모드).
+func (e *Executor) FrontNames(ctx context.Context, sessionID string) []string {
+	class, ok := e.computerUse.FrontApp(ctx, sessionID)
+	if !ok {
+		return nil
+	}
+	f := cua.NewFinder()
+	defer f.Close()
+	return f.Names(ctx, class)
+}
+
 // missedTarget은 묶음이 이름을 못 찾아 멈췄는지와, 그 앞에 한 동작 수다.
 func missedTarget(err error) (int, bool) {
 	var stop *batchStop

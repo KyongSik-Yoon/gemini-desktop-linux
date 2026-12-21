@@ -189,10 +189,11 @@ type missError struct{ msg string }
 
 func (e *missError) Error() string { return e.msg }
 
-func (f *Finder) findOnce(ctx context.Context, target string) (float64, float64, error) {
+// frontItems는 앞 창과, 그 창에서 이름이 있고 보이는 것들이다.
+func (f *Finder) frontItems(ctx context.Context) (*Screen, *Window, []nameItem, error) {
 	scr, err := f.screen(ctx)
 	if err != nil {
-		return 0, 0, &TargetError{msg: "the window list cannot be read, so target does not work here. Use x and y from the picture instead"}
+		return nil, nil, nil, &TargetError{msg: "the window list cannot be read, so target does not work here. Use x and y from the picture instead"}
 	}
 	var win *Window
 	for i := range scr.Windows {
@@ -202,21 +203,44 @@ func (f *Finder) findOnce(ctx context.Context, target string) (float64, float64,
 		}
 	}
 	if win == nil {
-		return 0, 0, &missError{msg: fmt.Sprintf("no window is in front, so %q was not found", target)}
+		return nil, nil, nil, &missError{msg: "no window is in front"}
 	}
 	tree, err := f.read(ctx, win.PID)
 	if err != nil {
-		return 0, 0, err
+		return nil, nil, nil, err
 	}
 	frame, ok := pickFrame(tree.Frames, win)
 	if !ok {
-		return 0, 0, &missError{msg: fmt.Sprintf("the names of the %s window cannot be read, so %q was not found. Use x and y from the picture instead", win.Class, target)}
+		return nil, nil, nil, &missError{msg: fmt.Sprintf("the names of the %s window cannot be read. Use x and y from the picture instead", win.Class)}
 	}
 	var mine []nameItem
 	for _, it := range tree.Items {
 		if it.Frame == frame {
 			mine = append(mine, it)
 		}
+	}
+	return scr, win, mine, nil
+}
+
+// Names는 앞 창에서 지금 이름으로 누를 수 있는 것들의 이름이다. 아이콘 단추처럼 사진에 글자가 없는 것도
+// 모델이 이름으로 누를 수 있게 사진과 함께 알려 준다. 읽을 수 없으면 비어 있다.
+// class가 있으면 앞 창이 그 앱일 때만 읽는다(문지기가 허락한 앱).
+func (f *Finder) Names(ctx context.Context, class string) []string {
+	_, win, items, err := f.frontItems(ctx)
+	if err != nil || (class != "" && win.Class != class) {
+		return nil
+	}
+	return pressableNames(items)
+}
+
+func (f *Finder) findOnce(ctx context.Context, target string) (float64, float64, error) {
+	scr, win, mine, err := f.frontItems(ctx)
+	var miss *missError
+	if errors.As(err, &miss) {
+		return 0, 0, &missError{msg: fmt.Sprintf("%s, so %q was not found", strings.TrimSuffix(miss.msg, ". Use x and y from the picture instead"), target)}
+	}
+	if err != nil {
+		return 0, 0, err
 	}
 	hits := matchName(mine, target)
 	switch len(hits) {
@@ -338,8 +362,8 @@ func canonName(s string) string {
 	return s
 }
 
-// nameHint는 못 찾았을 때 모델이 고쳐 부를 수 있게 보이는 이름 몇 개를 알려 준다.
-func nameHint(items []nameItem) string {
+// pressableNames는 누를 수 있는 것의 이름을 겹치지 않게 40개까지 모은다.
+func pressableNames(items []nameItem) []string {
 	var names []string
 	for _, it := range items {
 		if slices.Contains(pressable, it.Role) && !slices.Contains(names, it.Name) {
@@ -349,6 +373,12 @@ func nameHint(items []nameItem) string {
 			}
 		}
 	}
+	return names
+}
+
+// nameHint는 못 찾았을 때 모델이 고쳐 부를 수 있게 보이는 이름 몇 개를 알려 준다.
+func nameHint(items []nameItem) string {
+	names := pressableNames(items)
 	if len(names) == 0 {
 		return " Use x and y from the picture instead."
 	}

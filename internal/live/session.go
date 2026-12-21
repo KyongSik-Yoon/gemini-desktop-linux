@@ -50,11 +50,14 @@ var planInstruction = strings.Replace(instruction, planSentence,
 	"Plan the whole task before acting. When you can name every control you need (a button's text, a menu item), click it by target instead of x and y, "+
 		"and do the whole plan in one computer_actions call, starting with open_app if needed, even on screens you have not seen yet. "+
 		"If a target is not found, the call stops there and you get the picture to continue from. "+
-		"Put open_app inside that same computer_actions call as its first action; do not call the open_app or take_screenshot tool first just to look.", 1)
+		"Put open_app inside that same computer_actions call as its first action; do not call the open_app or take_screenshot tool first just to look. "+
+		"Each tool result lists clickable_names: what you can click by target in the window in front, including icon buttons that show no text.", 1)
 
 // Runner는 문지기를 거쳐 도구를 실행하는 쪽이다(tools.Executor).
 type Runner interface {
 	FastStep(ctx context.Context, sessionID, name string, args map[string]any, seen *cua.Shot) (map[string]any, *cua.Shot, error)
+	// FrontNames는 앞 창에서 이름으로 누를 수 있는 것들이다. 계획 모드에서 사진과 함께 알린다.
+	FrontNames(ctx context.Context, sessionID string) []string
 }
 
 // Hooks는 작업이 진행될 때 부르는 함수들이다.
@@ -412,6 +415,12 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 				}
 				if err != nil {
 					out = obj{"error": err.Error()}
+				}
+				if plan && shot != nil && out != nil {
+					// 아이콘 단추처럼 사진에 글자가 없으면 모델이 이름을 몰라 자리로 찍다 빗나간다(실제로 봄).
+					if names := runner.FrontNames(ctx, sessionID); len(names) > 0 {
+						out["clickable_names"] = names
+					}
 				}
 				reply := obj{"id": call.ID, "name": call.Name, "response": out}
 				if shot != nil {
