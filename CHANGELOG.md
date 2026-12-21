@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.9.1] - 2026-12-21
+
+
 ### Features
 
 - **Start in Task Mode**: A new switch under **Settings** opens the app and every new chat in Task mode. It is off by default, and opening an existing conversation still uses Chat mode. ([#17](https://github.com/KyongSik-Yoon/gemini-desktop-linux/issues/17))
