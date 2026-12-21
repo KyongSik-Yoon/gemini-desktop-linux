@@ -1,14 +1,12 @@
 package cua
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -47,112 +45,6 @@ var granularToolSet = map[string]struct{}{
 func IsGranularTool(name string) bool {
 	_, ok := granularToolSet[name]
 	return ok
-}
-
-// SOMElement는 read_som으로 열거한 접근성 인터랙티브 요소 좌표다.
-type SOMElement struct {
-	Index  int    `json:"index"`
-	Role   string `json:"role"`
-	Name   string `json:"name"`
-	X      int    `json:"x"`
-	Y      int    `json:"y"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
-}
-
-var (
-	somMu       sync.Mutex
-	lastSOMList []SOMElement
-)
-
-// CollectSOMElements는 활성 창의 인터랙티브 접근성 요소를 인덱스 번호와 함께 수집한다.
-func CollectSOMElements(ctx context.Context) ([]SOMElement, string) {
-	actx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	const script = `import json, sys
-try:
-    import pyatspi
-except Exception:
-    print("[]")
-    sys.exit(0)
-try:
-    desktop = pyatspi.Registry.getDesktop(0)
-except Exception:
-    print("[]")
-    sys.exit(0)
-INTERACTIVE = {
-    "push button", "toggle button", "check box", "radio button",
-    "text", "entry", "password text", "menu item", "page tab",
-    "combo box", "link", "list item", "spin button", "slider"
-}
-items = []
-def walk(acc, depth=0):
-    if len(items) >= 60 or depth > 6 or acc is None:
-        return
-    try:
-        role = acc.getRoleName()
-        name = (acc.name or "").strip()
-    except Exception:
-        return
-    if role in INTERACTIVE and name:
-        try:
-            comp = acc.queryComponent()
-            ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
-            if ext.width > 0 and ext.height > 0:
-                items.append({
-                    "index": len(items) + 1,
-                    "role": role,
-                    "name": name[:80],
-                    "x": int(ext.x),
-                    "y": int(ext.y),
-                    "width": int(ext.width),
-                    "height": int(ext.height),
-                })
-        except Exception:
-            pass
-    try:
-        for i in range(min(acc.childCount, 40)):
-            walk(acc.getChildAtIndex(i), depth + 1)
-    except Exception:
-        pass
-for app in desktop:
-    try:
-        for i in range(min(app.childCount, 8)):
-            win = app.getChildAtIndex(i)
-            if win.getState().contains(pyatspi.STATE_ACTIVE):
-                walk(win, 0)
-                break
-    except Exception:
-        continue
-    if items:
-        break
-print(json.dumps(items, ensure_ascii=False))
-`
-	out, err := screenCommand(actx, "python3", "-c", script).Output()
-	if err != nil {
-		return nil, CollectUIState(ctx)
-	}
-	var elems []SOMElement
-	if json.Unmarshal(bytes.TrimSpace(out), &elems) != nil {
-		return nil, CollectUIState(ctx)
-	}
-	somMu.Lock()
-	lastSOMList = append([]SOMElement(nil), elems...)
-	somMu.Unlock()
-	return elems, CollectUIState(ctx)
-}
-
-// LookupSOMElement는 직전 read_som 결과에서 1-based 인덱스로 요소를 찾는다.
-func LookupSOMElement(index int) (SOMElement, bool) {
-	somMu.Lock()
-	defer somMu.Unlock()
-	for _, el := range lastSOMList {
-		if el.Index == index {
-			return el, true
-		}
-	}
-	return SOMElement{}, false
 }
 
 // GetClipboard는 시스템 클립보드 텍스트를 읽는다(Wayland wl-paste / X11 xclip·xsel 지원).
