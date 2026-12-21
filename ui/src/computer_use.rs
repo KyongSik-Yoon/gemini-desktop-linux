@@ -51,7 +51,7 @@ impl Prompt {
             ],
             Self::FastPlan => [
                 "계획 모드(실험)를 켤까요?",
-                "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 단추 이름을 알려 주는 앱에서만 잘 됩니다. 크롬처럼 이름을 알려 주지 않는 앱에서는 자리를 보고 누르는데, 생각을 줄여서 덜 정확할 수 있습니다. PC 설정은 바꾸지 않습니다.",
+                "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 크롬처럼 단추 이름을 알려 주지 않는 앱에서는 보통 빠른 모드로 바꿔서 이어 합니다. PC 설정은 바꾸지 않습니다.",
                 "사용 설정",
                 "아니요",
             ],
@@ -335,7 +335,7 @@ impl App {
                 return self.patch_computer_use(serde_json::json!({"fast_mode": false}), false);
             }
             Msg::ToggleFastPlan => {
-                // 덜 정확할 수 있어 켤 때마다 알리고 묻는다.
+                // 실험 기능이라 켤 때마다 알리고 묻는다.
                 if !self.cu().fast_plan {
                     self.computer_use.prompt = Some(Prompt::FastPlan);
                     return Task::none();
@@ -1073,7 +1073,7 @@ mod tests {
     fn 계획_모드는_켤_때마다_묻고_느려질_수_있으면_알린다() {
         let mut app = app(json!({"enabled": true, "fast_mode": true}));
         let _ = app.update(Message::ComputerUse(Msg::ToggleFastPlan));
-        assert_eq!(app.computer_use.prompt, Some(Prompt::FastPlan), "덜 정확할 수 있어 먼저 묻는다");
+        assert_eq!(app.computer_use.prompt, Some(Prompt::FastPlan), "실험 기능이라 먼저 묻는다");
         assert!(!app.computer_use.busy, "확인 전에는 데몬에 보내면 안 됨");
         assert_eq!(Prompt::FastPlan.patch(), json!({"fast_plan": true}));
 

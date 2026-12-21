@@ -131,6 +131,9 @@ type fakeRunner struct {
 	delay time.Duration
 	seen  []*cua.Shot
 	names []string
+
+	nameless bool           // 앞 창이 단추 이름을 안 알려 준다
+	missed   map[string]any // 이름을 못 찾은 첫 묶음의 결과
 }
 
 func (f *fakeRunner) FastStep(ctx context.Context, _, name string, _ map[string]any, seen *cua.Shot) (map[string]any, *cua.Shot, error) {
@@ -143,10 +146,17 @@ func (f *fakeRunner) FastStep(ctx context.Context, _, name string, _ map[string]
 	if f.err != nil {
 		return nil, nil, f.err
 	}
-	return map[string]any{"success": true}, &cua.Shot{Image: []byte(strings.Repeat("사진", 20000)), Mime: "image/jpeg"}, nil
+	out := map[string]any{"success": true}
+	if f.missed != nil {
+		out, f.missed = f.missed, nil
+	}
+	return out, &cua.Shot{Image: []byte(strings.Repeat("사진", 20000)), Mime: "image/jpeg"}, nil
 }
 
 func (f *fakeRunner) FrontNames(context.Context, string) []string {
+	if f.nameless {
+		return nil
+	}
 	return []string{"Main Menu", "Add"}
 }
 

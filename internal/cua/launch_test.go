@@ -84,3 +84,43 @@ echo x >> "$ASKED"
 		t.Fatal("창이 뜨기 전에 끝남")
 	}
 }
+
+// 단추 이름 부탁은 여는 앱에만 가야 한다. 크롬도 읽는 다른 접근성 변수나 PC 설정을 건드리면 크롬이 느려진다.
+func TestOnlyTheOpenedAppIsAskedForNames(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	record := func(who string) string { return "#!/bin/sh\nenv | sed 's/^/" + who + " /' >> \"$LAUNCH_LOG\"\n" }
+	for file, body := range map[string]string{
+		"gtk-launch":  record("app"),
+		"systemd-run": "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+		"hyprctl":     record("other") + "echo '[]'\n",
+		"gsettings":   record("switch"),
+		"busctl":      record("switch"),
+		"systemctl":   record("switch"),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("LAUNCH_LOG", log)
+	if res, err := RunUIControl(context.Background(), `launch_desktop("calc")`, false); err != nil || res.ExitCode != 0 {
+		t.Fatalf("err=%v res=%+v", err, res)
+	}
+	raw, _ := os.ReadFile(log)
+	var asked []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "switch ") {
+			t.Fatalf("PC 설정을 건드림: %s", line)
+		}
+		if strings.Contains(line, "ACCESSIBILITY") {
+			asked = append(asked, line)
+		}
+	}
+	if len(asked) != 1 || asked[0] != "app QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1" {
+		t.Fatalf("여는 앱에만 Qt 부탁 하나가 가야 함: %q", asked)
+	}
+	if v, ok := os.LookupEnv("QT_LINUX_ACCESSIBILITY_ALWAYS_ON"); ok {
+		t.Fatalf("데몬 자신의 환경은 그대로여야 함: %q", v)
+	}
+}

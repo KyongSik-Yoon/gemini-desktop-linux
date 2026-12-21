@@ -766,7 +766,7 @@ impl Quick {
                 self.patch(serde_json::json!({ "fast_mode": on }))
             }
             Msg::Plan(on) => {
-                // 덜 정확할 수 있어 켤 때마다 알리고 묻는다.
+                // 실험 기능이라 켤 때마다 알리고 묻는다.
                 if on {
                     self.confirm = Some(Prompt::FastPlan);
                     return Task::none();

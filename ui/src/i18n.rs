@@ -1753,10 +1753,10 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "プランモード（試験運用）をオンにしますか？",
             "要开启计划模式（实验）吗？",
         ),
-        "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 단추 이름을 알려 주는 앱에서만 잘 됩니다. 크롬처럼 이름을 알려 주지 않는 앱에서는 자리를 보고 누르는데, 생각을 줄여서 덜 정확할 수 있습니다. PC 설정은 바꾸지 않습니다." => (
-            "Gemini plans first, then finds buttons by name and presses them in one go, which is faster. It works well only in apps that share their button names. In apps that don’t, such as Chrome, it clicks by position and thinks less, so it can be less accurate. Your PC settings are not changed.",
-            "Gemini が先に計画を立て、ボタンを名前で探してまとめて押すので速くなります。ボタン名を伝えるアプリでのみうまく動きます。Chrome のように名前を伝えないアプリでは位置を見て押し、考える量も減らすため、精度が下がることがあります。PC の設定は変更しません。",
-            "Gemini 会先制定计划，再按名称找到按钮并一次性点击，速度更快。仅在提供按钮名称的应用中效果良好。对于 Chrome 等不提供名称的应用，会按位置点击，并且思考较少，因此可能不够准确。不会更改电脑设置。",
+        "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 크롬처럼 단추 이름을 알려 주지 않는 앱에서는 보통 빠른 모드로 바꿔서 이어 합니다. PC 설정은 바꾸지 않습니다." => (
+            "Gemini plans first, then finds buttons by name and presses them in one go, which is faster. In apps that don’t share their button names, such as Chrome, it switches to regular fast mode and carries on. Your PC settings are not changed.",
+            "Gemini が先に計画を立て、ボタンを名前で探してまとめて押すので速くなります。Chrome のようにボタン名を伝えないアプリでは、通常の高速モードに切り替えて続けます。PC の設定は変更しません。",
+            "Gemini 会先制定计划，再按名称找到按钮并一次性点击，速度更快。对于 Chrome 等不提供按钮名称的应用，会切换到普通快速模式继续操作。不会更改电脑设置。",
         ),
         "PC의 접근성 기능이 켜져 있어 크롬 같은 앱이 느려질 수 있습니다. 이 앱이 켠 것이 아닙니다. 화면 읽기 프로그램을 쓰지 않으면 PC 설정에서 꺼 주세요" => (
             "Your PC’s accessibility features are on, which can slow down apps like Chrome. This app did not turn them on. If you don’t use a screen reader, turn them off in your PC settings",
