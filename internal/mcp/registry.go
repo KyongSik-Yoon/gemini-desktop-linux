@@ -895,6 +895,22 @@ func (r *Registry) callExternalMCP(ctx context.Context, sc config.MCPServerConfi
 	})
 }
 
+// CallOnce는 설정에 없는 내장 도우미의 도구를 부른다. 보낸 뒤 끊기면 다시 부르지 않는다. 단추를 두 번 누를 수 있기 때문이다.
+func (r *Registry) CallOnce(ctx context.Context, sc config.MCPServerConfig, toolName string, args map[string]any) (map[string]any, error) {
+	return r.stdioRPC(ctx, sc, "tools/call", map[string]any{"name": toolName, "arguments": args}, true)
+}
+
+// CloseStdio는 이 도우미가 켜져 있으면 끈다.
+func (r *Registry) CloseStdio(serverID string) {
+	r.stdioMu.Lock()
+	sess := r.stdioSessions[serverID]
+	delete(r.stdioSessions, serverID)
+	r.stdioMu.Unlock()
+	if sess != nil {
+		sess.close()
+	}
+}
+
 func (r *Registry) evictStdioSession(serverID string, target *mcpStdioSession) {
 	r.stdioMu.Lock()
 	if cur, ok := r.stdioSessions[serverID]; ok && (target == nil || cur == target) {
@@ -1044,6 +1060,10 @@ func (r *Registry) getOrCreateStdioSession(ctx context.Context, sc config.MCPSer
 }
 
 func (r *Registry) runStdioRPC(ctx context.Context, sc config.MCPServerConfig, method string, params map[string]any) (map[string]any, error) {
+	return r.stdioRPC(ctx, sc, method, params, false)
+}
+
+func (r *Registry) stdioRPC(ctx context.Context, sc config.MCPServerConfig, method string, params map[string]any, once bool) (map[string]any, error) {
 	serverKey := sc.ServerID
 	if serverKey == "" {
 		serverKey = sc.Command
@@ -1079,7 +1099,7 @@ func (r *Registry) runStdioRPC(ctx context.Context, sc config.MCPServerConfig, m
 			sess.closeLocked()
 			sess.mu.Unlock()
 			r.evictStdioSession(serverKey, sess)
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || once {
 				return nil, err
 			}
 			lastErr = err
