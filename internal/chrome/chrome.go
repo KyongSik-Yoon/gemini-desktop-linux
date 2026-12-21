@@ -185,7 +185,7 @@ func (c *Controller) helper(key string) config.MCPServerConfig {
 	return config.MCPServerConfig{
 		ServerID: serverID, Command: "npx",
 		Args: []string{"-y", helperPackage, "--extension", "--background", "--session-name", "Gemini", "--resume-session",
-			"--profile-dir-name", c.profileName(), "--snapshot-mode", "none", "--output-dir", c.outputDir()},
+			"--profile-dir-name", c.profileName(), "--snapshot-mode", "none", "--timeout-settle", "0", "--output-dir", c.outputDir()},
 		Env: map[string]string{keyEnv: key},
 	}
 }
@@ -225,6 +225,7 @@ type outcome struct {
 	Done    int      `json:"done"`
 	Dialogs []string `json:"dialogs"`
 	Code    string   `json:"code"`
+	Page    *page    `json:"page"`
 	Error   string   `json:"error"`
 }
 
@@ -277,6 +278,9 @@ func (c *Controller) play(ctx context.Context, acts []action) (outcome, error) {
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return outcome{}, errors.New("FAILED: the result could not be read. Some actions may have been done; check the page text")
 	}
+	if out.Page == nil {
+		out.Page = &page{}
+	}
 	return out, nil
 }
 
@@ -311,13 +315,7 @@ func (c *Controller) runLocked(ctx context.Context, acts []action, part int) (ma
 	}
 	defer os.RemoveAll(c.outputDir())
 
-	var (
-		done outcome
-		err  error
-	)
-	if len(acts) > 0 {
-		done, err = c.playVisibly(ctx, acts)
-	}
+	done, err := c.playVisibly(ctx, acts)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -327,7 +325,7 @@ func (c *Controller) runLocked(ctx context.Context, acts []action, part int) (ma
 	}
 	switch {
 	case err != nil:
-		if strings.HasPrefix(err.Error(), "CHROME_NOT_READY") {
+		if len(acts) == 0 || strings.HasPrefix(err.Error(), "CHROME_NOT_READY") {
 			return nil, err
 		}
 		res["error"] = err.Error()
@@ -335,17 +333,15 @@ func (c *Controller) runLocked(ctx context.Context, acts []action, part int) (ma
 	case done.Error != "":
 		res["error"] = done.Code + ": " + done.Error
 	}
-	page, err := c.page(ctx, part)
-	if err != nil {
-		if len(acts) == 0 {
-			return nil, err
+	if done.Page == nil {
+		again, err := c.play(ctx, []action{}) // 페이지가 창을 띄워 답이 끊겼다. 글만 다시 읽는다
+		if err != nil {
+			res["page_error"] = err.Error() // 동작은 이미 했으므로 실패로 알리지 않는다
+			return res, nil
 		}
-		res["page_error"] = err.Error() // 동작은 이미 했으므로 실패로 알리지 않는다
-		return res, nil
+		done.Page = again.Page
 	}
-	for k, v := range page {
-		res[k] = v
-	}
+	done.Page.show(part, res)
 	return res, nil
 }
 
@@ -371,23 +367,7 @@ func (c *Controller) playVisibly(ctx context.Context, acts []action) (outcome, e
 	rest, err := c.play(ctx, acts[first.Done:])
 	rest.Done += first.Done
 	rest.Dialogs = append(first.Dialogs, rest.Dialogs...)
-	select { // 누른 뒤 움직임이 끝날 틈
-	case <-time.After(400 * time.Millisecond):
-	case <-ctx.Done():
-	}
 	return rest, err
-}
-
-func (c *Controller) page(ctx context.Context, part int) (map[string]any, error) {
-	text, failed, err := c.tool(ctx, "browser_snapshot", map[string]any{})
-	if err != nil {
-		return nil, err
-	}
-	if failed {
-		line, _, _ := strings.Cut(section(text, "Error"), "\n")
-		return nil, fmt.Errorf("the page could not be read: %.200s", line)
-	}
-	return readPage(text, part), nil
 }
 
 // ensureChrome은 크롬이 꺼져 있으면 켠다. 도우미가 켜게 두지 않는다.

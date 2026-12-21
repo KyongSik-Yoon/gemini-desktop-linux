@@ -11,30 +11,24 @@ const partBytes = 24 << 10
 
 const maxLineRunes = 240
 
-var (
-	fence = regexp.MustCompile("(?s)```yaml\\n(.*?)\\n?```")
-	// emptyBox는 이름도 글도 없는 상자다. 누를 수 있는 것(cursor=pointer)은 남긴다.
-	emptyBox = regexp.MustCompile(`^\s*- (generic|img|listitem|group|paragraph|region|article|separator)( \[ref=\w+\])?:?$`)
-	field    = regexp.MustCompile(`(?m)^- Page (URL|Title): (.*)$`)
-)
+// emptyBox는 이름도 글도 없는 상자다. 누를 수 있는 것(cursor=pointer)은 남긴다.
+var emptyBox = regexp.MustCompile(`^\s*- (generic|img|listitem|group|paragraph|region|article|separator)( \[ref=\w+\])?:?$`)
 
-// readPage는 도우미의 답에서 주소, 제목, 페이지 글을 꺼낸다. 길면 나눠서 part 번째를 준다.
-func readPage(text string, part int) map[string]any {
-	out := map[string]any{}
-	for _, m := range field.FindAllStringSubmatch(text, -1) {
-		out[strings.ToLower(m[1])] = strings.TrimSpace(m[2])
-	}
-	body := ""
-	if m := fence.FindStringSubmatch(text); m != nil {
-		body = m[1]
-	}
-	parts := split(compact(body), partBytes)
+// page는 actions.js 가 읽은 페이지다. 비밀 칸의 값은 거기서 이미 지웠다.
+type page struct {
+	URL   string `json:"url"`
+	Title string `json:"title"`
+	Text  string `json:"text"`
+}
+
+// show는 페이지를 답에 넣는다. 길면 나눠서 part 번째를 준다.
+func (p *page) show(part int, out map[string]any) {
+	parts := split(compact(p.Text), partBytes)
 	part = min(max(1, part), len(parts))
-	out["page"] = parts[part-1]
+	out["url"], out["title"], out["page"] = p.URL, p.Title, parts[part-1]
 	if len(parts) > 1 {
 		out["part"] = fmt.Sprintf("%d of %d. For the next one send {\"action\": \"read\", \"part\": %d}", part, len(parts), min(part+1, len(parts)))
 	}
-	return out
 }
 
 // compact는 긴 페이지에서 쓸모없는 줄을 뺀다. 짧은 페이지는 그대로 둔다.
