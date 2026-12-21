@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/chrome"
 	"github.com/sam/gemini-remote-linux/internal/cua"
 	"github.com/sam/gemini-remote-linux/internal/scotty"
 )
@@ -60,9 +61,13 @@ func computerServerEntry() map[string]any {
 
 // computerActionsArgs는 이 호출이 우리 묶음 동작이면 그 인자를 돌려준다.
 func computerActionsArgs(name string, args map[string]any) (map[string]any, bool) {
+	return builtinArgs(name, args, computerServerID, computerActionsTool)
+}
+
+func builtinArgs(name string, args map[string]any, server, tool string) (map[string]any, bool) {
 	if strings.TrimPrefix(name, "client:") != "execute_mcp" ||
-		strArg(args, "ServerName", "server_name", "server") != computerServerID ||
-		strArg(args, "ToolName", "tool_name", "tool") != computerActionsTool {
+		strArg(args, "ServerName", "server_name", "server") != server ||
+		strArg(args, "ToolName", "tool_name", "tool") != tool {
 		return nil, false
 	}
 	return mcpArguments(args), true
@@ -81,6 +86,9 @@ func mcpArguments(args map[string]any) map[string]any {
 func DisplayToolName(name string, args map[string]any) string {
 	if _, ok := computerActionsArgs(name, args); ok {
 		return computerActionsTool
+	}
+	if _, ok := webActionsArgs(name, args); ok {
+		return chrome.Tool
 	}
 	return strings.TrimPrefix(name, "client:")
 }

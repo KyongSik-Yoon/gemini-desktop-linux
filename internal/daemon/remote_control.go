@@ -325,6 +325,11 @@ func (d *Daemon) UpdateComputerUse(ctx context.Context, patch computeruse.Settin
 	if err := d.executor.ComputerUse().UpdateSettings(patch); err != nil {
 		return err
 	}
+	if set := d.cfg.GetComputerUse(); !set.Enabled || !set.Chrome {
+		d.chrome.Close()
+	} else if patch.Chrome != nil && d.chrome.Need() == "" {
+		go d.chrome.Prepare()
+	}
 	if d.cfg.GetComputerUse().Enabled == before || !d.cfg.IsRemoteEnabled() {
 		return nil
 	}

@@ -101,6 +101,8 @@ type ComputerUseConfig struct {
 	FastMode     bool             `json:"fast_mode,omitempty"`
 	// FastPlan은 빠른 모드에서 계획을 먼저 세우고 단추를 이름으로 누르는 실험 기능이다.
 	FastPlan bool `json:"fast_plan,omitempty"`
+	// Chrome은 Gemini가 크롬 확장으로 웹 페이지를 다루게 하는 실험 기능이다.
+	Chrome bool `json:"chrome,omitempty"`
 	// A11yByUs는 v0.8.0 의 계획 모드가 PC의 접근성 스위치를 켰다는 표시다. 새 판은 켜지 않고, 이 표시가 있으면 끈다.
 	A11yByUs bool `json:"a11y_by_us,omitempty"`
 }
