@@ -468,3 +468,157 @@ func TestDecodeRemyToolCallF8NamespaceAndToolName(t *testing.T) {
 		t.Fatalf("빈 필드가 omitempty로 생략되어야 함: %s", s)
 	}
 }
+
+func TestGetTermsOfServiceVersionCodec(t *testing.T) {
+	meta := EncodeChatRequestMetadata("ko-KR", "Asia/Seoul", "test-device-id")
+	req := EncodeGetTermsOfServiceVersionRequest("ko-KR", meta)
+	fields, err := ParseFields(req)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	var gotLang string
+	var gotMeta []byte
+	for _, f := range fields {
+		switch f.Num {
+		case 1:
+			if f.WireType == WireBytes {
+				gotLang = string(f.Bytes)
+			}
+		case 2:
+			if f.WireType == WireBytes {
+				gotMeta = f.Bytes
+			}
+		}
+	}
+	if gotLang != "ko-KR" {
+		t.Fatalf("field 1 mismatch: got=%q want=%q", gotLang, "ko-KR")
+	}
+	if len(gotMeta) == 0 || string(gotMeta) != string(meta) {
+		t.Fatalf("field 2 mismatch: got=%d bytes want=%d bytes", len(gotMeta), len(meta))
+	}
+
+	both := NewBuilder()
+	both.AppendInt64(1, 100)
+	both.AppendInt64(2, 200)
+	v, err := DecodeGetTermsOfServiceVersionResponse(both.Bytes())
+	if err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if v != 200 {
+		t.Fatalf("expected field 2 preference: got=%d want=200", v)
+	}
+
+	fallback := NewBuilder()
+	fallback.AppendInt64(1, 100)
+	v2, err := DecodeGetTermsOfServiceVersionResponse(fallback.Bytes())
+	if err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if v2 != 100 {
+		t.Fatalf("expected field 1 fallback: got=%d want=100", v2)
+	}
+}
+
+func TestEncodeAcceptTermsOfServiceRequest(t *testing.T) {
+	meta := EncodeChatRequestMetadata("ko-KR", "Asia/Seoul", "test-device-id")
+	for _, tc := range []struct {
+		name string
+		in   int32
+		want int32
+	}{
+		{name: "explicit macOS", in: ClientTypeMacOS, want: ClientTypeMacOS},
+		{name: "default when zero", in: 0, want: ClientTypeMacOS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields, err := ParseFields(EncodeAcceptTermsOfServiceRequest("ko-KR", tc.in, 42, meta))
+			if err != nil {
+				t.Fatalf("parse failed: %v", err)
+			}
+			var gotLang string
+			var gotClientType int32
+			var gotTosVersionNo int64
+			var gotMeta []byte
+			var foundClientType bool
+			var foundTosVersionNo bool
+			for _, f := range fields {
+				switch f.Num {
+				case 2:
+					if f.WireType == WireBytes {
+						gotLang = string(f.Bytes)
+					}
+				case 5:
+					if f.WireType == WireVarint {
+						gotClientType = int32(f.Varint)
+						foundClientType = true
+					}
+				case 6:
+					if f.WireType == WireVarint {
+						gotTosVersionNo = int64(f.Varint)
+						foundTosVersionNo = true
+					}
+				case 7:
+					if f.WireType == WireBytes {
+						gotMeta = f.Bytes
+					}
+				}
+			}
+			if gotLang != "ko-KR" {
+				t.Fatalf("field 2 mismatch: got=%q want=%q", gotLang, "ko-KR")
+			}
+			if !foundClientType || gotClientType != tc.want {
+				t.Fatalf("field 5 mismatch: found=%v got=%d want=%d", foundClientType, gotClientType, tc.want)
+			}
+			if !foundTosVersionNo || gotTosVersionNo != 42 {
+				t.Fatalf("field 6 mismatch: found=%v got=%d want=42", foundTosVersionNo, gotTosVersionNo)
+			}
+			if len(gotMeta) == 0 || string(gotMeta) != string(meta) {
+				t.Fatalf("field 7 mismatch: got=%d bytes want=%d bytes", len(gotMeta), len(meta))
+			}
+		})
+	}
+}
+
+func TestDecodeGetUserStatusResponseTosRequired(t *testing.T) {
+	tosReq := NewBuilder()
+	tosReq.AppendInt32(1, UserStatusTosRequired)
+	res, err := DecodeGetUserStatusResponse(tosReq.Bytes())
+	if err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if res.UserStatus != UserStatusTosRequired || !res.NeedsTosAcceptance() {
+		t.Fatalf("expected ToS required: %+v", res)
+	}
+
+	eligible := NewBuilder()
+	eligible.AppendInt32(1, UserStatusEligible)
+	res2, err := DecodeGetUserStatusResponse(eligible.Bytes())
+	if err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if res2.UserStatus != UserStatusEligible || res2.NeedsTosAcceptance() {
+		t.Fatalf("expected eligible: %+v", res2)
+	}
+}
+
+func TestDecodeGRPCStatusDetails(t *testing.T) {
+	robinStatus := NewBuilder()
+	robinStatus.AppendInt32(1, 2)
+	robinStatus.AppendString(2, "Review the updated Terms of Service to keep using Gemini. (1040)")
+	robinStatus.AppendInt32(3, 1040)
+
+	anyMsg := NewBuilder()
+	anyMsg.AppendString(1, "type.googleapis.com/assistant.mobile.robin.RobinStatus")
+	anyMsg.AppendMessage(2, robinStatus.Bytes())
+
+	statusMsg := NewBuilder()
+	statusMsg.AppendInt32(1, 9)
+	statusMsg.AppendMessage(3, anyMsg.Bytes())
+
+	detail, ok := DecodeGRPCStatusDetails(statusMsg.Bytes())
+	if !ok {
+		t.Fatal("expected detail to be decoded")
+	}
+	if detail.Category != 2 || detail.Code != 1040 || detail.Message != "Review the updated Terms of Service to keep using Gemini. (1040)" {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+}

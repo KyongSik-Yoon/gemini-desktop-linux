@@ -24,6 +24,70 @@ import (
 	"github.com/sam/gemini-remote-linux/internal/tools"
 )
 
+type acceptTosClient interface {
+	GetUserStatus(context.Context) (*proto.UserStatusResult, error)
+	AcceptTermsOfService(context.Context) error
+}
+
+func handleAcceptTos(ctx context.Context, cfg *config.Config, authMgr *auth.Manager, args []string) {
+	client := robin.NewClient(cfg, authMgr, nil, nil)
+	if err := runAcceptTos(ctx, args, os.Stdin, os.Stdout, client); err != nil {
+		fatalf("AcceptTermsOfService 실패: %v", err)
+	}
+}
+
+func runAcceptTos(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, client acceptTosClient) error {
+	yes := false
+	for _, arg := range args {
+		switch arg {
+		case "-h", "--help":
+			fmt.Fprintln(stdout, "사용법: gemini-remote accept-tos [--yes|-y]")
+			fmt.Fprintln(stdout, "업데이트된 Gemini 서비스 약관(ToS)에 동의합니다.")
+			fmt.Fprintln(stdout, "  --yes, -y  확인 프롬프트 없이 즉시 동의")
+			fmt.Fprintln(stdout, "약관 링크:")
+			fmt.Fprintln(stdout, "  https://policies.google.com/terms/generative-ai")
+			fmt.Fprintln(stdout, "  https://policies.google.com/terms")
+			return nil
+		case "--yes", "-y":
+			yes = true
+		default:
+			return fmt.Errorf("accept-tos: 알 수 없는 인자 %q", arg)
+		}
+	}
+
+	status, err := client.GetUserStatus(ctx)
+	if err != nil && !robin.IsTermsOfServiceRequired(err) {
+		return err
+	}
+	if err == nil && (status == nil || !status.NeedsTosAcceptance()) {
+		fmt.Fprintln(stdout, "Gemini 서비스 약관(ToS) 동의가 필요하지 않습니다.")
+		return nil
+	}
+
+	fmt.Fprintln(stdout, "https://policies.google.com/terms/generative-ai")
+	fmt.Fprintln(stdout, "https://policies.google.com/terms")
+
+	if !yes {
+		fmt.Fprint(stdout, "위 약관에 동의하시겠습니까? [y/N]: ")
+		line, readErr := bufio.NewReader(stdin).ReadString('\n')
+		if readErr != nil && len(line) == 0 {
+			fmt.Fprintln(stdout, "동의가 취소되었습니다.")
+			return nil
+		}
+		answer := strings.ToLower(strings.TrimSpace(line))
+		if answer != "y" && answer != "yes" {
+			fmt.Fprintln(stdout, "동의가 취소되었습니다.")
+			return nil
+		}
+	}
+
+	if err := client.AcceptTermsOfService(ctx); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "Gemini 서비스 약관(ToS) 동의가 완료되었습니다.")
+	return nil
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
@@ -74,6 +138,9 @@ func main() {
 			fatalf("토큰 가져오기 실패: %v", err)
 		}
 		fmt.Println("토큰 저장 및 갱신 검증이 완료되었습니다.")
+
+	case "accept-tos":
+		handleAcceptTos(ctx, cfg, authMgr, os.Args[2:])
 
 	case "register":
 		// RegisterDevice는 도구 선언 스키마만 필요하며 외부 MCP 프로빙/기동은 불필요하다.
@@ -616,6 +683,7 @@ func usageText() string {
   gemini-remote extract-keys <Gemini.app>   macOS Gemini.app 바이너리에서 OAuth 자격증명 자동 추출
   gemini-remote login [--no-browser]        Google 계정 OAuth 2.0 PKCE 로그인
   gemini-remote import-token [<token>|-]    Refresh/Access Token 등록 (생략 또는 '-' 시 stdin 읽기)
+  gemini-remote accept-tos [--yes]          업데이트된 Gemini 서비스 약관(ToS) 동의
   gemini-remote register                    현재 리눅스 머신 및 %d개 로컬 도구를 Robin 서버에 등록
   gemini-remote unregister                  기기 등록 해제
   gemini-remote devices                     계정에 등록된 원격 데스크톱 기기 목록 조회

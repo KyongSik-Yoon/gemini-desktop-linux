@@ -24,6 +24,9 @@ const (
 	UISourceFullScreen int32 = 1
 	RobinModeClassic   int32 = 1
 
+	UserStatusEligible    int32 = 1
+	UserStatusTosRequired int32 = 7
+
 	CompletenessUnspecified int32 = 0
 	CompletenessPartial     int32 = 1
 	CompletenessComplete    int32 = 2
@@ -1726,11 +1729,16 @@ type BardModeOption struct {
 
 // UserStatusResult는 GetUserStatus 응답에서 추출한 모델 선택기 및 구독 티어 정보다.
 type UserStatusResult struct {
+	UserStatus      int32            `json:"user_status,omitempty"`
 	ModePickerTitle string           `json:"mode_picker_title,omitempty"`
 	Tier            string           `json:"tier,omitempty"`
 	Models          []BardModeOption `json:"models"`
 	// FeatureGates는 이 계정에 열린 기능 번호다.
 	FeatureGates []int32 `json:"-"`
+}
+
+func (r *UserStatusResult) NeedsTosAcceptance() bool {
+	return r != nil && r.UserStatus == UserStatusTosRequired
 }
 
 // featureGateComputerUse는 CAN_USE_JANUS_COMPUTER_USE다 (Gemini.app 1.159.4.1815 실측).
@@ -1771,6 +1779,10 @@ func DecodeGetUserStatusResponse(data []byte) (*UserStatusResult, error) {
 
 	for _, f := range fields {
 		switch f.Num {
+		case 1:
+			if f.WireType == WireVarint {
+				res.UserStatus = int32(f.Varint)
+			}
 		case 17: // repeated RobinBardModeConfig
 			if f.WireType != WireBytes {
 				continue
@@ -1845,6 +1857,118 @@ func DecodeGetUserStatusResponse(data []byte) (*UserStatusResult, error) {
 		res.Models = append(res.Models, byID[id])
 	}
 	return res, nil
+}
+
+func EncodeGetTermsOfServiceVersionRequest(languageCode string, metadata []byte) []byte {
+	b := NewBuilder()
+	if languageCode != "" {
+		b.AppendString(1, languageCode)
+	}
+	if len(metadata) > 0 {
+		b.AppendMessage(2, metadata)
+	}
+	return b.Bytes()
+}
+
+func DecodeGetTermsOfServiceVersionResponse(data []byte) (int64, error) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return 0, err
+	}
+	var tosVersion int64
+	var tosVersionNo int64
+	for _, f := range fields {
+		if f.WireType != WireVarint {
+			continue
+		}
+		switch f.Num {
+		case 1:
+			tosVersion = int64(f.Varint)
+		case 2:
+			tosVersionNo = int64(f.Varint)
+		}
+	}
+	if tosVersionNo > 0 {
+		return tosVersionNo, nil
+	}
+	return tosVersion, nil
+}
+
+func EncodeAcceptTermsOfServiceRequest(languageCode string, clientType int32, tosVersionNo int64, metadata []byte) []byte {
+	if clientType <= 0 {
+		clientType = ClientTypeMacOS
+	}
+	b := NewBuilder()
+	if languageCode != "" {
+		b.AppendString(2, languageCode)
+	}
+	b.AppendInt32(5, clientType)
+	if tosVersionNo > 0 {
+		b.AppendInt64(6, tosVersionNo)
+	}
+	if len(metadata) > 0 {
+		b.AppendMessage(7, metadata)
+	}
+	return b.Bytes()
+}
+
+type RobinStatusDetail struct {
+	Category int32
+	Code     int32
+	Message  string
+}
+
+func DecodeGRPCStatusDetails(raw []byte) (RobinStatusDetail, bool) {
+	fields, err := ParseFields(raw)
+	if err != nil {
+		return RobinStatusDetail{}, false
+	}
+	for _, f := range fields {
+		if f.Num != 3 || f.WireType != WireBytes {
+			continue
+		}
+		anyFields, err := ParseFields(f.Bytes)
+		if err != nil {
+			continue
+		}
+		var typeURL string
+		var value []byte
+		for _, af := range anyFields {
+			if af.Num == 1 && af.WireType == WireBytes {
+				typeURL = string(af.Bytes)
+			} else if af.Num == 2 && af.WireType == WireBytes {
+				value = af.Bytes
+			}
+		}
+		if !strings.HasSuffix(typeURL, "/assistant.mobile.robin.RobinStatus") {
+			continue
+		}
+		valFields, err := ParseFields(value)
+		if err != nil {
+			continue
+		}
+		var detail RobinStatusDetail
+		for _, vf := range valFields {
+			switch vf.Num {
+			case 1:
+				if vf.WireType == WireVarint {
+					detail.Category = int32(vf.Varint)
+				}
+			case 2:
+				if vf.WireType == WireBytes {
+					detail.Message = string(vf.Bytes)
+				}
+			case 3:
+				if vf.WireType == WireVarint {
+					detail.Code = int32(vf.Varint)
+				}
+			}
+		}
+		if detail.Code != 0 || detail.Message != "" {
+			return detail, true
+		}
+	}
+	return RobinStatusDetail{}, false
 }
 
 // BotSummary는 사용자 계정의 Gem(커스텀/프리셋 봇) 요약 정보다.

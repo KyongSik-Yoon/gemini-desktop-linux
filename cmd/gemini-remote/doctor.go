@@ -44,6 +44,8 @@ func diagnoseErrorHint(checkName string, err error) string {
 	}
 	low := strings.ToLower(err.Error())
 	switch {
+	case robin.IsTermsOfServiceRequired(err) || strings.Contains(low, "terms of service") || strings.Contains(low, "code=1040"):
+		return "Gemini 서비스 약관(ToS) 동의가 필요합니다. 'gemini-remote accept-tos'를 실행해 주세요."
 	case strings.Contains(low, "unauthenticated") ||
 		strings.Contains(low, "401") ||
 		strings.Contains(low, "invalid_grant") ||
@@ -132,6 +134,9 @@ func handleDoctor(ctx context.Context, cfg *config.Config, authMgr *auth.Manager
 			res, err := robinCli.GetUserStatus(c)
 			if err != nil {
 				return doctorFail, fmt.Sprintf("GetUserStatus 실패: %v", err), diagnoseErrorHint("robin_user_status", err)
+			}
+			if res.NeedsTosAcceptance() {
+				return doctorFail, "Gemini 서비스 약관(ToS) 동의 필요 (user_status=7)", "Gemini 서비스 약관(ToS) 동의가 필요합니다. 'gemini-remote accept-tos'를 실행해 주세요."
 			}
 			pickerCnt := 0
 			for _, m := range res.Models {

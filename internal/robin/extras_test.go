@@ -3,6 +3,7 @@ package robin
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -408,5 +409,178 @@ func TestInvokeUnaryRetriesTransientReadRPCOnce(t *testing.T) {
 	}
 	if writeCalls.Load() != 1 {
 		t.Fatalf("쓰기 RPC는 재시도하지 않아야 합니다: calls=%d", writeCalls.Load())
+	}
+}
+
+func TestNewGRPCStatusErrorWithDetailsTosRequired(t *testing.T) {
+	robinStatus := proto.NewBuilder()
+	robinStatus.AppendInt32(1, 2)
+	robinStatus.AppendString(2, "Review the updated Terms of Service to keep using Gemini. (1040)")
+	robinStatus.AppendInt32(3, 1040)
+
+	anyMsg := proto.NewBuilder()
+	anyMsg.AppendString(1, "type.googleapis.com/assistant.mobile.robin.RobinStatus")
+	anyMsg.AppendMessage(2, robinStatus.Bytes())
+
+	statusMsg := proto.NewBuilder()
+	statusMsg.AppendInt32(1, 9)
+	statusMsg.AppendMessage(3, anyMsg.Bytes())
+
+	encoded := base64.RawStdEncoding.EncodeToString(statusMsg.Bytes())
+	err := newGRPCStatusErrorWithDetails("gRPC 오류", "9", "", encoded)
+	if !IsTermsOfServiceRequired(err) {
+		t.Fatalf("expected IsTermsOfServiceRequired true: %v", err)
+	}
+	if !strings.Contains(err.Error(), "code=1040") {
+		t.Fatalf("expected code=1040 in error: %s", err.Error())
+	}
+}
+
+func TestAcceptTermsOfServiceHappyPath(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-1", Locale: "ko-KR"}
+	authMgr := newTestAuthManager(t)
+
+	var userStatusCalls atomic.Int32
+	var acceptCalls atomic.Int32
+	var acceptBody []byte
+
+	cli := &Client{
+		cfg:     cfg,
+		authMgr: authMgr,
+		h2Client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/grpc")
+				hdr.Set("Grpc-Status", "0")
+
+				switch req.URL.Path {
+				case PathGetUserStatus:
+					userStatusCalls.Add(1)
+					resp := proto.NewBuilder()
+					resp.AppendInt32(1, proto.UserStatusTosRequired)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     hdr,
+						Body:       io.NopCloser(bytes.NewReader(FrameGRPC(resp.Bytes()))),
+					}, nil
+				case PathGetTermsOfServiceVersion:
+					resp := proto.NewBuilder()
+					resp.AppendInt64(2, 42)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     hdr,
+						Body:       io.NopCloser(bytes.NewReader(FrameGRPC(resp.Bytes()))),
+					}, nil
+				case PathAcceptTermsOfService:
+					acceptCalls.Add(1)
+					payload, err := ReadGRPCFrame(req.Body)
+					if err != nil {
+						t.Errorf("failed to read AcceptTermsOfService frame: %v", err)
+					}
+					acceptBody = payload
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     hdr,
+						Body:       io.NopCloser(bytes.NewReader(FrameGRPC(nil))),
+					}, nil
+				default:
+					t.Errorf("unexpected path: %s", req.URL.Path)
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{"Content-Type": []string{"text/plain"}},
+						Body:       io.NopCloser(bytes.NewReader(nil)),
+					}, nil
+				}
+			}),
+		},
+	}
+
+	if _, err := cli.GetUserStatus(context.Background()); err != nil {
+		t.Fatalf("initial GetUserStatus failed: %v", err)
+	}
+	if err := cli.AcceptTermsOfService(context.Background()); err != nil {
+		t.Fatalf("AcceptTermsOfService failed: %v", err)
+	}
+	if _, err := cli.GetUserStatus(context.Background()); err != nil {
+		t.Fatalf("second GetUserStatus failed: %v", err)
+	}
+
+	if acceptCalls.Load() != 1 {
+		t.Fatalf("expected 1 AcceptTermsOfService call, got %d", acceptCalls.Load())
+	}
+	if userStatusCalls.Load() != 2 {
+		t.Fatalf("expected userStatusCache invalidation (2 GetUserStatus calls), got %d", userStatusCalls.Load())
+	}
+
+	fields, err := proto.ParseFields(acceptBody)
+	if err != nil {
+		t.Fatalf("ParseFields failed: %v", err)
+	}
+	var gotClientType int32
+	var gotVersionNo int64
+	for _, f := range fields {
+		if f.WireType != proto.WireVarint {
+			continue
+		}
+		switch f.Num {
+		case 5:
+			gotClientType = int32(f.Varint)
+		case 6:
+			gotVersionNo = int64(f.Varint)
+		}
+	}
+	if gotClientType != proto.ClientTypeMacOS {
+		t.Fatalf("clientType mismatch: got=%d want=%d", gotClientType, proto.ClientTypeMacOS)
+	}
+	if gotVersionNo != 42 {
+		t.Fatalf("tosVersionNo mismatch: got=%d want=42", gotVersionNo)
+	}
+}
+
+func TestAcceptTermsOfServiceMissingVersion(t *testing.T) {
+	cfg := &config.Config{DeviceID: "DEV-1", Locale: "ko-KR"}
+	authMgr := newTestAuthManager(t)
+
+	var acceptCalls atomic.Int32
+	cli := &Client{
+		cfg:     cfg,
+		authMgr: authMgr,
+		h2Client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/grpc")
+				hdr.Set("Grpc-Status", "0")
+
+				switch req.URL.Path {
+				case PathGetTermsOfServiceVersion:
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     hdr,
+						Body:       io.NopCloser(bytes.NewReader(FrameGRPC(nil))),
+					}, nil
+				case PathAcceptTermsOfService:
+					acceptCalls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     hdr,
+						Body:       io.NopCloser(bytes.NewReader(FrameGRPC(nil))),
+					}, nil
+				default:
+					t.Errorf("unexpected path: %s", req.URL.Path)
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{"Content-Type": []string{"text/plain"}},
+						Body:       io.NopCloser(bytes.NewReader(nil)),
+					}, nil
+				}
+			}),
+		},
+	}
+
+	if err := cli.AcceptTermsOfService(context.Background()); err == nil {
+		t.Fatal("expected error when terms version is missing")
+	}
+	if acceptCalls.Load() != 0 {
+		t.Fatalf("expected 0 AcceptTermsOfService calls, got %d", acceptCalls.Load())
 	}
 }
