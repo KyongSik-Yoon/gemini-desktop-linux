@@ -368,11 +368,12 @@ const snapshot = [
   '- textbox "별명" [ref=e9]: 보여도 됨',
   '- button "로그인" [ref=e10]',
 ].join('\n');
+let heard = 0;
 const page = {
-  on() {}, off() {}, frames: () => [], url: () => 'https://example.com/', title: async () => 't', ariaSnapshot: async () => snapshot,
+  on() { heard++; }, off() { heard--; }, frames: () => [], url: () => 'https://example.com/', title: async () => 't', ariaSnapshot: async () => snapshot,
   locator: (l) => ({ evaluate: async (fn) => { const e = fields[l.replace('aria-ref=', '')]; if (!e) throw new Error('gone'); return fn(e); } }),
 };
-run(page).then((out) => console.log(out.page.text));`
+run(page).then((out) => console.log(out.page.text + '\\nlisteners=' + heard));`
 	js := strings.Index(src, "async (page)")
 	out, err := exec.Command(node, "-e", "const run = "+src[js:]+";"+fake).CombinedOutput()
 	if err != nil {
@@ -381,6 +382,9 @@ run(page).then((out) => console.log(out.page.text));`
 	got := string(out)
 	if strings.Contains(got, "SECRET") || strings.Count(got, "<hidden>") != 8 {
 		t.Fatalf("비밀 값이 나감:\n%s", got)
+	}
+	if !strings.Contains(got, "listeners=0") {
+		t.Fatalf("탭에 듣는 함수가 쌓임:\n%s", got)
 	}
 	if !strings.Contains(got, "보여도 됨") || !strings.Contains(got, `button "로그인"`) {
 		t.Fatalf("다른 글까지 지움:\n%s", got)

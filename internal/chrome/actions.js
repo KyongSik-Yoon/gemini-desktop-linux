@@ -53,14 +53,15 @@ async (page) => {
   // 따라오는 통신이 끝나고 조용해질 때까지 기다린다. 계속 통신하는 페이지는 3초만 본다.
   const pending = new Set();
   let lastBusy = 0;
-  page.on('request', (r) => {
+  const began = (r) => {
     if (!['document', 'stylesheet', 'script', 'xhr', 'fetch'].includes(r.resourceType())) return;
     pending.add(r);
     lastBusy = Date.now();
-  });
+  };
   const ended = (r) => { if (pending.delete(r)) lastBusy = Date.now(); };
-  page.on('requestfinished', ended);
-  page.on('requestfailed', ended);
+  // 탭은 다음 부름에도 이어 쓰므로 끝날 때 모두 뗀다.
+  const listeners = [['request', began], ['requestfinished', ended], ['requestfailed', ended]];
+  for (const [name, fn] of listeners) page.on(name, fn);
   const settle = async () => {
     const start = Date.now();
     await page.waitForLoadState('load', { timeout: 3000 }).catch(() => {});
@@ -239,7 +240,11 @@ async (page) => {
     }
     if (out.error) break;
   }
-  if (input.actions.length && out.code !== 'HIDDEN') await settle();
-  out.page = await read();
+  try {
+    if (input.actions.length && out.code !== 'HIDDEN') await settle();
+    out.page = await read();
+  } finally {
+    for (const [name, fn] of listeners) page.off(name, fn);
+  }
   return out;
 }
