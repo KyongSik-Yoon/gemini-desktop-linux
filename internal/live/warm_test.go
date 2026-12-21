@@ -50,10 +50,10 @@ func TestWarmConnectionIsUsed(t *testing.T) {
 		acts(p)
 	})
 	s := testStore(t)
-	s.warmAt(url, false)
-	s.warmAt(url, false) // 새것이면 또 열지 않는다
+	s.warmAt(url, Mode{})
+	s.warmAt(url, Mode{}) // 새것이면 또 열지 않는다
 	readyWarm(t, s)
-	if _, err := s.run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", false, Hooks{}); err != nil {
+	if _, err := s.run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", Mode{}, Hooks{}); err != nil {
 		t.Fatal(err)
 	}
 	if n := conns.Load(); n != 1 {
@@ -84,13 +84,13 @@ func TestDroppedWarmConnectionIsReplaced(t *testing.T) {
 				acts(p)
 			})
 			s := testStore(t)
-			s.warmAt(url, false)
+			s.warmAt(url, Mode{})
 			w := readyWarm(t, s)
 			if !dropAfterAsk {
 				<-w.conn.down
 			}
 			runner := &fakeRunner{}
-			if _, err := s.run(t.Context(), url, runner, "s", "계산해 줘", false, Hooks{}); err != nil {
+			if _, err := s.run(t.Context(), url, runner, "s", "계산해 줘", Mode{}, Hooks{}); err != nil {
 				t.Fatal(err)
 			}
 			if conns.Load() != 2 || len(runner.names) != 1 {
@@ -123,13 +123,13 @@ func TestWarmConnectionIsClosedWhenUnused(t *testing.T) {
 	}
 	s := testStore(t)
 
-	s.warmAt(url, false)
+	s.warmAt(url, Mode{})
 	s.Cool()
 	wait("창을 닫으면 연결도 닫아야 함")
 
-	s.warmAt(url, false)
+	s.warmAt(url, Mode{})
 	readyWarm(t, s)
-	if s.takeWarm(t.Context(), url, "다른 키", false) != nil {
+	if s.takeWarm(t.Context(), url, "다른 키", Mode{}) != nil {
 		t.Fatal("키가 바뀌면 미리 연 연결을 쓰지 않아야 함")
 	}
 	wait("키가 바뀌면 옛 연결을 닫아야 함")
@@ -137,7 +137,7 @@ func TestWarmConnectionIsClosedWhenUnused(t *testing.T) {
 	old := warmTTL
 	warmTTL = 50 * time.Millisecond
 	t.Cleanup(func() { warmTTL = old })
-	s.warmAt(url, false)
+	s.warmAt(url, Mode{})
 	wait("오래 안 쓰면 서버가 끊기 전에 닫아야 함")
 	if held(s) != nil {
 		t.Fatal("닫은 연결은 칸에서 빠져야 함")
@@ -146,7 +146,7 @@ func TestWarmConnectionIsClosedWhenUnused(t *testing.T) {
 	s.mu.Lock()
 	s.key = ""
 	s.mu.Unlock()
-	s.warmAt(url, false)
+	s.warmAt(url, Mode{})
 	if held(s) != nil {
 		t.Fatal("키가 없으면 미리 열지 않아야 함")
 	}
