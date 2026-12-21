@@ -2,6 +2,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -321,6 +322,33 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 		quiet  <-chan time.Time // 계획 모드에서 차례가 끝난 뒤 조용하면 끝낸다
 	)
 	defer budget.Stop()
+	var (
+		nameless bool  // 앞 창이 단추 이름을 안 알려 준다
+		did      []obj // 넘겨받을 모델에게 알려 줄, 지금까지 한 일
+	)
+	// handOver는 계획 모드로 하던 일을 생각하며 자리로 누르는 보통 빠른 모드로 넘긴다. 생각을 끈 모델은
+	// 이름 없이 자리로 누르면 자주 빗나간다(계산기에서 3번 다 실패).
+	handOver := func() error {
+		for more := true; more; {
+			select {
+			case ev := <-conn.events:
+				if ev.msg != nil {
+					used.add(ev.msg.usage())
+				}
+			default:
+				more = false
+			}
+		}
+		next, err := connect(ctx, url, key, false)
+		if err != nil {
+			return err
+		}
+		conn.close()
+		conn = next
+		plan, tried, nudged, nameless, seen, quiet, said = false, false, false, false, nil, nil, speech{}
+		return send(obj{"realtimeInput": obj{"text": prompt + handedOver(did)}})
+	}
+events:
 	for {
 		var ev event
 		select {
@@ -384,6 +412,12 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 					}()
 					return said.String(), nil
 				}
+				if plan && nameless && points(call.Args) {
+					if err := handOver(); err != nil {
+						return "", err
+					}
+					continue events
+				}
 				said.newPart = true
 				if calls++; calls > maxCalls {
 					return said.String(), fmt.Errorf("빠른 모드가 한 번에 할 수 있는 동작(%d번)을 넘겨 멈췄습니다", maxCalls)
@@ -416,10 +450,20 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 				if err != nil {
 					out = obj{"error": err.Error()}
 				}
+				if plan && call.Name != finishTool && call.Name != "take_screenshot" {
+					did = append(did, obj{"tool": call.Name, "args": call.Args, "completed": out["completed"], "error": out["error"]})
+				}
 				if plan && shot != nil && out != nil {
 					// 아이콘 단추처럼 사진에 글자가 없으면 모델이 이름을 몰라 자리로 찍다 빗나간다(실제로 봄).
-					if names := runner.FrontNames(ctx, sessionID); len(names) > 0 {
+					names := runner.FrontNames(ctx, sessionID)
+					nameless = len(names) == 0
+					if !nameless {
 						out["clickable_names"] = names
+					} else if out["error"] != nil {
+						if err := handOver(); err != nil {
+							return "", err
+						}
+						continue events
 					}
 				}
 				reply := obj{"id": call.ID, "name": call.Name, "response": out}
@@ -453,6 +497,32 @@ func (s *Store) run(ctx context.Context, url string, runner Runner, sessionID, p
 			}
 		}
 	}
+}
+
+// points는 이 호출이 앞 창의 어딘가를 짚어야 하는지다. 앱을 새로 여는 호출은 그 창을 보고 나서 정한다.
+func points(args map[string]any) bool {
+	list, _ := args["actions"].([]any)
+	for _, raw := range list {
+		action, _ := raw.(map[string]any)
+		switch textArg(action, "action") {
+		case "open_app":
+			return false
+		case "type", "press_key", "hotkey", "wait", "scroll":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// handedOver는 이어받는 모델에게 앞에서 한 일을 알리는 말이다. 모르면 같은 일을 두 번 한다.
+func handedOver(did []obj) string {
+	raw, err := json.Marshal(did)
+	if len(did) == 0 || err != nil {
+		return ""
+	}
+	return "\n\n(Note: this task was already started on this computer. Calls made so far, in order: " + string(raw) +
+		". \"completed\" is how many actions of that call took effect; if it is null and there is no error, all did. Do not repeat them. Take a screenshot first, then do only what is left.)"
 }
 
 // notStarted는 도구를 하나도 안 쓰고 끝내려 할 때 모델에게 하는 말이다.

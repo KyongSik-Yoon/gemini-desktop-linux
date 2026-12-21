@@ -895,7 +895,10 @@ def wait(seconds=1.0):
 # 연 앱은 이 스크립트와 데몬보다 오래 산다.
 # - 출력 통로를 물려주면 앱이 꺼질 때까지 도구 실행이 끝나지 않으므로 끊는다.
 # - 데몬 서비스 안에 두면 데몬을 다시 켤 때 앱도 함께 꺼지므로 별도 scope 로 옮긴다.
-_DETACHED = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+_DETACHED = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    # Qt 앱은 이 말을 들으면 PC 전체의 접근성 스위치 없이 자기 단추 이름을 알려 준다. 여는 앱에만 준다.
+    # 비슷한 QT_ACCESSIBILITY 는 크롬도 읽고 느려지므로 쓰지 않는다.
+    env=dict(os.environ, QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1"))
 
 def _own_scope(cmd):
     if shutil.which("systemd-run"):

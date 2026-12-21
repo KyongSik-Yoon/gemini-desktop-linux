@@ -94,7 +94,7 @@ if [[ -n "$go04_hits" ]]; then
 fi
 
 # [GO-05] PC 전체의 접근성 스위치를 켜는 코드 금지 (크롬이 느려지고 사용자가 알아채기 어렵다)
-if hits="$(rg -n 'toolkit-accessibility|force-renderer-accessibility|GNOME_ACCESSIBILITY|ScreenReaderEnabled|"IsEnabled", *"b", *("true"|[^" ])' internal/ cmd/ ui/src/ --glob '!*_test.go' 2>/dev/null || true)" && [[ -n "$hits" ]]; then
+if hits="$(rg -n 'toolkit-accessibility|force-renderer-accessibility|GNOME_ACCESSIBILITY|\bQT_ACCESSIBILITY *=|ACCESSIBILITY_ENABLED|ScreenReaderEnabled|"IsEnabled", *"b", *("true"|[^" ])' internal/ cmd/ ui/src/ --glob '!*_test.go' 2>/dev/null || true)" && [[ -n "$hits" ]]; then
   report_violation "GO-05" "PC의 접근성 스위치를 켜지 마세요 — 크롬 같은 앱이 느려집니다. 끄기(TurnOff)만 허용합니다." "$hits"
 fi
 

@@ -98,3 +98,79 @@ func TestWarmConnectionMatchesTheMode(t *testing.T) {
 		t.Fatalf("모드가 다른 미리 연 연결은 버리고 새로 열어야 함: %d번 연결", n)
 	}
 }
+
+// 이름을 안 알려 주는 앱에서 생각을 끈 모델이 자리로 누르면 빗나간다. 보통 빠른 모드가 이어받아야 한다.
+func TestPlanHandsNamelessAppsToFastMode(t *testing.T) {
+	const act = `{"toolCall":{"functionCalls":[{"id":"1","name":"computer_actions","args":{"actions":[%s]}}]}}`
+	const look = `{"toolCall":{"functionCalls":[{"id":"0","name":"take_screenshot","args":{}}]}}`
+	for name, tc := range map[string]struct {
+		first  []string // 계획 모델이 부르는 것
+		missed map[string]any
+		ran    string // 실제로 실행한 도구
+		note   string // 이어받는 모델이 알아야 하는 것
+	}{
+		"이름을 못 찾음": {
+			[]string{strings.Replace(act, "%s", `{"action":"open_app","name":"Slack"},{"action":"click","target":"Send"}`, 1)},
+			obj{"error": "no element named Send", "completed": 1}, "computer_actions,take_screenshot", `"completed":1`,
+		},
+		"자리로 누르려 함": {
+			[]string{look, strings.Replace(act, "%s", `{"action":"click","x":10,"y":10}`, 1)},
+			nil, "take_screenshot,take_screenshot", "",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			url, conns := liveServer(t, func(p *peer, n int32) {
+				model := p.recv()["setup"].(map[string]any)["model"]
+				p.send(`{"setupComplete":{}}`)
+				text, _ := p.recv()["realtimeInput"].(map[string]any)["text"].(string)
+				if n == 1 {
+					for i, call := range tc.first {
+						p.send(call)
+						if i < len(tc.first)-1 {
+							p.recv()
+						}
+					}
+					p.recv()
+					return
+				}
+				if model != "models/gemini-live-1" || !strings.HasPrefix(text, "계산해 줘") || !strings.Contains(text, tc.note) || (tc.note == "") != (text == "계산해 줘") {
+					t.Errorf("보통 빠른 모드가 부탁과 한 일을 받아야 함: %v %q", model, text)
+				}
+				p.send(look)
+				p.recv()
+				p.send(`{"serverContent":{"outputTranscription":{"text":"보냈어요."}}}`)
+				p.send(`{"serverContent":{"turnComplete":true}}`)
+				p.recv()
+			})
+			runner := &fakeRunner{nameless: true, missed: tc.missed}
+			got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", true, Hooks{})
+			if err != nil || got != "보냈어요." || conns.Load() != 2 || strings.Join(runner.names, ",") != tc.ran {
+				t.Fatalf("got=%q err=%v 연결=%d 실행=%v", got, err, conns.Load(), runner.names)
+			}
+			if last := runner.seen[len(runner.seen)-1]; last != nil {
+				t.Error("이어받은 모델은 앞 모델이 본 사진의 자리를 쓰면 안 됨")
+			}
+		})
+	}
+}
+
+// 키보드만 쓰는 일은 이름이 없어도 잘 된다. 넘기면 느려지기만 한다.
+func TestPlanKeepsKeyboardWorkInNamelessApps(t *testing.T) {
+	url := startServer(t, func(p *peer) {
+		for _, keys := range []string{`{"action":"open_app","name":"Slack"},{"action":"type","text":"1"}`, `{"action":"press_key","key":"Return"}`} {
+			p.send(`{"toolCall":{"functionCalls":[{"id":"1","name":"computer_actions","args":{"actions":[` + keys + `]}}]}}`)
+			p.recv()
+		}
+		p.send(`{"toolCall":{"functionCalls":[{"id":"2","name":"finish","args":{"answer":"됐어요."}}]}}`)
+		p.recv()
+	})
+	settleTime = 50 * time.Millisecond
+	t.Cleanup(func() { settleTime = 6 * time.Second })
+	used := make(chan struct{})
+	runner := &fakeRunner{nameless: true}
+	got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", true, Hooks{Used: func() { close(used) }})
+	if err != nil || got != "됐어요." || len(runner.names) != 2 {
+		t.Fatalf("got=%q err=%v names=%v", got, err, runner.names)
+	}
+	<-used
+}
