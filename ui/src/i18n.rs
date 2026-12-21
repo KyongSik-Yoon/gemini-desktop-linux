@@ -1763,6 +1763,71 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "PC のアクセシビリティ機能がオンのため、Chrome などのアプリが遅くなることがあります。このアプリがオンにしたものではありません。スクリーンリーダーを使わない場合は、PC の設定でオフにしてください",
             "电脑的无障碍功能已开启，可能会使 Chrome 等应用变慢。这不是由此应用开启的。如果您不使用屏幕阅读器，请在电脑设置中关闭",
         ),
+        "크롬에서 작업 중…" => (
+            "Working in Chrome…",
+            "Chrome で作業中…",
+            "正在 Chrome 中操作…",
+        ),
+        "크롬 조종(실험)" => (
+            "Chrome control (experimental)",
+            "Chrome 操作（試験運用）",
+            "Chrome 控制（实验）",
+        ),
+        "크롬에 새 탭을 열어 웹 페이지에서 작업합니다. 쓰던 탭은 만지지 않습니다" => (
+            "Works on web pages in a new Chrome tab. It does not touch the tabs you are using",
+            "Chrome の新しいタブでウェブページを操作します。使用中のタブには触れません",
+            "在 Chrome 的新标签页中操作网页，不会触碰您正在使用的标签页",
+        ),
+        "크롬 조종(실험)을 켤까요?" => (
+            "Turn on Chrome control (experimental)?",
+            "Chrome 操作（試験運用）をオンにしますか？",
+            "要开启 Chrome 控制（实验）吗？",
+        ),
+        "Gemini가 내 크롬에 새 탭을 열고 웹 페이지를 읽고 누릅니다. 로그인된 사이트도 허락 없이 쓸 수 있고, 페이지 내용이 Google로 전송됩니다. 이미 열어 둔 탭은 만지지 않고, 비밀번호와 카드 번호는 넣지 않습니다. 언제든지 멈출 수 있습니다." => (
+            "Gemini opens a new tab in your Chrome and reads and clicks web pages. It can use sites you are signed in to without asking, and the page content is sent to Google. It does not touch tabs you already have open and never enters passwords or card numbers. You can stop it at any time.",
+            "Gemini がお使いの Chrome に新しいタブを開き、ウェブページを読んでクリックします。ログイン済みのサイトも確認なしで使えます。ページの内容は Google に送信されます。すでに開いているタブには触れず、パスワードやカード番号は入力しません。いつでも停止できます。",
+            "Gemini 会在您的 Chrome 中打开新标签页，读取并点击网页。它可以不经询问使用您已登录的网站，网页内容会发送给 Google。它不会触碰您已打开的标签页，也不会输入密码或卡号。您可以随时停止。",
+        ),
+        "크롬에 Playwright Extension이 없습니다. 먼저 설치해 주세요" => (
+            "Chrome does not have the Playwright Extension. Install it first",
+            "Chrome に Playwright Extension がありません。先にインストールしてください",
+            "Chrome 中没有 Playwright Extension，请先安装",
+        ),
+        "확장 설치 화면 열기" => (
+            "Get the extension",
+            "拡張機能を入手",
+            "获取扩展程序",
+        ),
+        "Node.js가 없습니다. 설치한 뒤 데몬을 다시 시작해 주세요" => (
+            "Node.js is missing. Install it, then restart the daemon",
+            "Node.js がありません。インストールしてからデーモンを再起動してください",
+            "缺少 Node.js，请安装后重启守护进程",
+        ),
+        "Node.js 화면 열기" => (
+            "Open Node.js site",
+            "Node.js のサイトを開く",
+            "打开 Node.js 网站",
+        ),
+        "크롬 열쇠가 저장되어 있습니다" => (
+            "Chrome key saved",
+            "Chrome のキーを保存済みです",
+            "已保存 Chrome 密钥",
+        ),
+        "열쇠 지우기" => (
+            "Remove Chrome key",
+            "Chrome のキーを削除",
+            "删除 Chrome 密钥",
+        ),
+        "크롬 열쇠" => (
+            "Chrome key",
+            "Chrome のキー",
+            "Chrome 密钥",
+        ),
+        "크롬 도구 막대에서 Playwright Extension을 누르면 열쇠가 나옵니다. 그대로 복사해 넣어 주세요. 열쇠는 이 컴퓨터에만 저장됩니다." => (
+            "Click Playwright Extension in the Chrome toolbar to see the key, then copy it here as is. The key is stored only on this computer.",
+            "Chrome のツールバーで Playwright Extension をクリックするとキーが表示されます。そのままコピーして入力してください。キーはこのコンピューターにのみ保存されます。",
+            "点击 Chrome 工具栏中的 Playwright Extension 即可看到密钥，请原样复制到这里。密钥仅保存在此电脑上。",
+        ),
         "이 PC에서는 단추 이름을 읽을 수 없어 보통 빠른 모드로 작업합니다" => (
             "Button names cannot be read on this PC, so it works like normal fast mode",
             "この PC ではボタン名を読めないため、通常の高速モードで作業します",
