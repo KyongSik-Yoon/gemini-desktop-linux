@@ -25,7 +25,7 @@ func (d *Daemon) RunFastComputerUse(ctx context.Context, prompt string, onText f
 		// 여기서 문지기의 EndTurn 도 불려 "한 번 허용"이 사라진다.
 		d.recordToolEvent(robin.ToolExecEvent{SessionID: sid, ToolName: "fast_mode", Phase: "turn_completed"})
 	}()
-	return d.live.Run(ctx, d.executor, sid, prompt, planReady(set), live.Hooks{
+	return d.live.Run(ctx, d.executor, sid, prompt, d.fastMode(set), live.Hooks{
 		Text: onText,
 		Used: func() { d.notifyStatusChanged("computer_use") }, // 바뀐 사용량을 화면에 알린다
 		Tool: func(name string, done bool, err error) {
@@ -41,9 +41,9 @@ func (d *Daemon) RunFastComputerUse(ctx context.Context, prompt string, onText f
 	})
 }
 
-// planReady는 계획 모드로 할지다. 이름을 읽을 도우미가 없으면 생각을 끄면 덜 정확하므로 보통 빠른 모드로 한다.
-func planReady(set config.ComputerUseConfig) bool {
-	return set.FastPlan && cua.NamesReady()
+// fastMode는 빠른 모드를 어떻게 돌릴지다. 이름을 읽을 도우미가 없는데 생각을 끄면 덜 정확하므로 그때는 계획 모드로 하지 않는다.
+func (d *Daemon) fastMode(set config.ComputerUseConfig) live.Mode {
+	return live.Mode{Plan: set.FastPlan && cua.NamesReady(), Web: d.ComputerUse().AdvertiseWeb()}
 }
 
 // WarmFastComputerUse는 작은 창이 열리면 빠른 모드 연결을 미리 열고, 부탁 없이 닫히면 닫는다.
@@ -54,7 +54,7 @@ func (d *Daemon) WarmFastComputerUse(on bool) {
 		return
 	}
 	if set := d.cfg.GetComputerUse(); set.Enabled && set.FastMode {
-		d.live.Warm(planReady(set))
+		d.live.Warm(d.fastMode(set))
 	}
 }
 

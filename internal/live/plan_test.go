@@ -1,14 +1,15 @@
 package live
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 )
 
-func setupParts(t *testing.T, plan bool) (model, text string, gen obj, item obj) {
+func setupParts(t *testing.T, mode Mode) (model, text string, gen obj, item obj) {
 	t.Helper()
-	s := setupMessage(plan)["setup"].(obj)
+	s := setupMessage(mode)["setup"].(obj)
 	gen = s["generationConfig"].(obj)
 	text = s["systemInstruction"].(obj)["parts"].([]obj)[0]["text"].(string)
 	for _, f := range s["tools"].([]obj)[0]["functionDeclarations"].([]obj) {
@@ -20,7 +21,7 @@ func setupParts(t *testing.T, plan bool) (model, text string, gen obj, item obj)
 }
 
 func TestPlanModeSetup(t *testing.T) {
-	model, text, gen, item := setupParts(t, true)
+	model, text, gen, item := setupParts(t, Mode{Plan: true})
 	if model != "models/gemini-4-live" || gen["thinkingConfig"] != nil {
 		t.Fatalf("계획 모드는 생각을 끈 gemini-4-live 여야 함: %s %v", model, gen)
 	}
@@ -31,7 +32,7 @@ func TestPlanModeSetup(t *testing.T) {
 		t.Fatal("동작에 target 이 있어야 함")
 	}
 
-	model, text, gen, item = setupParts(t, false)
+	model, text, gen, item = setupParts(t, Mode{})
 	if model != "models/gemini-live-1" || gen["thinkingConfig"] == nil || text != instruction || item["target"] != nil {
 		t.Fatalf("보통 빠른 모드는 그대로여야 함: %s %v", model, gen)
 	}
@@ -66,7 +67,7 @@ func TestPlanRunKeepsGoingAfterEachTurnEnds(t *testing.T) {
 	})
 	runner := &fakeRunner{delay: 50 * time.Millisecond}
 	start := time.Now()
-	got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", true, Hooks{})
+	got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", Mode{Plan: true}, Hooks{})
 	if err != nil || got != "46이에요." || len(runner.names) != 3 {
 		t.Fatalf("세 번 다 하고 끝나야 함: got=%q err=%v names=%v", got, err, runner.names)
 	}
@@ -89,9 +90,9 @@ func TestWarmConnectionMatchesTheMode(t *testing.T) {
 		acts(p)
 	})
 	s := testStore(t)
-	s.warmAt(url, true)
+	s.warmAt(url, Mode{Plan: true})
 	readyWarm(t, s)
-	if _, err := s.run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", false, Hooks{}); err != nil {
+	if _, err := s.run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", Mode{}, Hooks{}); err != nil {
 		t.Fatal(err)
 	}
 	if n := conns.Load(); n != 2 || <-models != "models/gemini-4-live" || <-models != "models/gemini-live-1" {
@@ -143,7 +144,7 @@ func TestPlanHandsNamelessAppsToFastMode(t *testing.T) {
 				p.recv()
 			})
 			runner := &fakeRunner{nameless: true, missed: tc.missed}
-			got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", true, Hooks{})
+			got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", Mode{Plan: true}, Hooks{})
 			if err != nil || got != "보냈어요." || conns.Load() != 2 || strings.Join(runner.names, ",") != tc.ran {
 				t.Fatalf("got=%q err=%v 연결=%d 실행=%v", got, err, conns.Load(), runner.names)
 			}
@@ -168,9 +169,23 @@ func TestPlanKeepsKeyboardWorkInNamelessApps(t *testing.T) {
 	t.Cleanup(func() { settleTime = 6 * time.Second })
 	used := make(chan struct{})
 	runner := &fakeRunner{nameless: true}
-	got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", true, Hooks{Used: func() { close(used) }})
+	got, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", Mode{Plan: true}, Hooks{Used: func() { close(used) }})
 	if err != nil || got != "됐어요." || len(runner.names) != 2 {
 		t.Fatalf("got=%q err=%v names=%v", got, err, runner.names)
 	}
 	<-used
+}
+
+func TestWebToolOnlyWhenChromeIsOn(t *testing.T) {
+	for _, plan := range []bool{false, true} {
+		for _, web := range []bool{false, true} {
+			raw, err := json.Marshal(setupMessage(Mode{Plan: plan, Web: web}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(raw), "web_actions"); got != web {
+				t.Fatalf("계획=%v 크롬=%v 인데 web_actions 가 보임=%v", plan, web, got)
+			}
+		}
+	}
 }

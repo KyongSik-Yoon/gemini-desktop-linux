@@ -195,7 +195,7 @@ func TestRunActsAndReadsThePicture(t *testing.T) {
 	})
 	s, runner := testStore(t), &fakeRunner{}
 	var texts, tools []string
-	got, err := s.run(t.Context(), url, runner, "fast-1", "계산해 줘", false, Hooks{
+	got, err := s.run(t.Context(), url, runner, "fast-1", "계산해 줘", Mode{}, Hooks{
 		Text: func(all string) error { texts = append(texts, all); return nil },
 		Tool: func(name string, done bool, _ error) { tools = append(tools, name) },
 	})
@@ -253,7 +253,7 @@ func TestRunEndsWithTheWrittenAnswer(t *testing.T) {
 	s, runner := testStore(t), &fakeRunner{delay: 100 * time.Millisecond}
 	var last string
 	used := make(chan struct{})
-	got, err := s.run(t.Context(), url, runner, "s", "계산해 줘", false, Hooks{
+	got, err := s.run(t.Context(), url, runner, "s", "계산해 줘", Mode{}, Hooks{
 		Text: func(all string) error { last = all; return nil },
 		Used: func() { close(used) },
 	})
@@ -293,12 +293,12 @@ func TestRunAsksOnceToUseTheComputer(t *testing.T) {
 	} {
 		// 다시 시켜도 화면이 필요 없다고 하면 그 답을 받는다.
 		url := startServer(t, func(p *peer) { script(p); p.send(idle); p.recv() })
-		if got, err := testStore(t).run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", false, Hooks{}); err != nil || got != "4입니다." {
+		if got, err := testStore(t).run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", Mode{}, Hooks{}); err != nil || got != "4입니다." {
 			t.Errorf("%s: got=%q err=%v", name, got, err)
 		}
 		url = startServer(t, func(p *peer) { script(p); p.send(openCall); p.recv(); p.send(idle); p.recv() })
 		runner := &fakeRunner{}
-		if _, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", false, Hooks{}); err != nil || len(runner.names) != 1 {
+		if _, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", Mode{}, Hooks{}); err != nil || len(runner.names) != 1 {
 			t.Errorf("%s: names=%v err=%v", name, runner.names, err)
 		}
 	}
@@ -306,7 +306,7 @@ func TestRunAsksOnceToUseTheComputer(t *testing.T) {
 
 func TestRunStopsForTheUser(t *testing.T) {
 	url := startServer(t, func(p *peer) { p.send(openCall); p.recv() })
-	if _, err := testStore(t).run(t.Context(), url, &fakeRunner{err: computeruse.ErrStopped}, "s", "계산해 줘", false, Hooks{}); !errors.Is(err, computeruse.ErrStopped) {
+	if _, err := testStore(t).run(t.Context(), url, &fakeRunner{err: computeruse.ErrStopped}, "s", "계산해 줘", Mode{}, Hooks{}); !errors.Is(err, computeruse.ErrStopped) {
 		t.Fatalf("멈추기를 누르면 바로 끝나야 함: %v", err)
 	}
 
@@ -314,7 +314,7 @@ func TestRunStopsForTheUser(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := testStore(t).run(ctx, url, &fakeRunner{block: true}, "s", "계산해 줘", false, Hooks{}); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
+	if _, err := testStore(t).run(ctx, url, &fakeRunner{block: true}, "s", "계산해 줘", Mode{}, Hooks{}); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 		t.Fatalf("창을 닫으면 하던 동작도 멈춰야 함: %v %s", err, time.Since(start))
 	}
 }
@@ -329,7 +329,7 @@ func TestRunTellsTheModelWhyAToolFailed(t *testing.T) {
 		p.send(`{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"}}`)
 		p.recv()
 	})
-	if _, err := testStore(t).run(t.Context(), url, &fakeRunner{err: errors.New("거절")}, "s", "계산해 줘", false, Hooks{}); err != nil {
+	if _, err := testStore(t).run(t.Context(), url, &fakeRunner{err: errors.New("거절")}, "s", "계산해 줘", Mode{}, Hooks{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -343,7 +343,7 @@ func TestRunLimitsCalls(t *testing.T) {
 		}
 	})
 	runner := &fakeRunner{err: errors.New("안 됨")}
-	if _, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", false, Hooks{}); err == nil || len(runner.names) != maxCalls {
+	if _, err := testStore(t).run(t.Context(), url, runner, "s", "계산해 줘", Mode{}, Hooks{}); err == nil || len(runner.names) != maxCalls {
 		t.Fatalf("정한 횟수에서 멈춰야 함: %d %v", len(runner.names), err)
 	}
 }
@@ -365,10 +365,10 @@ func TestServerErrorsBecomePlainWords(t *testing.T) {
 		}
 	}
 	url := startServer(t, func(p *peer) { p.closeWith(1011, "prepay balance is empty") })
-	if _, err := testStore(t).run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", false, Hooks{}); err != ErrNoCredit {
+	if _, err := testStore(t).run(t.Context(), url, &fakeRunner{}, "s", "계산해 줘", Mode{}, Hooks{}); err != ErrNoCredit {
 		t.Fatalf("닫힌 이유를 읽어야 함: %v", err)
 	}
-	if _, err := openStore(t.TempDir(), "", time.Now).Run(t.Context(), &fakeRunner{}, "s", "x", false, Hooks{}); err != ErrNoKey {
+	if _, err := openStore(t.TempDir(), "", time.Now).Run(t.Context(), &fakeRunner{}, "s", "x", Mode{}, Hooks{}); err != ErrNoKey {
 		t.Fatalf("키가 없으면 연결하지 않아야 함: %v", err)
 	}
 }

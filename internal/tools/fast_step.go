@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/chrome"
 	"github.com/sam/gemini-remote-linux/internal/computeruse"
 	"github.com/sam/gemini-remote-linux/internal/cua"
 )
@@ -72,6 +73,9 @@ func (e *Executor) FastStep(ctx context.Context, sessionID, name string, args ma
 	display := 0
 	out := map[string]any{}
 	switch name {
+	case chrome.Tool: // 뒤에 있는 탭이라 사진에 안 나온다. 페이지 글만 준다
+		out, err := e.runWebActions(ctx, sessionID, args)
+		return out, nil, err
 	case "take_screenshot":
 		if v, ok := args["display"].(float64); ok {
 			display = int(v)
