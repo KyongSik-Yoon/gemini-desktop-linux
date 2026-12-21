@@ -606,3 +606,28 @@ func TestWebStopsLikeEverythingElse(t *testing.T) {
 	p.Done()
 	wantErr(t, beginWeb(g, "a"), "USER_STOPPED")
 }
+
+// 크롬은 숨은 .desktop 을 하나 더 둔다. 설정에서 고른 것이 창과 여는 이름에 모두 통해야 한다.
+func TestBlockWorksWhenAnAppHasAHiddenTwin(t *testing.T) {
+	g, scr := newTestGuard(t)
+	dir := g.catalog.dirs[0]
+	writeDesktop(t, dir, "com.google.Chrome", "Name=Google Chrome\nStartupWMClass=google-chrome\nNoDisplay=true\nExec=/usr/bin/google-chrome-stable\n")
+	writeDesktop(t, dir, "google-chrome", "Name=Google Chrome\nStartupWMClass=Google-chrome\nExec=/usr/bin/google-chrome-stable %U\n")
+	g.SetChrome(&fakeChrome{key: true})
+	picked := App{}
+	for _, app := range g.Apps() {
+		if app.Name == "Google Chrome" {
+			picked = app
+		}
+	}
+	if err := g.UpdateSettings(SettingsPatch{Enabled: set(true), Chrome: set(true), BlockedApps: &[]App{picked}}); err != nil {
+		t.Fatal(err)
+	}
+	scr.Windows = []cua.Window{{Class: "google-chrome", W: 1000, H: 1000, Focused: true}}
+	wantErr(t, typeKey(g, "a"), "the user blocked Google Chrome")
+	wantErr(t, beginWeb(g, "a"), "the user blocked Google Chrome")
+	for _, name := range []string{"Google Chrome", "google-chrome", "com.google.Chrome"} {
+		_, err := g.Begin(context.Background(), "a", "open_app", map[string]any{"AppName": name})
+		wantErr(t, err, "the user blocked Google Chrome")
+	}
+}
