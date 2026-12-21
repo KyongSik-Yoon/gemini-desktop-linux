@@ -80,6 +80,7 @@ type UIPreferences struct {
 	PersonalIntelligence bool   `json:"personal_intelligence"`
 	CustomInstructions   string `json:"custom_instructions,omitempty"`
 	CloseToTray          *bool  `json:"close_to_tray,omitempty"`
+	StartInTaskMode      bool   `json:"start_in_task_mode"`      // 앱을 켤 때와 새 채팅을 태스크 모드로 시작
 	SidebarWidth         int    `json:"sidebar_width,omitempty"` // 0이면 UI 기본값(284px) 사용
 	// 어디서나 부르는 작은 창이 보통 모드에서 쓸 모델과 사고 수준. 없으면 앱에서 고른 것을 따른다.
 	QuickModelID       string              `json:"quick_model_id,omitempty"`
@@ -232,6 +233,9 @@ func (st *WorkspaceStore) PatchPreferences(patch map[string]any) (UIPreferences,
 	if v, ok := patch["close_to_tray"].(bool); ok {
 		b := v
 		st.prefs.CloseToTray = &b
+	}
+	if v, ok := patch["start_in_task_mode"].(bool); ok {
+		st.prefs.StartInTaskMode = v
 	}
 	if v, ok := patch["sidebar_width"].(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
 		w := int(math.Round(v))

@@ -731,63 +731,41 @@ impl App {
             })
         };
 
-        let pi_on = self.personal_intelligence;
-        let pi_btn = button(
-            text(if pi_on { t(loc, "켜짐") } else { t(loc, "꺼짐") })
-                .size(12)
-                .font(font_medium())
-                .color(if pi_on { accent } else { text_secondary }),
-        )
-        .on_press(Message::TogglePersonalIntelligence)
-        .padding([4, 12])
-        .style(move |_, status| {
-            let hovered = matches!(status, button::Status::Hovered);
-            button::Style {
-                background: Some(Background::Color(if pi_on {
-                    accent_soft
-                } else if hovered {
-                    bg_hover
-                } else {
-                    bg_composer
-                })),
-                text_color: if pi_on { accent } else { text_secondary },
-                border: Border {
-                    radius: 10.0.into(),
-                    width: 1.0,
-                    color: if pi_on { accent } else { border_subtle },
-                },
-                ..button::Style::default()
-            }
-        });
-
-        let tray_on = self.close_to_tray;
-        let tray_btn = button(
-            text(if tray_on { t(loc, "켜짐") } else { t(loc, "꺼짐") })
-                .size(12)
-                .font(font_medium())
-                .color(if tray_on { accent } else { text_secondary }),
-        )
-        .on_press(Message::ToggleCloseToTray)
-        .padding([4, 12])
-        .style(move |_, status| {
-            let hovered = matches!(status, button::Status::Hovered);
-            button::Style {
-                background: Some(Background::Color(if tray_on {
-                    accent_soft
-                } else if hovered {
-                    bg_hover
-                } else {
-                    bg_composer
-                })),
-                text_color: if tray_on { accent } else { text_secondary },
-                border: Border {
-                    radius: 10.0.into(),
-                    width: 1.0,
-                    color: if tray_on { accent } else { border_subtle },
-                },
-                ..button::Style::default()
-            }
-        });
+        let on_off_btn = |on: bool, msg: Message| {
+            button(
+                text(if on { t(loc, "켜짐") } else { t(loc, "꺼짐") })
+                    .size(12)
+                    .font(font_medium())
+                    .color(if on { accent } else { text_secondary }),
+            )
+            .on_press(msg)
+            .padding([4, 12])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(if on {
+                        accent_soft
+                    } else if hovered {
+                        bg_hover
+                    } else {
+                        bg_composer
+                    })),
+                    text_color: if on { accent } else { text_secondary },
+                    border: Border {
+                        radius: 10.0.into(),
+                        width: 1.0,
+                        color: if on { accent } else { border_subtle },
+                    },
+                    ..button::Style::default()
+                }
+            })
+        };
+        let pi_btn = on_off_btn(
+            self.personal_intelligence,
+            Message::TogglePersonalIntelligence,
+        );
+        let tray_btn = on_off_btn(self.close_to_tray, Message::ToggleCloseToTray);
+        let task_btn = on_off_btn(self.start_in_task_mode, Message::ToggleStartInTaskMode);
 
         let prefs_card = container(
             column![
@@ -832,6 +810,24 @@ impl App {
                     .spacing(2),
                     space::horizontal(),
                     tray_btn,
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text(t(loc, "태스크 모드로 시작"))
+                            .size(13)
+                            .font(font_medium())
+                            .color(text_strong),
+                        text(t(
+                            loc,
+                            "앱을 켜거나 새 채팅을 열 때 태스크 모드로 시작합니다.",
+                        ))
+                            .size(11.5)
+                            .color(text_muted),
+                    ]
+                    .spacing(2),
+                    space::horizontal(),
+                    task_btn,
                 ]
                 .align_y(Alignment::Center),
                 row![

@@ -603,6 +603,10 @@ pub(crate) struct App {
     pub(crate) composer: text_editor::Content,
     pub(crate) composer_has_text: bool,
     pub(crate) composer_mode: ComposerMode,
+    /// 앱을 켤 때와 새 채팅을 태스크 모드로 시작한다(설정).
+    pub(crate) start_in_task_mode: bool,
+    /// 시작 모드는 켤 때 한 번만 맞춘다. 데몬에 다시 붙을 때 쓰던 모드를 바꾸지 않는다.
+    start_mode_applied: bool,
     pub(crate) attached_files: Vec<PathBuf>,
     pub(crate) file_hovering: bool,
     pub(crate) temporary_chat: bool,
@@ -657,6 +661,7 @@ pub(crate) enum Message {
     WindowClosed(window::Id),
     TrayEventReceived(tray::TrayEvent),
     ToggleCloseToTray,
+    ToggleStartInTaskMode,
 
     // 초기 및 동기화 응답
     HealthLoaded(Result<HealthResponse, String>),
@@ -1084,6 +1089,8 @@ impl App {
             composer: text_editor::Content::new(),
             composer_has_text: false,
             composer_mode: ComposerMode::Chat,
+            start_in_task_mode: false,
+            start_mode_applied: false,
             attached_files: Vec::new(),
             file_hovering: false,
             temporary_chat: false,
@@ -1275,6 +1282,13 @@ impl App {
         self.clear_canvas_caches();
     }
 
+    /// 그림 만들기·기억 가져오기처럼 입력창을 거치지 않는 부탁을 새 채팅으로 보낼 준비를 한다.
+    /// 태스크 모드로 두면 고른 PC에 시키는 일이 되므로 늘 채팅으로 보낸다.
+    fn reset_for_page_prompt(&mut self, clear_bot: bool) {
+        self.reset_chat_state(clear_bot);
+        self.composer_mode = ComposerMode::Chat;
+    }
+
     fn reset_chat_state(&mut self, clear_bot: bool) {
         self.cancel_active_stream();
         self.active_section = ActiveSection::Chat;
@@ -1303,6 +1317,17 @@ impl App {
         self.preserve_scroll_on_turns_load = false;
         self.error_banner = None;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
+    }
+
+    /// 빈 새 채팅을 설정한 시작 모드로 맞춘다. 설정이 꺼져 있으면 지금 모드를 그대로 둔다.
+    fn apply_start_mode(&mut self) {
+        let blank = self.active_conv_id.is_none()
+            && !self.active_conv_is_monothread
+            && self.messages.is_empty();
+        if self.start_in_task_mode && blank && self.composer_mode != ComposerMode::Task {
+            self.composer_mode = ComposerMode::Task;
+            self.welcome_glow_cache.clear();
+        }
     }
 
     fn clear_canvas_caches(&mut self) {
@@ -1903,6 +1928,23 @@ impl App {
                     Message::PreferencesSaved,
                 )
             }
+            Message::ToggleStartInTaskMode => {
+                self.start_in_task_mode = !self.start_in_task_mode;
+                self.apply_start_mode();
+                let enabled = self.start_in_task_mode;
+                self.show_toast(t(
+                    self.locale,
+                    if enabled {
+                        "새 채팅을 태스크 모드로 시작합니다"
+                    } else {
+                        "새 채팅이 마지막에 쓴 모드를 따릅니다"
+                    },
+                ));
+                Task::perform(
+                    ipc::save_preferences(serde_json::json!({ "start_in_task_mode": enabled })),
+                    Message::PreferencesSaved,
+                )
+            }
             Message::Tick => {
                 if self.voice_recorder.is_some() {
                     self.recording_seconds = self.recording_seconds.saturating_add(1);
@@ -2489,6 +2531,10 @@ impl App {
                 self.personal_intelligence = prefs.personal_intelligence;
                 self.custom_instructions_draft = prefs.custom_instructions;
                 self.close_to_tray = prefs.close_to_tray;
+                self.start_in_task_mode = prefs.start_in_task_mode;
+                if !std::mem::replace(&mut self.start_mode_applied, true) {
+                    self.apply_start_mode();
+                }
                 if prefs.sidebar_width > 0 {
                     self.sidebar_width =
                         clamp_sidebar_width(prefs.sidebar_width as f32, self.window_width);
@@ -3316,6 +3362,7 @@ impl App {
             Message::NewChat => {
                 self.model_menu_open = false;
                 self.reset_chat_state(true);
+                self.apply_start_mode();
                 Task::none()
             }
             Message::SelectSearchHit(conv_id, title, request_id) => {
@@ -4346,7 +4393,7 @@ impl App {
                 self.image_prompt_draft.clear();
                 self.image_aspect_open = false;
                 self.image_style_open = false;
-                self.reset_chat_state(true);
+                self.reset_for_page_prompt(true);
                 self.selected_feature_mode = FEATURE_MODE_IMAGE;
                 let style_label = t(self.locale, &self.image_style);
                 let full_prompt = match self.locale {
@@ -4407,7 +4454,7 @@ impl App {
                     return Task::none();
                 }
                 self.video_prompt_draft.clear();
-                self.reset_chat_state(true);
+                self.reset_for_page_prompt(true);
                 self.selected_feature_mode = FEATURE_MODE_VIDEO;
                 let dur_label = t(self.locale, &self.video_duration);
                 let is_gif = self.video_format == "gif";
@@ -4468,7 +4515,7 @@ impl App {
                 self.dispatch_prompt(full_prompt, Vec::new())
             }
             Message::StartBotPrompt(bot_id, prompt) => {
-                self.reset_chat_state(false);
+                self.reset_for_page_prompt(false);
                 self.active_bot_id = Some(bot_id);
                 self.dispatch_prompt(prompt, Vec::new())
             }
@@ -4478,7 +4525,7 @@ impl App {
                 Task::none()
             }
             Message::StartFeaturePrompt(fmode, prompt) => {
-                self.reset_chat_state(true);
+                self.reset_for_page_prompt(true);
                 self.selected_feature_mode = fmode;
                 self.dispatch_prompt(prompt, Vec::new())
             }
@@ -4668,7 +4715,7 @@ impl App {
                 }
                 self.import_memory_draft.clear();
                 self.settings_modal_open = false;
-                self.reset_chat_state(true);
+                self.reset_for_page_prompt(true);
                 let prompt = format!("Remember the following about me:\n\n{raw}");
                 self.dispatch_prompt(prompt, Vec::new())
             }
@@ -6332,9 +6379,9 @@ fn usage_bucket_sort_key(b: &ipc::UsageBucket) -> i32 {
 #[cfg(test)]
 mod url_safety_tests {
     use super::{
-        App, ChatMessage, ChatStreamChunk, ChatViewport, Locale, Message, RemoteEvent,
-        SIDEBAR_DEFAULT_WIDTH,
-        SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, StreamEvent, capture, civil_from_days,
+        App, ChatMessage, ChatStreamChunk, ChatViewport, ComposerMode, FEATURE_MODE_CANVAS, Locale,
+        Message, RemoteEvent, SIDEBAR_DEFAULT_WIDTH,
+        SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, StreamEvent, UIPreferences, capture, civil_from_days,
         clamp_sidebar_width, format_turn_timestamp, ipc::ToolExecEvent, is_safe_external_url,
         parse_tz_offset_hhmm, sidebar_text_units,
     };
@@ -6362,6 +6409,77 @@ mod url_safety_tests {
             segment_breaks: Vec::new(),
             collapsed_browsers: Vec::new(),
             done: false,
+        }
+    }
+
+    #[test]
+    fn 태스크_모드로_시작_설정은_켤_때와_새_채팅에만_적용된다() {
+        let prefs = |on: bool| {
+            Message::PreferencesLoaded(Ok(UIPreferences {
+                start_in_task_mode: on,
+                ..Default::default()
+            }))
+        };
+
+        // 꺼져 있으면 예전 그대로: 채팅으로 켜지고, 새 채팅은 쓰던 모드를 따른다.
+        let (mut app, _) = App::new(true);
+        let _ = app.update(prefs(false));
+        assert!(app.composer_mode == ComposerMode::Chat);
+        let _ = app.update(Message::SetComposerMode(ComposerMode::Task));
+        let _ = app.update(Message::NewChat);
+        assert!(app.composer_mode == ComposerMode::Task);
+
+        // 켜져 있으면 태스크로 켜진다. 기존 대화는 채팅으로 열고, 새 채팅은 다시 태스크다.
+        let (mut app, _) = App::new(true);
+        let _ = app.update(prefs(true));
+        assert!(app.composer_mode == ComposerMode::Task);
+        let _ = app.update(Message::SelectConversation("c_1".into(), "대화".into()));
+        assert!(app.composer_mode == ComposerMode::Chat);
+        let _ = app.update(Message::NewChat);
+        assert!(app.composer_mode == ComposerMode::Task);
+
+        // 직접 채팅으로 바꾼 뒤 데몬에 다시 붙어 설정을 또 읽어도 모드를 바꾸지 않는다.
+        let _ = app.update(Message::SetComposerMode(ComposerMode::Chat));
+        let _ = app.update(prefs(true));
+        assert!(app.composer_mode == ComposerMode::Chat);
+
+        // 설정이 늦게 도착했을 때 이미 연 대화는 건드리지 않는다.
+        let (mut app, _) = App::new(true);
+        let _ = app.update(Message::SelectConversation("c_1".into(), "대화".into()));
+        let _ = app.update(prefs(true));
+        assert!(app.composer_mode == ComposerMode::Chat);
+
+        // 설정 화면에서 켜면 비어 있는 새 채팅에는 바로 적용된다.
+        let (mut app, _) = App::new(true);
+        let _ = app.update(Message::ToggleStartInTaskMode);
+        assert!(app.start_in_task_mode && app.composer_mode == ComposerMode::Task);
+    }
+
+    #[test]
+    fn 다른_화면에서_보내는_부탁은_태스크로_나가지_않는다() {
+        let sends: [fn(&mut App) -> Message; 5] = [
+            |app| {
+                app.image_prompt_draft = "고양이".into();
+                Message::GenerateImagePrompt
+            },
+            |app| {
+                app.video_prompt_draft = "바다".into();
+                Message::GenerateVideoPrompt
+            },
+            |app| {
+                app.import_memory_draft = "커피를 좋아함".into();
+                Message::SubmitImportMemory
+            },
+            |_| Message::StartFeaturePrompt(FEATURE_MODE_CANVAS, "표 만들기".into()),
+            |_| Message::StartBotPrompt("bot".into(), "안녕".into()),
+        ];
+        for (i, send) in sends.into_iter().enumerate() {
+            let (mut app, _) = App::new(true);
+            app.composer_mode = ComposerMode::Task;
+            let msg = send(&mut app);
+            let _ = app.update(msg);
+            assert!(!app.messages.is_empty(), "{i}: 보내지 않았다");
+            assert!(app.composer_mode == ComposerMode::Chat, "{i}: 태스크로 보냈다");
         }
     }
 
