@@ -25,6 +25,8 @@ pub(crate) enum Prompt {
     FastMode,
     /// 빠른 모드에서 계획을 먼저 세우고 이름으로 누르기.
     FastPlan,
+    /// 크롬 확장으로 웹 페이지를 읽고 누르기.
+    Chrome,
 }
 
 impl Prompt {
@@ -55,6 +57,12 @@ impl Prompt {
                 "사용 설정",
                 "아니요",
             ],
+            Self::Chrome => [
+                "크롬 조종(실험)을 켤까요?",
+                "Gemini가 내 크롬에 새 탭을 열고 웹 페이지를 읽고 누릅니다. 로그인된 사이트도 허락 없이 쓸 수 있고, 페이지 내용이 Google로 전송됩니다. 이미 열어 둔 탭은 만지지 않고, 비밀번호와 카드 번호는 넣지 않습니다. 언제든지 멈출 수 있습니다.",
+                "사용 설정",
+                "아니요",
+            ],
         }
     }
 
@@ -65,6 +73,7 @@ impl Prompt {
             Self::AllowAll => serde_json::json!({"allow_all_apps": true}),
             Self::FastMode => serde_json::json!({"fast_mode": true}),
             Self::FastPlan => serde_json::json!({"fast_plan": true}),
+            Self::Chrome => serde_json::json!({"chrome": true}),
         }
     }
 }
@@ -129,6 +138,33 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+/// 설정에서 넣는 키 두 가지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Key {
+    /// 빠른 모드의 Gemini API 키.
+    Live,
+    /// 크롬 확장이 묻지 않고 받아 주는 열쇠.
+    Chrome,
+}
+
+impl Key {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Live => "/v1/computer-use/live-key",
+            Self::Chrome => "/v1/computer-use/chrome-key",
+        }
+    }
+}
+
+/// 키를 넣는 칸 하나.
+#[derive(Debug, Default)]
+pub(crate) struct KeyField {
+    pub(crate) input: Secret,
+    pub(crate) error: Option<String>,
+}
+
+const EXTENSION_URL: &str = "https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm";
+const NODE_URL: &str = "https://nodejs.org/";
 const KEY_URL: &str = "https://aistudio.google.com/apikey";
 const CREDIT_URL: &str = "https://aistudio.google.com/billing";
 
@@ -148,8 +184,17 @@ pub(crate) struct UiState {
     pub(crate) picker_query: String,
     pub(crate) apps: Vec<ComputerUseApp>,
     pub(crate) busy: bool,
-    pub(crate) key_input: Secret,
-    pub(crate) key_error: Option<String>,
+    pub(crate) live_key: KeyField,
+    pub(crate) chrome_key: KeyField,
+}
+
+impl UiState {
+    fn key_field(&mut self, key: Key) -> &mut KeyField {
+        match key {
+            Key::Live => &mut self.live_key,
+            Key::Chrome => &mut self.chrome_key,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -163,10 +208,11 @@ pub(crate) enum Msg {
     ToggleAllowAll,
     ToggleFastMode,
     ToggleFastPlan,
-    KeyInput(Secret),
-    SaveKey,
-    ClearKey,
-    KeyDone(Result<Box<ComputerUseState>, String>),
+    ToggleChrome,
+    KeyInput(Key, Secret),
+    SaveKey(Key),
+    ClearKey(Key),
+    KeyDone(Key, Result<Box<ComputerUseState>, String>),
     OpenUrl(&'static str),
     /// 어디서나 부르는 작은 창을 설정이 열린 채로 띄운다.
     OpenQuick,
@@ -204,6 +250,7 @@ pub(crate) fn action_label(tool: &str) -> Option<&'static str> {
         "take_screenshot" | "read_screen" | "read_som" => "화면 확인 중…",
         "wait" => "대기 중…",
         "computer_actions" => "여러 동작 하는 중…",
+        "web_actions" => "크롬에서 작업 중…",
         _ => return None,
     })
 }
@@ -235,13 +282,15 @@ impl App {
         self.cu().fast_ready() && mentions_computer_use(prompt)
     }
 
-    fn save_live_key(&mut self, key: String) -> Task<Message> {
+    fn save_key(&mut self, key: Key, value: String) -> Task<Message> {
         if self.computer_use.busy {
             return Task::none();
         }
         self.computer_use.busy = true;
-        self.computer_use.key_error = None;
-        Task::perform(ipc::set_live_key(key), |r| Message::ComputerUse(Msg::KeyDone(r)))
+        self.computer_use.key_field(key).error = None;
+        Task::perform(ipc::set_computer_use_key(key.path(), value), move |r| {
+            Message::ComputerUse(Msg::KeyDone(key, r))
+        })
     }
 
     fn patch_computer_use(&mut self, patch: serde_json::Value, then_send: bool) -> Task<Message> {
@@ -342,23 +391,31 @@ impl App {
                 }
                 return self.patch_computer_use(serde_json::json!({"fast_plan": false}), false);
             }
-            Msg::KeyInput(key) => self.computer_use.key_input = key,
-            Msg::SaveKey => {
-                let key = self.computer_use.key_input.0.trim().to_string();
-                if key.is_empty() {
+            Msg::ToggleChrome => {
+                // 로그인된 사이트까지 쓰는 실험 기능이라 켤 때마다 알리고 묻는다.
+                if !self.cu().chrome {
+                    self.computer_use.prompt = Some(Prompt::Chrome);
                     return Task::none();
                 }
-                return self.save_live_key(key);
+                return self.patch_computer_use(serde_json::json!({"chrome": false}), false);
             }
-            Msg::ClearKey => return self.save_live_key(String::new()),
-            Msg::KeyDone(result) => {
+            Msg::KeyInput(key, value) => self.computer_use.key_field(key).input = value,
+            Msg::SaveKey(key) => {
+                let value = self.computer_use.key_field(key).input.0.trim().to_string();
+                if value.is_empty() {
+                    return Task::none();
+                }
+                return self.save_key(key, value);
+            }
+            Msg::ClearKey(key) => return self.save_key(key, String::new()),
+            Msg::KeyDone(key, result) => {
                 self.computer_use.busy = false;
                 match result {
                     Ok(state) => {
-                        self.computer_use.key_input = Secret::default();
+                        self.computer_use.key_field(key).input = Secret::default();
                         self.remote_status.computer_use = state;
                     }
-                    Err(e) => self.computer_use.key_error = Some(e),
+                    Err(e) => self.computer_use.key_field(key).error = Some(e),
                 }
             }
             Msg::OpenUrl(url) => {
@@ -747,6 +804,18 @@ impl App {
                     Msg::ToggleFastPlan,
                 ));
             }
+            if st.fast_mode || st.live.has_key {
+                col = col.push(self.view_live_key());
+            }
+            col = col.push(switch_row(
+                "크롬 조종(실험)",
+                "크롬에 새 탭을 열어 웹 페이지에서 작업합니다. 쓰던 탭은 만지지 않습니다",
+                st.chrome,
+                Msg::ToggleChrome,
+            ));
+            if st.chrome || st.chrome_has_key {
+                col = col.push(self.view_chrome_key());
+            }
             if let Some(warning) = st.slow_pc_warning() {
                 col = col.push(
                     text(t(loc, warning))
@@ -754,9 +823,6 @@ impl App {
                         .color(pal.warning)
                         .wrapping(text::Wrapping::WordOrGlyph),
                 );
-            }
-            if st.fast_mode || st.live.has_key {
-                col = col.push(self.view_live_key());
             }
             col = col.push(
                 row![
@@ -801,7 +867,7 @@ impl App {
                 .push(
                     row![
                         note(t(loc, "API 키가 저장되어 있습니다").to_string(), pal.text_primary),
-                        self.cu_button(t(loc, "키 지우기"), false, idle.then_some(Message::ComputerUse(Msg::ClearKey))),
+                        self.cu_button(t(loc, "키 지우기"), false, idle.then_some(Message::ComputerUse(Msg::ClearKey(Key::Live)))),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -823,30 +889,91 @@ impl App {
                     pal.text_muted,
                 ));
         } else {
-            let filled = !self.computer_use.key_input.0.trim().is_empty();
-            let save = (idle && filled).then_some(Message::ComputerUse(Msg::SaveKey));
+            col = col.push(self.key_input_row(Key::Live, "Gemini API 키", Some(("키 만들기", KEY_URL)))).push(note(
+                t(loc, "키를 넣기 전에는 보통 방식으로 작동합니다. 키는 이 컴퓨터에만 저장됩니다.").to_string(),
+                pal.text_muted,
+            ));
+        }
+        if let Some(e) = &self.computer_use.live_key.error {
+            col = col.push(note(e.clone(), pal.warning));
+        }
+        col.into()
+    }
+
+    /// 키를 넣는 칸과 저장 단추. `get`은 키를 얻는 곳을 여는 단추다.
+    fn key_input_row(&self, key: Key, hint: &'static str, get: Option<(&'static str, &'static str)>) -> Element<'_, Message> {
+        let loc = self.locale;
+        let idle = !self.computer_use.busy;
+        let value = match key {
+            Key::Live => &self.computer_use.live_key.input.0,
+            Key::Chrome => &self.computer_use.chrome_key.input.0,
+        };
+        let save = (idle && !value.trim().is_empty()).then_some(Message::ComputerUse(Msg::SaveKey(key)));
+        let mut line = row![
+            text_input(t(loc, hint), value)
+                .secure(true)
+                .on_input(move |k| Message::ComputerUse(Msg::KeyInput(key, Secret(k))))
+                .on_submit_maybe(save.clone())
+                .size(12.5)
+                .padding(8),
+            self.cu_button(t(loc, if idle { "저장" } else { "확인 중…" }), true, save),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some((label, url)) = get {
+            line = line.push(self.cu_button(t(loc, label), false, Some(Message::ComputerUse(Msg::OpenUrl(url)))));
+        }
+        line.into()
+    }
+
+    /// 크롬 조종의 열쇠와 준비물.
+    fn view_chrome_key(&self) -> Element<'_, Message> {
+        let loc = self.locale;
+        let pal = &self.palette;
+        let st = self.cu();
+        let idle = !self.computer_use.busy;
+        let note = |s: &'static str, color: Color| {
+            text(t(loc, s)).size(11.5).color(color).wrapping(text::Wrapping::WordOrGlyph).width(Fill)
+        };
+        let mut col = column![].spacing(8);
+        let missing = match st.chrome_need.as_str() {
+            "extension" => Some(("크롬에 Playwright Extension이 없습니다. 먼저 설치해 주세요", "확장 설치 화면 열기", EXTENSION_URL)),
+            "node" => Some(("Node.js가 없습니다. 설치한 뒤 데몬을 다시 시작해 주세요", "Node.js 화면 열기", NODE_URL)),
+            _ => None,
+        };
+        if let Some((what, label, url)) = missing {
+            col = col.push(
+                row![
+                    note(what, pal.warning),
+                    self.cu_button(t(loc, label), false, Some(Message::ComputerUse(Msg::OpenUrl(url)))),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        if st.chrome_has_key {
+            col = col.push(
+                row![
+                    note("크롬 열쇠가 저장되어 있습니다", pal.text_primary),
+                    self.cu_button(
+                        t(loc, "열쇠 지우기"),
+                        false,
+                        idle.then_some(Message::ComputerUse(Msg::ClearKey(Key::Chrome))),
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        } else if missing.is_none() {
             col = col
-                .push(
-                    row![
-                        text_input(t(loc, "Gemini API 키"), &self.computer_use.key_input.0)
-                            .secure(true)
-                            .on_input(|k| Message::ComputerUse(Msg::KeyInput(Secret(k))))
-                            .on_submit_maybe(save.clone())
-                            .size(12.5)
-                            .padding(8),
-                        self.cu_button(t(loc, if idle { "저장" } else { "확인 중…" }), true, save),
-                        self.cu_button(t(loc, "키 만들기"), false, Some(Message::ComputerUse(Msg::OpenUrl(KEY_URL)))),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
+                .push(self.key_input_row(Key::Chrome, "크롬 열쇠", None))
                 .push(note(
-                    t(loc, "키를 넣기 전에는 보통 방식으로 작동합니다. 키는 이 컴퓨터에만 저장됩니다.").to_string(),
+                    "크롬 도구 막대에서 Playwright Extension을 누르면 열쇠가 나옵니다. 그대로 복사해 넣어 주세요. 열쇠는 이 컴퓨터에만 저장됩니다.",
                     pal.text_muted,
                 ));
         }
-        if let Some(e) = &self.computer_use.key_error {
-            col = col.push(note(e.clone(), pal.warning));
+        if let Some(e) = &self.computer_use.chrome_key.error {
+            col = col.push(text(e).size(11.5).color(pal.warning).wrapping(text::Wrapping::WordOrGlyph));
         }
         col.into()
     }
@@ -1089,21 +1216,46 @@ mod tests {
     #[test]
     fn 키는_로그에_보이지_않고_저장하면_칸이_빈다() {
         let mut app = app(json!({"enabled": true, "fast_mode": true}));
-        let msg = Msg::KeyInput(Secret("AQ.secret".into()));
+        let msg = Msg::KeyInput(Key::Live, Secret("AQ.secret".into()));
         assert!(!format!("{msg:?}").contains("secret"));
         let _ = app.update(Message::ComputerUse(msg));
         assert!(!format!("{:?}", app.computer_use).contains("secret"));
 
         // 틀린 키면 이유를 보이고 쓰던 글은 남긴다.
-        let _ = app.update(Message::ComputerUse(Msg::KeyDone(Err("틀림".into()))));
-        assert_eq!(app.computer_use.key_input.0, "AQ.secret");
-        assert_eq!(app.computer_use.key_error.as_deref(), Some("틀림"));
+        let _ = app.update(Message::ComputerUse(Msg::KeyDone(Key::Live, Err("틀림".into()))));
+        assert_eq!(app.computer_use.live_key.input.0, "AQ.secret");
+        assert_eq!(app.computer_use.live_key.error.as_deref(), Some("틀림"));
 
         let saved = serde_json::from_value(json!({"enabled": true, "live": {"has_key": true}})).unwrap();
-        let _ = app.update(Message::ComputerUse(Msg::SaveKey));
-        assert!(app.computer_use.busy && app.computer_use.key_error.is_none());
-        let _ = app.update(Message::ComputerUse(Msg::KeyDone(Ok(Box::new(saved)))));
-        assert!(app.computer_use.key_input.0.is_empty() && app.cu().live.has_key);
+        let _ = app.update(Message::ComputerUse(Msg::SaveKey(Key::Live)));
+        assert!(app.computer_use.busy && app.computer_use.live_key.error.is_none());
+        let _ = app.update(Message::ComputerUse(Msg::KeyDone(Key::Live, Ok(Box::new(saved)))));
+        assert!(app.computer_use.live_key.input.0.is_empty() && app.cu().live.has_key);
+    }
+
+    #[test]
+    fn 크롬_조종은_묻고_켜고_열쇠는_따로_둔다() {
+        let mut app = app(json!({"enabled": true, "fast_mode": true}));
+        let _ = app.update(Message::ComputerUse(Msg::ToggleChrome));
+        assert_eq!(app.computer_use.prompt, Some(Prompt::Chrome), "로그인된 사이트를 쓰므로 먼저 묻는다");
+        assert!(!app.computer_use.busy, "확인 전에는 데몬에 보내면 안 됨");
+        assert_eq!(Prompt::Chrome.patch(), json!({"chrome": true}));
+
+        let msg = Msg::KeyInput(Key::Chrome, Secret("chrome-secret".into()));
+        assert!(!format!("{msg:?}").contains("secret"));
+        let _ = app.update(Message::ComputerUse(msg));
+        assert!(app.computer_use.live_key.input.0.is_empty(), "API 키 칸과 섞이면 안 됨");
+        assert!(!format!("{:?}", app.computer_use).contains("chrome-secret"));
+        let _ = app.update(Message::ComputerUse(Msg::KeyDone(Key::Chrome, Err("틀림".into()))));
+        assert_eq!(app.computer_use.chrome_key.error.as_deref(), Some("틀림"));
+        assert_eq!(app.computer_use.live_key.error, None);
+        assert_ne!(Key::Chrome.path(), Key::Live.path());
+
+        // 켜져 있으면 묻지 않고 바로 끈다.
+        app.remote_status.computer_use = serde_json::from_value(json!({"enabled": true, "chrome": true})).unwrap();
+        app.computer_use.prompt = None;
+        let _ = app.update(Message::ComputerUse(Msg::ToggleChrome));
+        assert!(app.computer_use.prompt.is_none() && app.computer_use.busy);
     }
 
     #[test]

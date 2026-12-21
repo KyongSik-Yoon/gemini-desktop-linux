@@ -314,6 +314,11 @@ pub struct ComputerUseState {
     pub plan_unready: bool,
     /// 누군가 PC의 접근성 스위치를 켜 두었다. 크롬이 느려질 수 있다.
     pub a11y_on: bool,
+    /// 크롬 조종(실험).
+    pub chrome: bool,
+    pub chrome_has_key: bool,
+    /// 크롬 조종을 켰는데 아직 더 필요한 것(key, node, extension).
+    pub chrome_need: String,
 }
 
 /// 빠른 모드 준비 상태와 이번 달 사용량. 금액은 데몬이 공개 요금으로 어림한 값이다.
@@ -1212,14 +1217,13 @@ pub async fn patch_computer_use(patch: serde_json::Value) -> Result<Box<Computer
     request_json("PATCH", "/v1/computer-use", Some(&body)).await
 }
 
-/// 빠른 모드의 API 키를 저장한다. 빈 글이면 지운다.
-pub async fn set_live_key(key: String) -> Result<Box<ComputerUseState>, String> {
-    const PATH: &str = "/v1/computer-use/live-key";
+/// 컴퓨터 사용에 쓰는 키를 `path`(live-key, chrome-key)에 저장한다. 빈 글이면 지운다.
+pub async fn set_computer_use_key(path: &'static str, key: String) -> Result<Box<ComputerUseState>, String> {
     if key.is_empty() {
-        return request_json("DELETE", PATH, None).await;
+        return request_json("DELETE", path, None).await;
     }
     let body = serde_json::to_vec(&serde_json::json!({ "key": key })).map_err(|e| e.to_string())?;
-    request_json("PUT", PATH, Some(&body)).await
+    request_json("PUT", path, Some(&body)).await
 }
 
 pub async fn list_computer_use_apps() -> Result<Vec<ComputerUseApp>, String> {

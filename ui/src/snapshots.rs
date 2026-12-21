@@ -389,14 +389,21 @@ fn shoot_computer_use(mode: ThemeMode, tag: &str) {
         let mut app = cu_app(mode, json!({"enabled": true, "eligibility": "yes", "fast_mode": true,
             "live": {"has_key": has_key, "runs": 21, "usd": 0.424}}));
         if !has_key {
-            app.computer_use.key_error = Some("API 키가 맞지 않습니다. 설정 > 컴퓨터 사용에서 다시 넣어 주세요".into());
+            app.computer_use.live_key.error = Some("API 키가 맞지 않습니다. 설정 > 컴퓨터 사용에서 다시 넣어 주세요".into());
         }
         shoot_element(&app, app.view_computer_use_settings(), &format!("cu-fast-{name}-{tag}"));
     }
     let plan = cu_app(mode, json!({"enabled": true, "eligibility": "yes", "fast_mode": true, "fast_plan": true, "a11y_on": true,
         "live": {"has_key": true, "runs": 21, "usd": 0.424}}));
     shoot_element(&plan, plan.view_computer_use_settings(), &format!("cu-plan-{tag}"));
+    for (name, need, has_key) in [("nokey", "key", false), ("noext", "extension", false), ("key", "", true)] {
+        let app = cu_app(mode, json!({"enabled": true, "eligibility": "yes", "chrome": true,
+            "chrome_has_key": has_key, "chrome_need": need}));
+        shoot_element(&app, app.view_computer_use_settings(), &format!("cu-chrome-{name}-{tag}"));
+    }
     app.settings_modal_open = false;
+    app.computer_use.prompt = Some(Prompt::Chrome);
+    shoot(&app, &format!("cu-chrome-ask-{tag}"));
     app.computer_use.prompt = Some(Prompt::AllowAll);
     shoot(&app, &format!("cu-allow-all-{tag}"));
     app.computer_use.prompt = Some(Prompt::FastMode);
