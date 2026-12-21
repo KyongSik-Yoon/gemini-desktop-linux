@@ -146,7 +146,9 @@ func (f *fakeRunner) FastStep(ctx context.Context, _, name string, _ map[string]
 	return map[string]any{"success": true}, &cua.Shot{Image: []byte(strings.Repeat("사진", 20000)), Mime: "image/jpeg"}, nil
 }
 
-func (f *fakeRunner) FrontNames(context.Context, string) []string { return []string{"Main Menu", "Add"} }
+func (f *fakeRunner) FrontNames(context.Context, string) []string {
+	return []string{"Main Menu", "Add"}
+}
 
 func testStore(t *testing.T) *Store {
 	s := openStore(t.TempDir(), "", func() time.Time { return time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC) })
