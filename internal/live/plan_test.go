@@ -46,7 +46,10 @@ func TestPlanRunKeepsGoingAfterEachTurnEnds(t *testing.T) {
 	url := startServer(t, func(p *peer) {
 		p.send(strings.Replace(act, "%s", "1", 1))
 		p.send(turnEnd) // 도구 답을 보내기 전에 끝난 차례다. 이것으로는 기다리기 시작하지 않는다
-		p.recv()
+		reply := p.recv()["toolResponse"].(map[string]any)["functionResponses"].([]any)[0].(map[string]any)
+		if names, _ := reply["response"].(map[string]any)["clickable_names"].([]any); len(names) != 2 || names[0] != "Main Menu" {
+			t.Errorf("계획 모드는 사진과 함께 누를 수 있는 이름을 알려야 함: %v", reply["response"])
+		}
 		time.Sleep(2 * planQuiet)
 		p.send(strings.Replace(act, "%s", "2", 1))
 		p.send(turnEnd)

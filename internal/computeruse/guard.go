@@ -514,6 +514,21 @@ func (g *Guard) viewError(scr *cua.Screen) error {
 	return nil
 }
 
+// FrontApp은 앞 창의 클래스다. 그 앱을 이 작업이 쓰도록 허락받았고 화면을 보내도 될 때만 ok 다.
+// 계획 모드가 앞 창의 단추 이름을 모델에게 알리기 전에 본다.
+func (g *Guard) FrontApp(ctx context.Context, sessionID string) (string, bool) {
+	scr, err := g.readScreen(ctx)
+	if err != nil || scr.Locked || g.viewError(scr) != nil {
+		return "", false
+	}
+	class := scr.FocusedClass()
+	app := g.appForClass(class)
+	if class == "" || g.blockedError(app) != nil || !g.allowed(sessionID, app) {
+		return "", false
+	}
+	return class, true
+}
+
 // ViewAllowed는 방금 끝난 동작 뒤의 화면을 보내도 되는지다.
 func (g *Guard) ViewAllowed(ctx context.Context) bool {
 	scr, err := g.readScreen(ctx)

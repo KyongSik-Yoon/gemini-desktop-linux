@@ -146,6 +146,8 @@ func (f *fakeRunner) FastStep(ctx context.Context, _, name string, _ map[string]
 	return map[string]any{"success": true}, &cua.Shot{Image: []byte(strings.Repeat("사진", 20000)), Mime: "image/jpeg"}, nil
 }
 
+func (f *fakeRunner) FrontNames(context.Context, string) []string { return []string{"Main Menu", "Add"} }
+
 func testStore(t *testing.T) *Store {
 	s := openStore(t.TempDir(), "", func() time.Time { return time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC) })
 	s.key = testKey
@@ -168,6 +170,9 @@ func TestRunActsAndReadsThePicture(t *testing.T) {
 		img := reply["parts"].([]any)[0].(map[string]any)["inlineData"].(map[string]any)
 		if raw, err := base64.StdEncoding.DecodeString(img["data"].(string)); reply["id"] != "1" || err != nil || !strings.HasPrefix(string(raw), "사진") {
 			t.Errorf("사진은 도구 답 안에 있어야 함: %v", err)
+		}
+		if _, has := reply["response"].(map[string]any)["clickable_names"]; has {
+			t.Error("보통 빠른 모드는 이름 목록을 보내지 않는다")
 		}
 		// 나뉘어 온 메시지도 하나로 합친다
 		last := `{"serverContent":{"outputTranscription":{"text":"음... 잠시만요...46이에요."}}}`

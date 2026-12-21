@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/sam/gemini-remote-linux/internal/cua"
 )
 
 type fakeA11y struct {
@@ -72,5 +74,23 @@ func TestPlanModeStaysOffWithoutAccessibility(t *testing.T) {
 	}
 	if st := g.State(); st.FastPlan || !st.FastMode {
 		t.Fatalf("계획 모드만 도로 꺼야 함: %+v", st)
+	}
+}
+
+func TestFrontAppNeedsPermission(t *testing.T) {
+	g, scr := newTestGuard(t)
+	enable(t, g)
+	if _, ok := g.FrontApp(context.Background(), "s"); ok {
+		t.Fatal("허락받지 않은 앱의 이름은 읽지 않는다")
+	}
+	if err := g.UpdateSettings(SettingsPatch{AllowedApps: &[]App{{ID: "org.gnome.Calculator", Name: "Calculator"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if class, ok := g.FrontApp(context.Background(), "s"); !ok || class != "org.gnome.Calculator" {
+		t.Fatalf("허락받은 앱이 앞에 있으면 읽는다: %q %v", class, ok)
+	}
+	scr.Windows = append(scr.Windows, cua.Window{Class: "org.keepassxc.KeePassXC", X: 0, W: 10, H: 10})
+	if _, ok := g.FrontApp(context.Background(), "s"); ok {
+		t.Fatal("비밀번호 앱이 보이면 읽지 않는다")
 	}
 }

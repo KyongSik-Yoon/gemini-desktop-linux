@@ -88,6 +88,16 @@ func TestFindClicksTheMiddleOfTheNamedButton(t *testing.T) {
 
 func abs(v int) int { return max(v, -v) }
 
+func TestNamesListsWhatCanBeClicked(t *testing.T) {
+	f, _ := fakeFinder(calcScreen(t), calcTree())
+	if got := strings.Join(f.Names(context.Background(), "omacalc"), ","); got != "1,Add,Equals,Open…" {
+		t.Fatalf("누를 수 있는 이름만, 한 번씩: %s", got)
+	}
+	if got := f.Names(context.Background(), "other"); got != nil {
+		t.Fatalf("허락받은 앱이 앞에 없으면 읽지 않는다: %v", got)
+	}
+}
+
 func TestFindWaitsForTheWindowToShowTheName(t *testing.T) {
 	defer func(r, e time.Duration) { findRetry, findEvery = r, e }(findRetry, findEvery)
 	findRetry, findEvery = time.Second, time.Millisecond
