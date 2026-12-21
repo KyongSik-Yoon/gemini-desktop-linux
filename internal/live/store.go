@@ -141,7 +141,7 @@ func (s *Store) SetKey(ctx context.Context, key string) error {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return explain(&statusError{code: resp.StatusCode, body: string(body)})
 	}
-	if err := writePrivate(s.keyPath(), []byte(key+"\n")); err != nil {
+	if err := config.WritePrivate(s.keyPath(), []byte(key+"\n")); err != nil {
 		return fmt.Errorf("API 키를 저장하지 못했습니다: %w", err)
 	}
 	s.mu.Lock()
@@ -174,25 +174,9 @@ func (s *Store) record(u Usage) {
 	s.usage.Tokens.add(u)
 	raw, err := json.Marshal(s.usage)
 	if err == nil {
-		err = writePrivate(s.usagePath(), raw)
+		err = config.WritePrivate(s.usagePath(), raw)
 	}
 	if err != nil {
 		fmt.Printf("[live] 사용량 저장 실패: %v\n", err)
 	}
-}
-
-func writePrivate(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".live-*") // 권한 0600
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }
