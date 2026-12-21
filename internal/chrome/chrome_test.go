@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,7 +19,6 @@ const testKey = "test-key-0123456789abcdef"
 // fakeHelper는 가짜 Playwright 도우미다. 고정 코드를 돌리라고 하면 answers를 차례로 준다.
 type fakeHelper struct {
 	answers []string
-	page    string
 	codes   []string
 	tools   []string
 	servers []config.MCPServerConfig
@@ -39,7 +39,7 @@ func result(v any) string {
 func (f *fakeHelper) CallOnce(_ context.Context, sc config.MCPServerConfig, tool string, args map[string]any) (map[string]any, error) {
 	f.tools, f.servers = append(f.tools, tool), append(f.servers, sc)
 	if tool != "browser_run_code_unsafe" {
-		return text(f.page), nil
+		return text("### Result\n"), nil
 	}
 	f.codes = append(f.codes, args["code"].(string))
 	if f.onRun != nil {
@@ -83,10 +83,10 @@ func do(acts ...map[string]any) map[string]any {
 
 func click(target string) map[string]any { return map[string]any{"action": "click", "target": target} }
 
-const samplePage = "### Page\n- Page URL: https://example.com/a\n- Page Title: 바구니\n### Snapshot\n```yaml\n- button \"담기\" [ref=e3]\n```\n"
+var samplePage = &page{URL: "https://example.com/a", Title: "바구니", Text: `- button "담기" [ref=e3]`}
 
 func TestRunReturnsThePageInOneCall(t *testing.T) {
-	f := &fakeHelper{answers: []string{result(outcome{Done: 2})}, page: samplePage}
+	f := &fakeHelper{answers: []string{result(outcome{Done: 2, Page: samplePage})}}
 	c := start(t, f, Desktop{})
 	res, err := c.Run(context.Background(), do(map[string]any{"action": "open", "url": "example.com"}, click("담기")))
 	if err != nil {
@@ -95,7 +95,7 @@ func TestRunReturnsThePageInOneCall(t *testing.T) {
 	if res["completed"] != 2 || res["error"] != nil || res["title"] != "바구니" || res["url"] != "https://example.com/a" || res["page"] != `- button "담기" [ref=e3]` {
 		t.Fatalf("결과가 다름: %v", res)
 	}
-	if got := strings.Join(f.tools, " "); got != "browser_run_code_unsafe browser_snapshot" {
+	if got := strings.Join(f.tools, " "); got != "browser_run_code_unsafe" {
 		t.Fatalf("도우미를 부른 순서: %s", got)
 	}
 	sc := f.servers[0]
@@ -161,7 +161,7 @@ func TestBadRequestsDoNothing(t *testing.T) {
 }
 
 func TestStopsAndReportsWithoutPressingAgain(t *testing.T) {
-	f := &fakeHelper{page: samplePage, answers: []string{result(outcome{Done: 1, Code: "NO_CHANGE", Error: "pressing changed nothing", Dialogs: []string{"confirm: 지울까요?"}})}}
+	f := &fakeHelper{answers: []string{result(outcome{Done: 1, Code: "NO_CHANGE", Error: "pressing changed nothing", Dialogs: []string{"confirm: 지울까요?"}, Page: samplePage})}}
 	res, err := start(t, f, Desktop{}).Run(context.Background(), do(click("담기"), click("보내기")))
 	if err != nil || res["completed"] != 1 || res["error"] != "NO_CHANGE: pressing changed nothing" || len(res["dialogs"].([]string)) != 1 {
 		t.Fatalf("res=%v err=%v", res, err)
@@ -183,7 +183,7 @@ func TestBrokenHelperIsNotRetriedAndHidesTheKey(t *testing.T) {
 }
 
 func TestKeyIsRemovedFromPageText(t *testing.T) {
-	f := &fakeHelper{answers: []string{result(outcome{Done: 1})}, page: strings.Replace(samplePage, "담기", testKey, 1)}
+	f := &fakeHelper{answers: []string{result(outcome{Done: 1, Page: &page{Text: testKey}})}}
 	res, err := start(t, f, Desktop{}).Run(context.Background(), do(click("담기")))
 	if err != nil || strings.Contains(fmt.Sprint(res), testKey) {
 		t.Fatalf("열쇠가 Gemini에게 감: %v %v", res, err)
@@ -202,8 +202,8 @@ func TestStoppedTaskEndsAtOnce(t *testing.T) {
 }
 
 func TestHiddenChromeIsShownOnlyForTheRest(t *testing.T) {
-	f := &fakeHelper{page: samplePage, answers: []string{
-		result(outcome{Done: 1, Code: "HIDDEN", Error: "not visible"}), result(true), result(outcome{Done: 1}),
+	f := &fakeHelper{answers: []string{
+		result(outcome{Done: 1, Code: "HIDDEN", Error: "not visible"}), result(true), result(outcome{Done: 1, Page: samplePage}),
 	}}
 	restored := 0
 	c := start(t, f, Desktop{Reveal: func(_ context.Context, shown func() bool) (func(), error) {
@@ -230,9 +230,9 @@ func TestHiddenChromeIsShownOnlyForTheRest(t *testing.T) {
 }
 
 func TestDialogThatSlippedThroughIsCancelled(t *testing.T) {
-	f := &fakeHelper{page: samplePage, answers: []string{"### Modal state\n- [\"confirm\" dialog with message \"나갈까요?\"]: can be handled by browser_handle_dialog"}}
+	f := &fakeHelper{answers: []string{"### Modal state\n- [\"confirm\" dialog with message \"나갈까요?\"]: can be handled by browser_handle_dialog", result(outcome{Page: samplePage})}}
 	res, err := start(t, f, Desktop{}).Run(context.Background(), do(click("담기")))
-	if err != nil || !strings.HasPrefix(res["error"].(string), "PAGE_ASKED") || !strings.Contains(res["error"].(string), "나갈까요?") || f.tools[1] != "browser_handle_dialog" {
+	if err != nil || !strings.HasPrefix(res["error"].(string), "PAGE_ASKED") || !strings.Contains(res["error"].(string), "나갈까요?") || f.tools[1] != "browser_handle_dialog" || res["title"] != "바구니" {
 		t.Fatalf("res=%v err=%v tools=%v", res, err, f.tools)
 	}
 	if _, ok := res["completed"]; ok {
@@ -283,7 +283,7 @@ func TestNeedSaysWhatIsMissing(t *testing.T) {
 }
 
 func TestClosedChromeIsStartedByUsNotTheHelper(t *testing.T) {
-	f := &fakeHelper{page: samplePage}
+	f := &fakeHelper{answers: []string{result(outcome{Page: samplePage})}}
 	c := start(t, f, Desktop{})
 	lock := filepath.Join(c.profile, "SingletonLock")
 	_ = os.Remove(lock)
@@ -308,10 +308,11 @@ func TestLongPageIsShortenedAndSplit(t *testing.T) {
 	for i := range 3000 {
 		fmt.Fprintf(&b, "              - generic [ref=e%d]:\n                - button \"단추 %d\" [ref=x%d]\n                  - /url: \"https://example.com/%d\"\n", i, i, i, i)
 	}
-	page := "### Page\n- Page URL: https://example.com/\n### Snapshot\n```yaml\n" + b.String() + "```"
+	long := &page{Text: b.String()}
 	seen := ""
 	for part := 1; ; part++ {
-		out := readPage(page, part)
+		out := map[string]any{}
+		long.show(part, out)
 		body := out["page"].(string)
 		if len(body) > partBytes {
 			t.Fatalf("%d번째가 %d바이트", part, len(body))
@@ -330,5 +331,58 @@ func TestLongPageIsShortenedAndSplit(t *testing.T) {
 	short := "- generic [ref=e1]:\n  - /url: \"/a\""
 	if compact(short) != short {
 		t.Fatal("짧은 페이지는 그대로 둔다")
+	}
+}
+
+// 비밀 칸에 적힌 값은 고정 코드 안에서 지워져야 한다. 진짜 코드를 가짜 페이지로 돌려 본다.
+func TestSecretFieldsNeverLeaveThePage(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node 가 없음")
+	}
+	src, err := script([]action{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fake = `
+const field = (o) => ({ matches: () => true, getAttribute: () => null, labels: [], type: 'text', name: '', id: '', placeholder: '', autocomplete: '', ...o });
+const fields = {
+  e1: field({ type: 'password' }), e2: field({ type: 'password' }), e3: field({ type: 'password' }),
+  e4: field({ autocomplete: 'section-a cc-number' }), e5: field({ autocomplete: 'one-time-code' }),
+  e6: field({ labels: [{ textContent: '비밀번호 확인' }] }), f1e7: field({ type: 'password' }),
+  e9: field({ name: 'nickname' }),
+};
+const snapshot = [
+  '- textbox "비밀번호" [ref=e1]: SECRET',
+  "- 'textbox \"비번: 8자 이상\" [active] [ref=e2]': SECRET",
+  '- generic [ref=e20]:',
+  '  - textbox "비번" [ref=e3] [cursor=pointer]:',
+  '    - /placeholder: 여기에',
+  '    - text: SECRET',
+  '  - textbox "카드" [ref=e4]: "SECRET: 1"',
+  '  - spinbutton "코드" [ref=e5]: SECRET',
+  '  - textbox "확인" [ref=e6]: SECRET',
+  '- iframe [ref=e21]:',
+  '  - textbox "안쪽" [ref=f1e7]: SECRET',
+  '- textbox "사라진 칸" [ref=e8]: SECRET',
+  '- textbox "별명" [ref=e9]: 보여도 됨',
+  '- button "로그인" [ref=e10]',
+].join('\n');
+const page = {
+  on() {}, off() {}, frames: () => [], url: () => 'https://example.com/', title: async () => 't', ariaSnapshot: async () => snapshot,
+  locator: (l) => ({ evaluate: async (fn) => { const e = fields[l.replace('aria-ref=', '')]; if (!e) throw new Error('gone'); return fn(e); } }),
+};
+run(page).then((out) => console.log(out.page.text));`
+	js := strings.Index(src, "async (page)")
+	out, err := exec.Command(node, "-e", "const run = "+src[js:]+";"+fake).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	got := string(out)
+	if strings.Contains(got, "SECRET") || strings.Count(got, "<hidden>") != 8 {
+		t.Fatalf("비밀 값이 나감:\n%s", got)
+	}
+	if !strings.Contains(got, "보여도 됨") || !strings.Contains(got, `button "로그인"`) {
+		t.Fatalf("다른 글까지 지움:\n%s", got)
 	}
 }

@@ -42,6 +42,56 @@ async (page) => {
     return logs.flat().some((m) => !m.startsWith('alert')); // 그냥 알리는 글은 멈출 까닭이 아니다
   };
 
+  // 비밀번호, 카드 번호, 인증 번호 칸인지. 여기에는 쓰지도 않고, 적힌 값을 내보내지도 않는다.
+  const isSecret = (e) => {
+    const i = e.matches('input, textarea') ? e : e.querySelector('input, textarea') || e;
+    const about = [i.name, i.id, i.getAttribute('aria-label'), i.placeholder, ...[...(i.labels || [])].map((l) => l.textContent)].join(' ');
+    return i.type === 'password' || /(^|\s)(cc-|one-time-code|current-password|new-password)/.test(i.autocomplete || '')
+      || /passw|card.?num|\b(cvc|cvv|ccnum|otp)\b|비밀번호|암호(?!화)|카드.?번호|인증.?번호/i.test(about);
+  };
+
+  // 따라오는 통신이 끝나고 조용해질 때까지 기다린다. 계속 통신하는 페이지는 3초만 본다.
+  const pending = new Set();
+  let lastBusy = 0;
+  page.on('request', (r) => {
+    if (!['document', 'stylesheet', 'script', 'xhr', 'fetch'].includes(r.resourceType())) return;
+    pending.add(r);
+    lastBusy = Date.now();
+  });
+  const ended = (r) => { if (pending.delete(r)) lastBusy = Date.now(); };
+  page.on('requestfinished', ended);
+  page.on('requestfailed', ended);
+  const settle = async () => {
+    const start = Date.now();
+    await page.waitForLoadState('load', { timeout: 3000 }).catch(() => {});
+    while (Date.now() - start < 3000 && (pending.size || Date.now() - Math.max(start, lastBusy) < 300)) await page.waitForTimeout(50);
+  };
+
+  // 페이지 글. 비밀 칸에 적힌 값은 여기서 지워, 이 코드 밖으로 나가지 않게 한다. 확인하지 못한 칸도 지운다.
+  const read = async () => {
+    const lines = (await page.ariaSnapshot({ mode: 'ai' })).split('\n');
+    // 이름에 : 같은 글자가 있으면 줄 앞에 따옴표가 붙는다.
+    const field = /^(\s*)- ['"]?(?:textbox|searchbox|combobox|spinbutton)\b.*?\[ref=(\w+)\][^:]*:/;
+    const refs = [...new Set(lines.map((l) => l.match(field)?.[2]).filter(Boolean))];
+    const secret = new Set();
+    await Promise.all(refs.map(async (ref) => {
+      if (await page.locator('aria-ref=' + ref).evaluate(isSecret, null, { timeout: 2000 }).catch(() => true)) secret.add(ref);
+    }));
+    const kept = [];
+    let inside = -1;
+    for (const line of lines) {
+      const depth = line.search(/\S/);
+      if (inside >= 0 && depth > inside) continue;
+      inside = -1;
+      const m = line.match(field);
+      if (m && secret.has(m[2])) {
+        inside = depth;
+        kept.push(m[0] + ' <hidden>');
+      } else kept.push(line);
+    }
+    return { url: page.url(), title: await page.title().catch(() => ''), text: kept.join('\n') };
+  };
+
   const pressable = ['button', 'link', 'menuitem', 'tab', 'checkbox', 'radio', 'option', 'switch', 'menuitemcheckbox',
     'menuitemradio', 'treeitem', 'combobox', 'textbox', 'searchbox', 'spinbutton', 'slider', 'gridcell'];
   const typable = ['textbox', 'searchbox', 'combobox', 'spinbutton'];
@@ -140,13 +190,7 @@ async (page) => {
     },
     async fill(a) {
       const l = await find(a.target, typable);
-      const secret = await l.evaluate((e) => {
-        const i = e.matches('input, textarea') ? e : e.querySelector('input, textarea') || e;
-        const about = [i.name, i.id, i.getAttribute('aria-label'), i.placeholder].join(' ');
-        return i.type === 'password' || /(^|\s)(cc-|one-time-code|current-password|new-password)/.test(i.autocomplete || '')
-          || /card.?num|\b(cvc|cvv|ccnum|otp)\b/i.test(about);
-      });
-      if (secret) throw fail('USER_STEP', `"${a.target}" is a password, card or verification code field. Do not fill it; ask the user to type it themselves in Chrome`);
+      if (await l.evaluate(isSecret)) throw fail('USER_STEP', `"${a.target}" is a password, card or verification code field. Do not fill it; ask the user to type it themselves in Chrome`);
       await l.fill(a.text, { timeout: 4000 });
       const now = await l.inputValue({ timeout: 1000 }).catch(() => a.text);
       if (now.replace(/\r/g, '') !== a.text.replace(/\r/g, '')) throw fail('CHANGED_TEXT', `the field now holds "${now.slice(0, 100)}" instead of the text you sent`);
@@ -195,5 +239,7 @@ async (page) => {
     }
     if (out.error) break;
   }
+  if (input.actions.length && out.code !== 'HIDDEN') await settle();
+  out.page = await read();
   return out;
 }
