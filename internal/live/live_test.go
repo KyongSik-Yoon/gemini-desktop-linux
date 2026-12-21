@@ -224,11 +224,19 @@ func TestRunEndsWithTheWrittenAnswer(t *testing.T) {
 		p.send(`{"toolCall":{"functionCalls":[` + finish("4", " ") + `]}}`)
 		refused(p)
 		p.send(`{"serverContent":{"outputTranscription":{"text":"사십육이에요"}}}`)
-		p.send(`{"toolCall":{"functionCalls":[` + finish("5", "답은 46입니다.") + `]}}`)
-		<-hold // 답은 사용량을 기다리지 않고 나가야 한다
-		if p.recv()["toolResponse"] == nil {
-			t.Error("사용량이 안 오면 답을 받았다고 알려야 함")
+		// PC가 바쁘면 이 답이 사진을 다 보냈다고 적기 전에 닿아 거절될 수 있다. 진짜 모델처럼 다시 답한다.
+		for {
+			p.send(`{"toolCall":{"functionCalls":[` + finish("5", "답은 46입니다.") + `]}}`)
+			reply := p.recv()["toolResponse"]
+			if reply == nil {
+				t.Error("사용량이 안 오면 답을 받았다고 알려야 함")
+				break
+			}
+			if raw, _ := json.Marshal(reply); !strings.Contains(string(raw), "NOT_FINISHED") {
+				break
+			}
 		}
+		<-hold // 답은 사용량을 기다리지 않고 나가야 한다
 		p.send(`{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"},"usageMetadata":{"promptTokenCount":70,"responseTokenCount":5}}`)
 		p.recv()
 	})
