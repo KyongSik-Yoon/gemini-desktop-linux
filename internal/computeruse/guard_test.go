@@ -501,3 +501,108 @@ func TestBuiltinBlockNames(t *testing.T) {
 		}
 	}
 }
+
+type fakeChrome struct {
+	key  bool
+	need string
+}
+
+func (f *fakeChrome) HasKey() bool { return f.key }
+func (f *fakeChrome) Need() string { return f.need }
+
+func beginWeb(g *Guard, session string) error {
+	p, err := g.Begin(context.Background(), session, WebTool, nil)
+	if err == nil {
+		p.Done()
+	}
+	return err
+}
+
+// 크롬 조종은 켤 때 한 번만 허락받는다. 그 뒤로는 창이나 앱을 묻지 않는다.
+func TestWebNeedsOnlyItsSwitch(t *testing.T) {
+	g, _ := newTestGuard(t)
+	fake := &fakeChrome{key: true}
+	g.SetChrome(fake)
+	wantErr(t, beginWeb(g, "a"), "COMPUTER_USE_DISABLED")
+	enable(t, g)
+	wantErr(t, beginWeb(g, "a"), "CHROME_DISABLED")
+	if g.AdvertiseWeb() {
+		t.Fatal("켜기 전에는 알리지 않음")
+	}
+	if err := g.UpdateSettings(SettingsPatch{Chrome: set(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := beginWeb(g, "a"); err != nil {
+		t.Fatalf("허락 창 없이 되어야 함: %v", err)
+	}
+	if st := g.State(); !st.Chrome || !st.ChromeHasKey || !st.Active || st.Pending != nil || !g.AdvertiseWeb() {
+		t.Fatalf("st=%+v", st)
+	}
+	wantErr(t, beginWeb(g, "b"), "another chat")
+	// 창 목록이 없는 데스크톱에서도 탭만 만지므로 된다.
+	g.readScreen = func(context.Context) (*cua.Screen, error) { return nil, cua.ErrNoWindowList }
+	if err := beginWeb(g, "a"); err != nil {
+		t.Fatal(err)
+	}
+
+	fake.need = "node"
+	if g.AdvertiseWeb() || g.State().ChromeNeed != "node" {
+		t.Fatal("준비가 덜 되면 알리지 않고 까닭을 보여 줘야 함")
+	}
+	fake.need, fake.key = "", false
+	if g.AdvertiseWeb() {
+		t.Fatal("열쇠가 없으면 알리지 않음")
+	}
+}
+
+func TestWebStopsLikeEverythingElse(t *testing.T) {
+	g, scr := newTestGuard(t)
+	g.SetChrome(&fakeChrome{key: true})
+	if err := g.UpdateSettings(SettingsPatch{Enabled: set(true), Chrome: set(true), BlockedApps: &[]App{{ID: "google-chrome", Name: "Chrome"}}}); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, beginWeb(g, "a"), "SECURITY_BLOCKED")
+	if g.AdvertiseWeb() {
+		t.Fatal("크롬을 막았으면 알리지 않음")
+	}
+	if err := g.UpdateSettings(SettingsPatch{BlockedApps: &[]App{}}); err != nil {
+		t.Fatal(err)
+	}
+	scr.Locked = true
+	wantErr(t, beginWeb(g, "a"), "SCREEN_LOCKED")
+	scr.Locked = false
+
+	begin := func() *Permit {
+		p, err := g.Begin(context.Background(), "a", WebTool, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := begin()
+	if err := g.UpdateSettings(SettingsPatch{Chrome: set(false)}); err != nil || p.Ctx.Err() == nil {
+		t.Fatalf("끄면 하던 일이 바로 멈춰야 함: %v", err)
+	}
+	p.Done()
+	if err := g.UpdateSettings(SettingsPatch{Chrome: set(true)}); err != nil {
+		t.Fatal(err)
+	}
+	p = begin()
+	if err := g.TakeControl(); err != nil || p.Ctx.Err() == nil {
+		t.Fatalf("내가 할게요를 누르면 멈춰야 함: %v", err)
+	}
+	p.Done()
+	next := async(func() error { return beginWeb(g, "a") })
+	time.Sleep(20 * time.Millisecond)
+	if err := g.HandBack(); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, <-next, "Nothing was performed")
+	p = begin()
+	g.Stop()
+	if p.Ctx.Err() == nil {
+		t.Fatal("멈추기를 누르면 바로 멈춰야 함")
+	}
+	p.Done()
+	wantErr(t, beginWeb(g, "a"), "USER_STOPPED")
+}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/sam/gemini-remote-linux/internal/computeruse"
 )
 
 //go:embed actions.js
@@ -28,7 +30,7 @@ const Instruction = "Works in web pages in the user's own Chrome, in its own bac
 	"Ask the user before anything that cannot be undone, such as sending, buying or deleting, unless they clearly asked for exactly that. Passwords, card numbers, verification codes and CAPTCHAs are for the user to do."
 
 // Tool은 Gemini가 부르는 도구 이름이다.
-const Tool = "web_actions"
+const Tool = computeruse.WebTool
 
 type action struct {
 	Action  string  `json:"action"`

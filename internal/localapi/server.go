@@ -90,6 +90,8 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 	mux.HandleFunc("PATCH /v1/computer-use", s.handlePatchComputerUse)
 	mux.HandleFunc("PUT /v1/computer-use/live-key", s.handleSetLiveKey)
 	mux.HandleFunc("DELETE /v1/computer-use/live-key", s.handleClearLiveKey)
+	mux.HandleFunc("PUT /v1/computer-use/chrome-key", s.handleSetChromeKey)
+	mux.HandleFunc("DELETE /v1/computer-use/chrome-key", s.handleClearChromeKey)
 	mux.HandleFunc("GET /v1/computer-use/apps", s.handleListComputerUseApps)
 	mux.HandleFunc("POST /v1/computer-use/consent", s.handleComputerUseConsent)
 	mux.HandleFunc("POST /v1/computer-use/control", s.handleComputerUseControl)

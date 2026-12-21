@@ -53,6 +53,7 @@ type RemoteController interface {
 	RunFastComputerUse(ctx context.Context, prompt string, onText func(all string) error) (string, error)
 	WarmFastComputerUse(on bool)
 	SetLiveKey(ctx context.Context, key string) error
+	SetChromeKey(key string) error
 }
 
 // SetRemoteController는 데몬 원격 제어 컨트롤러를 로컬 IPC 서버에 주입한다.

@@ -71,3 +71,21 @@ func (d *Daemon) SetLiveKey(ctx context.Context, key string) error {
 	}
 	return err
 }
+
+// SetChromeKey는 크롬 조종의 열쇠를 저장한다. 빈 문자열이면 지운다.
+func (d *Daemon) SetChromeKey(key string) error {
+	var err error
+	if key == "" {
+		err = d.chrome.ClearKey()
+	} else {
+		err = d.chrome.SetKey(key)
+	}
+	if err != nil {
+		return err
+	}
+	if set := d.cfg.GetComputerUse(); set.Enabled && set.Chrome && d.chrome.Need() == "" {
+		go d.chrome.Prepare()
+	}
+	d.notifyStatusChanged("computer_use")
+	return nil
+}

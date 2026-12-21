@@ -733,6 +733,7 @@ type fakeRemoteController struct {
 	ensuredKeys  []string
 	guard        *computeruse.Guard
 	warm         []bool
+	chromeKey    string
 }
 
 func (f *fakeRemoteController) RemoteStatus() RemoteStatusSnapshot {
@@ -781,6 +782,11 @@ func (f *fakeRemoteController) RunFastComputerUse(_ context.Context, prompt stri
 }
 
 func (f *fakeRemoteController) SetLiveKey(context.Context, string) error { return nil }
+
+func (f *fakeRemoteController) SetChromeKey(key string) error {
+	f.chromeKey = key
+	return nil
+}
 
 func (f *fakeRemoteController) WarmFastComputerUse(on bool) { f.warm = append(f.warm, on) }
 
