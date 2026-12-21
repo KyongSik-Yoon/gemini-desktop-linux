@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -319,16 +320,28 @@ func ReadGRPCFrame(r io.Reader) ([]byte, error) {
 }
 
 type grpcStatusError struct {
-	prefix  string
-	status  string
-	message string
-	rawMsg  string
+	prefix       string
+	status       string
+	message      string
+	rawMsg       string
+	robinCode    int32
+	robinMessage string
 }
 
 func (e *grpcStatusError) Error() string {
 	prefix := e.prefix
 	if prefix == "" {
 		prefix = "gRPC 오류"
+	}
+	if e.robinCode != 0 {
+		msg := e.robinMessage
+		if msg == "" {
+			msg = e.message
+		}
+		if msg == "" {
+			return fmt.Sprintf("%s (status=%s, code=%d)", prefix, e.status, e.robinCode)
+		}
+		return fmt.Sprintf("%s (status=%s, code=%d, msg=%s)", prefix, e.status, e.robinCode, msg)
 	}
 	if e.message == "" {
 		return fmt.Sprintf("%s (status=%s)", prefix, e.status)
@@ -351,7 +364,7 @@ func (e *grpcStatusError) isTransient() bool {
 	}
 }
 
-func newGRPCStatusError(prefix, grpcStatus, grpcMsg string) *grpcStatusError {
+func newGRPCStatusErrorWithDetails(prefix, grpcStatus, grpcMsg, statusDetailsBin string) *grpcStatusError {
 	decoded := grpcMsg
 	if unescaped, err := url.PathUnescape(grpcMsg); err == nil {
 		decoded = unescaped
@@ -359,12 +372,38 @@ func newGRPCStatusError(prefix, grpcStatus, grpcMsg string) *grpcStatusError {
 	if os.Getenv("GEMINI_DEBUG_WIRE") == "1" && decoded != "" {
 		fmt.Fprintf(os.Stderr, "[robin-wire] raw grpc-message (status=%s): %s\n", grpcStatus, decoded)
 	}
-	return &grpcStatusError{
+	gerr := &grpcStatusError{
 		prefix:  prefix,
 		status:  grpcStatus,
 		message: sanitizeGRPCMessage(decoded),
 		rawMsg:  decoded,
 	}
+	if trimmed := strings.TrimSpace(statusDetailsBin); trimmed != "" {
+		raw, err := base64.RawStdEncoding.DecodeString(trimmed)
+		if err != nil {
+			raw, err = base64.StdEncoding.DecodeString(trimmed)
+		}
+		if err == nil {
+			if detail, ok := proto.DecodeGRPCStatusDetails(raw); ok {
+				gerr.robinCode = detail.Code
+				gerr.robinMessage = sanitizeGRPCMessage(detail.Message)
+			}
+		}
+	}
+	return gerr
+}
+
+func newGRPCStatusError(prefix, grpcStatus, grpcMsg string) *grpcStatusError {
+	return newGRPCStatusErrorWithDetails(prefix, grpcStatus, grpcMsg, "")
+}
+
+func IsTermsOfServiceRequired(err error) bool {
+	var gerr *grpcStatusError
+	if !errors.As(err, &gerr) {
+		return false
+	}
+	return gerr.robinCode == RobinStatusCodeTosRequired ||
+		(gerr.status == "9" && strings.Contains(strings.ToLower(gerr.rawMsg), "terms of service"))
 }
 
 func isTransientGRPCError(err error) bool {
@@ -589,12 +628,16 @@ func (c *Client) invokeUnaryOnce(ctx context.Context, rpcPath string, reqPayload
 		if grpcMsg == "" {
 			grpcMsg = resp.Header.Get("Grpc-Message")
 		}
+		grpcDetails := resp.Trailer.Get("Grpc-Status-Details-Bin")
+		if grpcDetails == "" {
+			grpcDetails = resp.Header.Get("Grpc-Status-Details-Bin")
+		}
 		resp.Body.Close()
 		if rerr == nil && (grpcStatus == "" || grpcStatus == "0") {
 			return msg, false, nil
 		}
 		if grpcStatus != "" && grpcStatus != "0" {
-			return nil, grpcStatus == "16", newGRPCStatusError("gRPC 오류", grpcStatus, grpcMsg)
+			return nil, grpcStatus == "16", newGRPCStatusErrorWithDetails("gRPC 오류", grpcStatus, grpcMsg, grpcDetails)
 		}
 		return nil, false, fmt.Errorf("gRPC 응답 프레임 읽기 실패 (%s): %w", rpcPath, rerr)
 	}

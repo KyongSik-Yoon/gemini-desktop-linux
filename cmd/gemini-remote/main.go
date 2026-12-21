@@ -75,6 +75,13 @@ func main() {
 		}
 		fmt.Println("토큰 저장 및 갱신 검증이 완료되었습니다.")
 
+	case "accept-tos":
+		robinCli := robin.NewClient(cfg, authMgr, nil, nil)
+		if err := robinCli.AcceptTermsOfService(ctx); err != nil {
+			fatalf("AcceptTermsOfService 실패: %v", err)
+		}
+		fmt.Println("Gemini 서비스 약관(ToS) 동의가 완료되었습니다.")
+
 	case "register":
 		// RegisterDevice는 도구 선언 스키마만 필요하며 외부 MCP 프로빙/기동은 불필요하다.
 		exec := tools.NewExecutor(cfg, authMgr, nil, nil)
@@ -616,6 +623,7 @@ func usageText() string {
   gemini-remote extract-keys <Gemini.app>   macOS Gemini.app 바이너리에서 OAuth 자격증명 자동 추출
   gemini-remote login [--no-browser]        Google 계정 OAuth 2.0 PKCE 로그인
   gemini-remote import-token [<token>|-]    Refresh/Access Token 등록 (생략 또는 '-' 시 stdin 읽기)
+  gemini-remote accept-tos                  업데이트된 Gemini 서비스 약관(ToS) 동의
   gemini-remote register                    현재 리눅스 머신 및 %d개 로컬 도구를 Robin 서버에 등록
   gemini-remote unregister                  기기 등록 해제
   gemini-remote devices                     계정에 등록된 원격 데스크톱 기기 목록 조회

@@ -3,6 +3,7 @@ package robin
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -408,5 +409,29 @@ func TestInvokeUnaryRetriesTransientReadRPCOnce(t *testing.T) {
 	}
 	if writeCalls.Load() != 1 {
 		t.Fatalf("쓰기 RPC는 재시도하지 않아야 합니다: calls=%d", writeCalls.Load())
+	}
+}
+
+func TestNewGRPCStatusErrorWithDetailsTosRequired(t *testing.T) {
+	robinStatus := proto.NewBuilder()
+	robinStatus.AppendInt32(1, 2)
+	robinStatus.AppendString(2, "Review the updated Terms of Service to keep using Gemini. (1040)")
+	robinStatus.AppendInt32(3, 1040)
+
+	anyMsg := proto.NewBuilder()
+	anyMsg.AppendString(1, "type.googleapis.com/assistant.mobile.robin.RobinStatus")
+	anyMsg.AppendMessage(2, robinStatus.Bytes())
+
+	statusMsg := proto.NewBuilder()
+	statusMsg.AppendInt32(1, 9)
+	statusMsg.AppendMessage(3, anyMsg.Bytes())
+
+	encoded := base64.RawStdEncoding.EncodeToString(statusMsg.Bytes())
+	err := newGRPCStatusErrorWithDetails("gRPC 오류", "9", "", encoded)
+	if !IsTermsOfServiceRequired(err) {
+		t.Fatalf("expected IsTermsOfServiceRequired true: %v", err)
+	}
+	if !strings.Contains(err.Error(), "code=1040") {
+		t.Fatalf("expected code=1040 in error: %s", err.Error())
 	}
 }

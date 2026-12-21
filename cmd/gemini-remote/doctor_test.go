@@ -34,6 +34,12 @@ func TestDiagnoseErrorHint(t *testing.T) {
 			wantSub:   "Diff",
 		},
 		{
+			name:      "ToS 동의 필요",
+			checkName: "robin_user_status",
+			err:       errors.New("gRPC 오류 (status=9, code=1040, msg=Review the updated Terms of Service)"),
+			wantSub:   "gemini-remote accept-tos",
+		},
+		{
 			name:      "Punctual 기본 힌트",
 			checkName: "punctual_choose_server",
 			err:       errors.New("unexpected wire EOF"),

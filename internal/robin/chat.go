@@ -22,6 +22,8 @@ import (
 
 const (
 	PathGetUserStatus         = "/assistant.mobile.robin.RobinService/GetUserStatus"
+	PathGetTermsOfServiceVersion = "/assistant.mobile.robin.RobinService/GetTermsOfServiceVersion"
+	PathAcceptTermsOfService     = "/assistant.mobile.robin.RobinService/AcceptTermsOfService"
 	PathListConversations     = "/assistant.mobile.robin.RobinService/ListConversations"
 	PathListConversationTurns = "/assistant.mobile.robin.RobinService/ListConversationTurns"
 	PathListBots              = "/assistant.mobile.robin.RobinService/ListBots"
@@ -30,6 +32,8 @@ const (
 	PathAbortGeneration       = "/assistant.mobile.robin.RobinService/AbortGeneration"
 	PathDeleteConversation    = "/assistant.mobile.robin.RobinService/DeleteConversation"
 	PathUpdateConversation    = "/assistant.mobile.robin.RobinService/UpdateConversation"
+
+	RobinStatusCodeTosRequired int32 = 1040
 )
 
 // UserProfile은 로그인된 Google 계정의 프로필 및 Gemini 구독 티어 정보다.
@@ -45,6 +49,28 @@ type UserProfile struct {
 
 func (c *Client) buildChatMetadata() []byte {
 	return proto.EncodeChatRequestMetadata(c.locale(), c.timeZone(), strings.ToUpper(c.cfg.DeviceID))
+}
+
+func (c *Client) AcceptTermsOfService(ctx context.Context) error {
+	meta := c.buildChatMetadata()
+	lang := c.locale()
+	versionResp, err := c.invokeUnary(ctx, PathGetTermsOfServiceVersion, proto.EncodeGetTermsOfServiceVersionRequest(lang, meta))
+	if err != nil {
+		return err
+	}
+	tosVersionNo, err := proto.DecodeGetTermsOfServiceVersionResponse(versionResp)
+	if err != nil {
+		return err
+	}
+	if tosVersionNo <= 0 {
+		return fmt.Errorf("GetTermsOfServiceVersion 응답에 약관 버전이 없습니다")
+	}
+	_, err = c.invokeUnary(ctx, PathAcceptTermsOfService, proto.EncodeAcceptTermsOfServiceRequest(lang, proto.ClientTypeMacOS, tosVersionNo, meta))
+	if err != nil {
+		return err
+	}
+	c.userStatusCache.Invalidate()
+	return nil
 }
 
 // GetUserStatus는 현재 계정의 사용 가능한 Gemini 모델 목록과 피커 구성을 조회한다(5분 TTL 캐시 및 동시 호출 병합).
@@ -576,8 +602,12 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				if grpcMsg == "" {
 					grpcMsg = resp.Header.Get("Grpc-Message")
 				}
+				grpcDetails := resp.Trailer.Get("Grpc-Status-Details-Bin")
+				if grpcDetails == "" {
+					grpcDetails = resp.Header.Get("Grpc-Status-Details-Bin")
+				}
 				if grpcStatus != "" && grpcStatus != "0" {
-					return receivedAny, newGRPCStatusError("ProcessQuery gRPC 오류", grpcStatus, grpcMsg)
+					return receivedAny, newGRPCStatusErrorWithDetails("ProcessQuery gRPC 오류", grpcStatus, grpcMsg, grpcDetails)
 				}
 				if !receivedAny && grpcStatus == "" {
 					return false, fmt.Errorf("ProcessQuery 응답 프레임 없이 스트림 조기 종료: %w", io.ErrUnexpectedEOF)
