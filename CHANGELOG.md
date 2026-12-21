@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.9.0] - 2026-12-21
+
+
 ### Highlights
 
 - **Chrome Control (Experimental)**: Gemini can now open web pages in your own Chrome, read them, fill in fields, and press buttons by name, in normal mode and in fast mode. It works in a background tab grouped as "Gemini", so you can keep using your mouse, keyboard, and other tabs, which it never touches. Turn it on under **Settings > Computer use**. It needs Node.js and the [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) in Chrome, plus the key that extension shows; the key is stored only on your computer. Once on, it does not ask again before opening a site, including ones you are signed in to, and page content is sent to Google. Stop, take control, blocking Chrome in the app list, and locking the screen all still stop it. It never fills in password, card, or verification code fields and leaves out what is already typed in them. Some pages only accept a real mouse; on Hyprland, if Chrome is hidden on another monitor, it is brought into view for a few seconds and put back. It does not turn on your desktop's accessibility features, so Chrome does not get slower.
