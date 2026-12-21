@@ -60,6 +60,7 @@ func TestLocalAPIContractForRustIPC(t *testing.T) {
 			"personal_intelligence": true,
 			"custom_instructions": "간결하게 답변",
 			"close_to_tray": false,
+			"start_in_task_mode": true,
 			"sidebar_width": 320
 		}`)
 		patchReq := httptest.NewRequest(http.MethodPatch, "/v1/preferences", bytes.NewReader(patchBody))
@@ -87,6 +88,7 @@ func TestLocalAPIContractForRustIPC(t *testing.T) {
 			"personal_intelligence",
 			"custom_instructions",
 			"close_to_tray",
+			"start_in_task_mode",
 			"sidebar_width",
 		}
 		for _, k := range required {

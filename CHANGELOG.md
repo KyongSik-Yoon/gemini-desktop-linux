@@ -8,8 +8,13 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Features
+
+- **Start in Task Mode**: A new switch under **Settings** opens the app and every new chat in Task mode. It is off by default, and opening an existing conversation still uses Chat mode. ([#17](https://github.com/KyongSik-Yoon/gemini-desktop-linux/issues/17))
+
 ### Fixes & Polish
 
+- **Image, Video, and Memory Requests Stay in Chat**: Requests sent from the image, video, learning, Gem, and memory import screens are no longer sent to your computer as a task when the composer was left in Task mode.
 - **Terms of Service Acceptance (`gemini-remote accept-tos`)**: Accounts that have not yet accepted updated Terms of Service for the macOS client surface (`ClientTypeMacOS = 21`) now see the structured `RobinStatus` error code (`1040`) and an actionable hint in `gemini-remote doctor`, and can accept the updated terms directly via `gemini-remote accept-tos`.
 
 ## [v0.9.0] - 2026-12-21
