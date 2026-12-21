@@ -50,6 +50,7 @@ Linux 上でネイティブな Gemini デスクトップ体験をそのまま利
   - 画面キャプチャ: `slurp` + `grim`（Wayland）または `import` / `scrot`（X11）
   - 音声入力: `pw-record`（PipeWire）または `arecord`（ALSA）
   - デスクトップ通知: `notify-send`（`libnotify`）
+  - Chrome 操作（試験運用）: Node.js（`npx`）と Chrome の [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)。Chrome のツールバーで拡張機能をクリックすると表示されるキーを **設定 > コンピュータの使用** に入力します。初回に補助プログラム（`@playwright/mcp`、約 14 MB）を npm からダウンロードします。
   - CJK 文字描画: `Noto Sans CJK`（`JP` / `KR` / `SC`、またはシステム CJK ゴシック体フォント）
 
 ## インストールとクイックスタート

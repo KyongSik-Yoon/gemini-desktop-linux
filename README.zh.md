@@ -50,6 +50,7 @@
   - 屏幕截图：`slurp` + `grim`（Wayland）或 `import` / `scrot`（X11）
   - 语音输入：`pw-record`（PipeWire）或 `arecord`（ALSA）
   - 桌面通知：`notify-send`（`libnotify`）
+  - Chrome 控制（实验）：Node.js（`npx`）以及 Chrome 中的 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)。点击 Chrome 工具栏中的扩展程序，将显示的密钥填入 **设置 > 使用电脑**。首次使用时会从 npm 下载辅助程序（`@playwright/mcp`，约 14 MB）。
   - 中日韩文字渲染：`Noto Sans CJK`（`SC` / `KR` / `JP` 或系统任意 CJK 无衬线字体）
 
 ## 安装与快速开始
