@@ -8,6 +8,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+## [v0.8.0] - 2026-12-21
+
+
 ### Features
 
 - **Plan Mode for Fast Mode (Experimental)**: A new switch under fast mode, off by default. Gemini plans the whole task first, then finds buttons by their names and presses them in one go, so simple tasks finish in a few seconds instead of several round trips. It still moves the real mouse and asks before using each app as before. To read button names it turns on your desktop's accessibility features (and turns them off again when you switch it off, unless you had them on already); apps that were already open may need a restart before they share names. On screens without names it falls back to clicking by position with less thinking, so it can be less accurate there. Needs `python3` with GObject introspection for AT-SPI.
