@@ -236,18 +236,32 @@ func (c *Catalog) List() []App {
 	return out
 }
 
+// owner는 설정에서 고를 수 있는 이름으로 바꾼다. 같은 앱이 숨은 .desktop 을 하나 더 두기도 한다
+// (크롬의 com.google.Chrome). 숨은 쪽 이름을 쓰면 설정에서 막거나 허용한 것과 달라서 통하지 않는다.
+func (e desktopEntry) owner(entries []desktopEntry) App {
+	if !e.noDisplay || e.wmClass == "" {
+		return e.app
+	}
+	for _, v := range entries {
+		if !v.noDisplay && (v.wmClass == e.wmClass || v.wmClass == "" && v.app.ID == e.wmClass) {
+			return v.app
+		}
+	}
+	return e.app
+}
+
 // ForWindow는 창 클래스의 주인 앱을 찾는다. 설치 정보가 없으면 클래스 이름을 그대로 쓴다.
 func (c *Catalog) ForWindow(class string) App {
 	id := normalizeID(class)
 	entries := c.load()
 	for _, e := range entries {
 		if e.wmClass != "" && e.wmClass == id {
-			return e.app
+			return e.owner(entries)
 		}
 	}
 	for _, e := range entries {
 		if e.app.ID == id {
-			return e.app
+			return e.owner(entries)
 		}
 	}
 	return App{ID: id, Name: class}
@@ -270,7 +284,7 @@ func (c *Catalog) ForLaunch(name string) (app App, launchID string, ok bool) {
 	for _, fits := range match {
 		for _, e := range entries {
 			if fits(e) {
-				return e.app, e.launchID, true
+				return e.owner(entries), e.launchID, true
 			}
 		}
 	}
