@@ -10,6 +10,7 @@
 4. **비블로킹 대화 전환**: `ListTurns` 등 인터랙티브 경로에서 무거운 미디어 인덱싱·원격 조회로 일반 대화를 동기 블로킹하지 않는다. stale-while-revalidate + 비동기 워밍업(`warmMediaCacheAsync`)을 유지한다.
 5. **독립 I/O 병렬화**: 다중 파일 업로드 등 독립적인 네트워크 I/O는 제한된 동시성(예: 최대 4 워커)으로 병렬 실행하고 원본 순서를 보존한다.
 6. **PC 접근성 스위치 금지**: `org.a11y.Status IsEnabled`(`toolkit-accessibility`)를 켜는 코드를 넣지 않는다. 켜지면 크롬이 페이지마다 이름 목록을 만들어 느려지고, 사용자는 까닭을 알기 어렵다. 단추 이름은 스위치 없이 알려 주는 앱에서만 읽는다(`GO-05`). Qt 앱은 우리가 열 때 그 앱에만 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`을 준다. 비슷한 `QT_ACCESSIBILITY`는 크롬도 읽으므로 쓰지 않는다.
+7. **크롬 조종(`internal/chrome`)**: Playwright 도우미에는 이 PC에서 아무 코드나 돌리는 도구(`browser_run_code_unsafe`)가 있다. Gemini에게 도우미를 그대로 보여 주지 않고, 고정 코드(`actions.js`)에 값을 JSON 글자로만 넣어 돌린다. 비밀번호·카드·인증 번호 칸의 값은 `actions.js` 안에서 지운다. 같은 동작을 스스로 다시 하지 않는다(단추를 두 번 누를 수 있다). 도우미 버전은 고정하고, 올릴 때는 진짜 크롬에서 숨은 창과 보이는 창을 모두 시험한다.
 
 ## 2. Rust / iced 프론트엔드 (`ui/src/`)
 

@@ -50,6 +50,7 @@ Ubuntu, Arch, Fedora, Wayland/Hyprland, X11 환경에서 동작하는 비공식 
   - 화면 캡처: Wayland `slurp` + `grim`, X11 `import` 또는 `scrot`
   - 음성 녹음: `pw-record` (PipeWire) 또는 `arecord` (ALSA)
   - 데스크톱 알림: `notify-send` (`libnotify`)
+  - 크롬 조종(실험): Node.js(`npx`)와 크롬의 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm). 크롬 도구 막대에서 확장을 누르면 나오는 열쇠를 **설정 > 컴퓨터 사용**에 넣습니다. 처음 쓸 때 도우미(`@playwright/mcp`, 약 14MB)를 npm에서 내려받습니다.
   - 한·일·중 문자 렌더링: `Noto Sans CJK` (`KR` / `JP` / `SC` 또는 시스템 CJK 폰트)
 
 ## 설치 및 실행

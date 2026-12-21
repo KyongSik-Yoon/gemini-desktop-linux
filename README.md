@@ -35,6 +35,7 @@ Use the full Gemini Desktop experience natively on Linux — and connect your Li
   - **Appearance & Language**: Automatic system/Omarchy Light & Dark theme following (plus manual override) and **English / Korean / Japanese / Chinese localization** (auto-detected from system locale, switchable anytime in Settings)
   - **Efficiency**: Zero idle redraws, `O(delta)` streaming Markdown updates, lazy-loaded thumbnails, and event-filtered input handling
   - **Computer Use from Anywhere** (Wayland compositors with layer-shell, such as Hyprland and Sway): press a shortcut of your choice, type what Gemini should do, and a small box at the top of the screen shows progress, app permission questions, and the answer. Set the shortcut under **Settings > Computer use > Open from anywhere**, or bind `gemini-ui --ask` yourself; pressing it again while Gemini works stops the task, and so does the stop shortcut (the same keys with `Esc`, or `gemini-ui --ask-stop`). Fast mode, the model, the thinking level, and app permissions can be changed from the button that appears when you hover over the box. On GNOME and X11 `gemini-ui --ask` opens the main window instead.
+  - **Chrome Control (experimental)**: Gemini opens web pages in a background tab of your own Chrome and reads, fills in, and clicks them by name, without taking over your mouse or touching your other tabs. Turn it on under **Settings > Computer use**.
 - **Remote Desktop Daemon & CLI (`gemini-remote`, Go 1.27+)**
   - Device registration, presence reporting, bidirectional streaming tool execution with automatic multi-turn session renewal, desktop notifications (`notify-send`), Google Drive attachment support, and `0600` Unix socket local IPC
   - **Shell / Code**: `run_command`, `command_status`, `send_command_input`, `run_python`
@@ -51,6 +52,7 @@ Use the full Gemini Desktop experience natively on Linux — and connect your Li
   - Screen capture: `slurp` + `grim` (Wayland) or `import` / `scrot` (X11)
   - Voice input: `pw-record` (PipeWire) or `arecord` (ALSA)
   - Desktop notifications: `notify-send` (`libnotify`)
+  - Chrome Control: Node.js (`npx`) and the [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) in Chrome. Click the extension in Chrome's toolbar, copy the key it shows, and paste it under **Settings > Computer use**. The helper (`@playwright/mcp`, about 14 MB) is downloaded from npm the first time.
   - CJK text rendering: `Noto Sans CJK` (`KR` / `JP` / `SC`, or any CJK sans-serif system font)
 
 ## Install & Quick Start
