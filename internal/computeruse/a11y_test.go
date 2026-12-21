@@ -5,75 +5,69 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/cua"
 )
 
 type fakeA11y struct {
-	on     bool
-	err    error
-	calls  []bool
-	before func() // 스위치를 바꾸기 직전에 부른다
+	on   bool
+	err  error
+	offs int
 }
 
 func (f *fakeA11y) Enabled(context.Context) (bool, error) { return f.on, f.err }
-func (f *fakeA11y) SetEnabled(_ context.Context, on bool) error {
+func (f *fakeA11y) TurnOff(context.Context) error {
 	if f.err != nil {
 		return f.err
 	}
-	if f.before != nil {
-		f.before()
-	}
-	f.calls = append(f.calls, on)
-	f.on = on
+	f.offs++
+	f.on = false
 	return nil
 }
 
-func TestPlanModeTurnsAccessibilityOnAndBack(t *testing.T) {
+// 접근성 스위치가 켜지면 크롬이 느려진다. 계획 모드까지 다 켜도 스위치는 그대로여야 한다.
+func TestPlanModeNeverTouchesAccessibility(t *testing.T) {
 	g, _ := newTestGuard(t)
 	sw := &fakeA11y{}
 	g.SetA11y(sw)
 	enable(t, g)
-	patch := func(p SettingsPatch) {
-		t.Helper()
-		if err := g.UpdateSettings(p); err != nil {
-			t.Fatal(err)
-		}
+	if err := g.UpdateSettings(SettingsPatch{FastMode: set(true), FastPlan: set(true)}); err != nil {
+		t.Fatal(err)
 	}
-
-	// 빠른 모드가 꺼져 있으면 계획 모드를 켜도 아직 쓰지 않으므로 건드리지 않는다.
-	// 화면은 알림을 받으면 따로 상태를 읽어 간다. 스위치가 바뀌기 직전에 읽은 "꺼짐"이 남으면 안 된다.
-	sw.before = func() { _ = g.State() }
-	patch(SettingsPatch{FastPlan: set(true)})
-	if len(sw.calls) != 0 {
-		t.Fatalf("아직 켜면 안 됨: %v", sw.calls)
-	}
-	patch(SettingsPatch{FastMode: set(true)})
-	if st := g.State(); !sw.on || !st.FastPlan || st.A11y != "on" || !g.cfg.GetComputerUse().A11yByUs {
-		t.Fatalf("계획 모드를 쓰면 켜야 함: %+v %v", st, sw.calls)
-	}
-	patch(SettingsPatch{FastPlan: set(false)})
-	if sw.on || g.cfg.GetComputerUse().A11yByUs || g.State().A11y != "" {
-		t.Fatalf("우리가 켠 것은 도로 꺼야 함: %v", sw.calls)
-	}
-
-	// 사용자가 미리 켜 둔 것은 끄지 않는다.
-	sw.on, sw.calls = true, nil
-	patch(SettingsPatch{FastPlan: set(true)})
-	patch(SettingsPatch{Enabled: set(false)})
-	if !sw.on || len(sw.calls) != 0 {
-		t.Fatalf("사용자가 켠 것을 바꾸면 안 됨: %v", sw.calls)
+	if st := g.State(); !st.FastPlan || st.A11yOn || sw.on || g.cfg.GetComputerUse().A11yByUs {
+		t.Fatalf("계획 모드가 PC 설정을 바꿈: %+v", st)
 	}
 }
 
-func TestPlanModeStaysOffWithoutAccessibility(t *testing.T) {
+func TestAccessibilityLeftOnByOldVersionIsTurnedOff(t *testing.T) {
 	g, _ := newTestGuard(t)
-	g.SetA11y(&fakeA11y{err: errors.New("busctl 없음")})
 	enable(t, g)
-	if err := g.UpdateSettings(SettingsPatch{FastMode: set(true), FastPlan: set(true)}); !errors.Is(err, ErrA11yOff) {
-		t.Fatalf("켜지 못하면 알려야 함: %v", err)
+	mark := func() {
+		t.Helper()
+		if err := g.save(func(c *config.ComputerUseConfig) { c.A11yByUs = true }); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if st := g.State(); st.FastPlan || !st.FastMode {
-		t.Fatalf("계획 모드만 도로 꺼야 함: %+v", st)
+	mark()
+	sw := &fakeA11y{on: true, err: errors.New("버스 없음")}
+	g.SetA11y(sw)
+	if !g.cfg.GetComputerUse().A11yByUs {
+		t.Fatal("끄지 못했으면 표시를 남겨 다음에 다시 끈다")
+	}
+	sw.err = nil
+	g.SetA11y(sw) // 새 판으로 다시 시작
+	if sw.on || g.cfg.GetComputerUse().A11yByUs || g.State().A11yOn {
+		t.Fatal("옛 판이 켜 둔 것은 시작할 때 꺼야 함")
+	}
+
+	// 사용자가 켠 것은 끄지 않고 알리기만 한다.
+	sw = &fakeA11y{on: true}
+	g.SetA11y(sw)
+	if err := g.UpdateSettings(SettingsPatch{FastMode: set(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if !g.State().A11yOn || sw.offs != 0 {
+		t.Fatalf("켜져 있다고 알리기만 해야 함: %+v", sw)
 	}
 }
 

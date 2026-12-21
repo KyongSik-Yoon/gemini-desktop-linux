@@ -1753,15 +1753,15 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "プランモード（試験運用）をオンにしますか？",
             "要开启计划模式（实验）吗？",
         ),
-        "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 단추 이름을 읽으려고 PC의 접근성 기능을 켭니다. 크롬 같은 앱이 조금 무거워질 수 있고, 이미 켜 둔 앱은 다시 켜야 이름을 알려 줍니다. 생각을 줄여서 이름이 없는 화면에서는 덜 정확할 수 있습니다. 끄면 이 앱이 켠 접근성 기능도 끕니다." => (
-            "Gemini plans first, then finds buttons by name and presses them in one go, which is faster. To read button names, this turns on your PC’s accessibility features. Apps like Chrome may get a little heavier, and apps that are already open must be restarted before they share names. It thinks less, so it can be less accurate on screens without names. Turning it off also turns off the accessibility features this app turned on.",
-            "Gemini が先に計画を立て、ボタンを名前で探してまとめて押すので速くなります。ボタン名を読むために PC のアクセシビリティ機能をオンにします。Chrome などのアプリが少し重くなることがあり、すでに開いているアプリは再起動するまで名前を伝えません。考える量を減らすため、名前のない画面では精度が下がることがあります。オフにすると、このアプリがオンにしたアクセシビリティ機能もオフにします。",
-            "Gemini 会先制定计划，再按名称找到按钮并一次性点击，速度更快。为读取按钮名称，将开启电脑的无障碍功能。Chrome 等应用可能会稍微变慢，已打开的应用需要重新启动后才会提供名称。由于思考较少，在没有名称的界面上可能不够准确。关闭后，也会关闭此应用开启的无障碍功能。",
+        "Gemini가 계획을 먼저 세우고 단추를 이름으로 찾아 한 번에 눌러서 더 빠릅니다. 단추 이름을 알려 주는 앱에서만 잘 됩니다. 크롬처럼 이름을 알려 주지 않는 앱에서는 자리를 보고 누르는데, 생각을 줄여서 덜 정확할 수 있습니다. PC 설정은 바꾸지 않습니다." => (
+            "Gemini plans first, then finds buttons by name and presses them in one go, which is faster. It works well only in apps that share their button names. In apps that don’t, such as Chrome, it clicks by position and thinks less, so it can be less accurate. Your PC settings are not changed.",
+            "Gemini が先に計画を立て、ボタンを名前で探してまとめて押すので速くなります。ボタン名を伝えるアプリでのみうまく動きます。Chrome のように名前を伝えないアプリでは位置を見て押し、考える量も減らすため、精度が下がることがあります。PC の設定は変更しません。",
+            "Gemini 会先制定计划，再按名称找到按钮并一次性点击，速度更快。仅在提供按钮名称的应用中效果良好。对于 Chrome 等不提供名称的应用，会按位置点击，并且思考较少，因此可能不够准确。不会更改电脑设置。",
         ),
-        "PC의 접근성 기능이 꺼져 있어 일부 앱의 단추 이름을 읽지 못합니다. 계획 모드를 껐다 다시 켜 주세요" => (
-            "Your PC’s accessibility features are off, so some apps’ button names cannot be read. Turn plan mode off and on again",
-            "PC のアクセシビリティ機能がオフのため、一部のアプリのボタン名を読めません。プランモードをオフにしてから、もう一度オンにしてください",
-            "电脑的无障碍功能已关闭，无法读取部分应用的按钮名称。请关闭计划模式后重新开启",
+        "PC의 접근성 기능이 켜져 있어 크롬 같은 앱이 느려질 수 있습니다. 이 앱이 켠 것이 아닙니다. 화면 읽기 프로그램을 쓰지 않으면 PC 설정에서 꺼 주세요" => (
+            "Your PC’s accessibility features are on, which can slow down apps like Chrome. This app did not turn them on. If you don’t use a screen reader, turn them off in your PC settings",
+            "PC のアクセシビリティ機能がオンのため、Chrome などのアプリが遅くなることがあります。このアプリがオンにしたものではありません。スクリーンリーダーを使わない場合は、PC の設定でオフにしてください",
+            "电脑的无障碍功能已开启，可能会使 Chrome 等应用变慢。这不是由此应用开启的。如果您不使用屏幕阅读器，请在电脑设置中关闭",
         ),
         "이 PC에서는 단추 이름을 읽을 수 없어 보통 빠른 모드로 작업합니다" => (
             "Button names cannot be read on this PC, so it works like normal fast mode",

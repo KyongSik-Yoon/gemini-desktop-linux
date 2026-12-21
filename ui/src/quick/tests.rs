@@ -248,7 +248,7 @@ fn 위험한_설정만_한_번_더_묻는다() {
     let _ = quick.update(Msg::Fast(true));
     assert_eq!(quick.confirm, None);
     let _ = quick.update(Msg::Plan(true));
-    assert_eq!(quick.confirm, Some(Prompt::FastPlan), "PC 설정을 바꾸는 계획 모드는 늘 확인한다");
+    assert_eq!(quick.confirm, Some(Prompt::FastPlan), "덜 정확할 수 있는 계획 모드는 늘 확인한다");
     let _ = quick.update(Msg::Confirm(false));
     let _ = quick.update(Msg::AllowAll(true));
     assert_eq!(quick.confirm, Some(Prompt::AllowAll), "묻지 않기는 늘 확인한다");
@@ -345,7 +345,7 @@ fn 작은_창_스냅샷() {
                 quick.page = Some(Page::Main);
                 shoot(&quick, &name(&format!("settings-{part}")));
             }
-            let _ = quick.remote(state(true, true, json!({"fast_plan": true, "a11y": "off"})));
+            let _ = quick.remote(state(true, true, json!({"fast_plan": true})));
             shoot(&quick, &name("settings-plan"));
             quick.page = Some(Page::Model);
             shoot(&quick, &name("model"));

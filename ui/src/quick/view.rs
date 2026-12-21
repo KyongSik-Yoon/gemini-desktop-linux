@@ -379,7 +379,7 @@ impl Quick {
         };
         let mut lines = vec![Line::gap(4.0), self.switch("빠른 모드(실험)", usage, cu.fast_mode, Msg::Fast)];
         if cu.fast_mode {
-            let note = self.say(cu.plan_warning().unwrap_or("계획을 먼저 세우고 단추를 이름으로 한 번에 눌러 더 빠릅니다"));
+            let note = self.say(cu.plan_note());
             lines.push(Line::gap(8.0));
             lines.push(self.switch("계획 모드(실험)", note, cu.fast_plan, Msg::Plan));
         }
