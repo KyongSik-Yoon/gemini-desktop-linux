@@ -257,6 +257,30 @@ func TestPreferencesCloseToTrayDefaultAndPatch(t *testing.T) {
 	}
 }
 
+func TestPreferencesStartInTaskModeDefaultAndPatch(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *WorkspaceStore {
+		st := &WorkspaceStore{dir: dir, runningScheds: make(map[string]bool)}
+		st.load()
+		return st
+	}
+
+	st := open()
+	if st.GetPreferences().StartInTaskMode {
+		t.Fatal("기본 start_in_task_mode는 false여야 함")
+	}
+	if _, err := st.PatchPreferences(map[string]any{"start_in_task_mode": true}); err != nil {
+		t.Fatalf("PatchPreferences 실패: %v", err)
+	}
+	// 다른 설정을 바꾸거나 이상한 값이 와도 그대로여야 한다.
+	if _, err := st.PatchPreferences(map[string]any{"theme_mode": "dark", "start_in_task_mode": "no"}); err != nil {
+		t.Fatalf("PatchPreferences 실패: %v", err)
+	}
+	if !open().GetPreferences().StartInTaskMode {
+		t.Fatal("재로드 후 start_in_task_mode=true가 유지되어야 함")
+	}
+}
+
 func TestPreferencesSidebarWidthPatchAndClamp(t *testing.T) {
 	dir := t.TempDir()
 	st := &WorkspaceStore{

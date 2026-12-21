@@ -1121,6 +1121,28 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "加载图片失败",
         ),
 
+        // 시작 모드
+        "태스크 모드로 시작" => (
+            "Start in Task mode",
+            "タスクモードで開始",
+            "以任务模式启动",
+        ),
+        "앱을 켜거나 새 채팅을 열 때 태스크 모드로 시작합니다." => (
+            "Open the app and new chats in Task mode.",
+            "アプリの起動時と新しいチャットをタスクモードで開始します。",
+            "打开应用和新建对话时使用任务模式。",
+        ),
+        "새 채팅을 태스크 모드로 시작합니다" => (
+            "New chats will start in Task mode",
+            "新しいチャットをタスクモードで開始します",
+            "新对话将以任务模式开始",
+        ),
+        "새 채팅이 마지막에 쓴 모드를 따릅니다" => (
+            "New chats will keep the last mode you used",
+            "新しいチャットは最後に使ったモードのままになります",
+            "新对话将沿用上次使用的模式",
+        ),
+
         // 시스템 트레이
         "창 닫기 시 트레이로 최소화" => (
             "Minimize to system tray on close",

@@ -566,6 +566,9 @@ pub struct UIPreferences {
     pub custom_instructions: String,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    /// 앱을 켤 때와 새 채팅을 태스크 모드로 시작한다.
+    #[serde(default)]
+    pub start_in_task_mode: bool,
     #[serde(default)]
     pub sidebar_width: u16,
     /// 작은 창이 보통 모드에서 쓸 모델과 사고 수준. 없으면 앱에서 고른 것을 따른다.
@@ -2233,6 +2236,7 @@ mod tests {
                 "personal_intelligence":true,
                 "custom_instructions":"간결하게",
                 "close_to_tray":false,
+                "start_in_task_mode":true,
                 "sidebar_width":320,
                 "unknown_future_opt":{"nested":true}
             }"#,
@@ -2241,12 +2245,14 @@ mod tests {
         assert_eq!(prefs.selected_model_id, "gemini-3-pro");
         assert_eq!(prefs.thinking_level, 4);
         assert!(!prefs.close_to_tray);
+        assert!(prefs.start_in_task_mode);
         assert_eq!(prefs.sidebar_width, 320);
 
         // 3) 구버전 데몬(필드 누락) 하위 호환 기본값 확인
         let minimal: UIPreferences =
             serde_json::from_str("{}").expect("빈 UIPreferences 역직렬화 성공");
         assert!(minimal.close_to_tray);
+        assert!(!minimal.start_in_task_mode);
         assert_eq!(minimal.sidebar_width, 0);
 
         // 4) Gemini 1.153 신규 계약(model_display_name, memory_saved, segment_breaks, collapsed_browsers, imports)
