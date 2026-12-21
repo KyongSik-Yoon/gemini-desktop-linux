@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -16,6 +17,8 @@ var (
 	elicitationItemRe       = regexp.MustCompile(`(?s)<Elicitation\b([^>]*?)/>`)
 	xmlAttrRe               = regexp.MustCompile(`([A-Za-z0-9_:-]+)\s*=\s*"([^"]*)"`)
 	incompleteInteractiveRe = regexp.MustCompile(`(?m)(?:^|\n)[ \t]*<ElicitationsGroup(?:\s+[^>]*)?>\s*(?:<[\s\S]*)?$|(?s)<(?:FollowUp|ElicitationsGroup|Elicitation)\b[^<>]*$`)
+	actionCardPlaceholderRe = regexp.MustCompile(`(?:\!?\[[^\]]*\]\()?(https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_.-]+))\)?`)
+	excessiveNewlinesRe     = regexp.MustCompile(`\n{3,}`)
 )
 
 // RobinService 대화 클라이언트 열거형 상수
@@ -303,25 +306,32 @@ type ElicitationsGroup struct {
 	Items   []ElicitationItem `json:"items"`
 }
 
+type ActionCard struct {
+	ID  string `json:"id"`
+	URL string `json:"url,omitempty"`
+}
+
 // ConversationTurn은 대화방 내 단일 질문-응답 턴이다.
 type ConversationTurn struct {
-	ConversationID   string               `json:"conversation_id"`
-	RequestID        string               `json:"request_id"`
-	ResponseID       string               `json:"response_id"`
-	ParentRequestID  string               `json:"parent_request_id,omitempty"`
-	ParentResponseID string               `json:"parent_response_id,omitempty"`
-	UserText         string               `json:"user_text"`
-	UserAttachments  []TurnAttachment     `json:"user_attachments,omitempty"`
-	ModelText        string               `json:"model_text"`
-	Thoughts         string               `json:"thoughts,omitempty"`
-	StatusText       string               `json:"status_text,omitempty"`
-	ToolActivities   []RemoteToolActivity `json:"tool_activities,omitempty"`
-	GeneratedImages  []GeneratedImage     `json:"generated_images,omitempty"`
-	Artifacts        []TurnArtifact       `json:"artifacts,omitempty"`
-	FollowUp         *FollowUpPrompt      `json:"follow_up,omitempty"`
-	Elicitations     *ElicitationsGroup   `json:"elicitations,omitempty"`
-	IsScheduledRun   bool                 `json:"is_scheduled_run,omitempty"`
-	ScheduledTitle   string               `json:"scheduled_title,omitempty"`
+	ConversationID    string                  `json:"conversation_id"`
+	RequestID         string                  `json:"request_id"`
+	ResponseID        string                  `json:"response_id"`
+	ParentRequestID   string                  `json:"parent_request_id,omitempty"`
+	ParentResponseID  string                  `json:"parent_response_id,omitempty"`
+	UserText          string                  `json:"user_text"`
+	UserAttachments   []TurnAttachment        `json:"user_attachments,omitempty"`
+	ModelText         string                  `json:"model_text"`
+	Thoughts          string                  `json:"thoughts,omitempty"`
+	StatusText        string                  `json:"status_text,omitempty"`
+	ToolActivities    []RemoteToolActivity    `json:"tool_activities,omitempty"`
+	GeneratedImages   []GeneratedImage        `json:"generated_images,omitempty"`
+	Artifacts         []TurnArtifact          `json:"artifacts,omitempty"`
+	FollowUp          *FollowUpPrompt         `json:"follow_up,omitempty"`
+	Elicitations      *ElicitationsGroup      `json:"elicitations,omitempty"`
+	ActionCards       []ActionCard            `json:"action_cards,omitempty"`
+	AwaitingInput     bool                    `json:"awaiting_input,omitempty"`
+	IsScheduledRun    bool                    `json:"is_scheduled_run,omitempty"`
+	ScheduledTitle    string                  `json:"scheduled_title,omitempty"`
 	ModelAttribution  string                  `json:"model_attribution,omitempty"`
 	ModelDisplayName  string                  `json:"model_display_name,omitempty"`
 	BardModeID        string                  `json:"bard_mode_id,omitempty"`
@@ -438,9 +448,9 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 					}
 				case 4:
 					selectedID = string(s.Bytes)
-				case 5: // repeated StatusUpdateResponse (히스토리 사고/도구 요약)
+				case 5:
 					if s.WireType == WireBytes {
-						st, goalTitle, acts := decodeStatusUpdateResponseDetail(s.Bytes)
+						st, goalTitle, acts, awaiting := decodeStatusUpdateResponseDetail(s.Bytes)
 						if st != "" {
 							t.StatusText = st
 						}
@@ -450,6 +460,13 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 						if len(acts) > 0 {
 							t.ToolActivities = append(t.ToolActivities, acts...)
 						}
+						if awaiting {
+							t.AwaitingInput = true
+						}
+					}
+				case 10:
+					if s.WireType == WireVarint && s.Varint != 0 {
+						t.AwaitingInput = true
 					}
 				case 11:
 					t.Aborted = s.Varint != 0
@@ -477,6 +494,9 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			}
 			if len(chosen.Artifacts) > 0 {
 				t.Artifacts = chosen.Artifacts
+			}
+			if len(chosen.ActionCards) > 0 {
+				t.ActionCards = chosen.ActionCards
 			}
 			t.FollowUp = chosen.FollowUp
 			t.Elicitations = chosen.Elicitations
@@ -594,6 +614,7 @@ type decodedModelResponse struct {
 	Text              string
 	Thoughts          string
 	Artifacts         []TurnArtifact
+	ActionCards       []ActionCard
 	FollowUp          *FollowUpPrompt
 	Elicitations      *ElicitationsGroup
 	CompletenessState int32
@@ -984,7 +1005,45 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 	} else {
 		out.Text = spanTagRe.ReplaceAllString(displayText, "")
 	}
+
+	cleanedText, cards := extractActionCards(out.Text)
+	out.Text = cleanedText
+	if len(cards) == 0 && displayText != "" {
+		_, displayCards := extractActionCards(displayText)
+		cards = displayCards
+	}
+	if len(cards) > 0 {
+		out.ActionCards = cards
+	}
 	return out
+}
+
+func extractActionCards(raw string) (string, []ActionCard) {
+	if !strings.Contains(raw, "googleusercontent.com/action_card_content/") {
+		return raw, nil
+	}
+	codeRanges := markdownCodeRanges(raw)
+	seen := make(map[string]struct{})
+	var cards []ActionCard
+	cleaned, _ := replaceOutsideCodeWithRanges(raw, codeRanges, actionCardPlaceholderRe, func(_ string, sub []string) string {
+		if len(sub) >= 3 {
+			cardURL := strings.TrimSpace(sub[1])
+			cardID := strings.TrimSpace(sub[2])
+			if cardID != "" {
+				if _, ok := seen[cardID]; !ok {
+					seen[cardID] = struct{}{}
+					cards = append(cards, ActionCard{ID: cardID, URL: cardURL})
+				}
+			}
+		}
+		return ""
+	})
+	if len(cards) == 0 {
+		return raw, nil
+	}
+	cleaned = excessiveNewlinesRe.ReplaceAllString(cleaned, "\n\n")
+	cleaned = strings.TrimSpace(cleaned)
+	return cleaned, cards
 }
 
 func decodeTurnArtifact(data []byte) (TurnArtifact, bool) {
@@ -1319,10 +1378,12 @@ type ChatStreamChunk struct {
 	ThoughtsDelta     string               `json:"thoughts_delta,omitempty"`
 	StatusText        string               `json:"status_text,omitempty"`
 	ToolActivities    []RemoteToolActivity `json:"tool_activities,omitempty"`
-	Artifacts         []TurnArtifact       `json:"artifacts,omitempty"`
-	FollowUp          *FollowUpPrompt      `json:"follow_up,omitempty"`
-	Elicitations      *ElicitationsGroup   `json:"elicitations,omitempty"`
-	TargetDeviceName  string               `json:"target_device_name,omitempty"`
+	Artifacts         []TurnArtifact          `json:"artifacts,omitempty"`
+	FollowUp          *FollowUpPrompt         `json:"follow_up,omitempty"`
+	Elicitations      *ElicitationsGroup      `json:"elicitations,omitempty"`
+	ActionCards       []ActionCard            `json:"action_cards,omitempty"`
+	AwaitingInput     bool                    `json:"awaiting_input,omitempty"`
+	TargetDeviceName  string                  `json:"target_device_name,omitempty"`
 	Title             string                  `json:"title,omitempty"`
 	ModelAttribution  string                  `json:"model,omitempty"`
 	ModelDisplayName  string                  `json:"model_display_name,omitempty"`
@@ -1411,6 +1472,9 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 				if len(mr.Artifacts) > 0 {
 					chunk.Artifacts = mr.Artifacts
 				}
+				if len(mr.ActionCards) > 0 {
+					chunk.ActionCards = mr.ActionCards
+				}
 				chunk.FollowUp = mr.FollowUp
 				chunk.Elicitations = mr.Elicitations
 				chunk.CompletenessState = mr.CompletenessState
@@ -1431,14 +1495,17 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 					chunk.Title = string(tf.Bytes)
 				}
 			}
-		case 6: // status_update_response (StatusUpdateResponse)
+		case 6:
 			if f.WireType == WireBytes {
-				statusText, activities := decodeStatusUpdateResponse(f.Bytes)
+				statusText, activities, awaiting := decodeStatusUpdateResponse(f.Bytes)
 				if statusText != "" {
 					chunk.StatusText = statusText
 				}
 				if len(activities) > 0 {
 					chunk.ToolActivities = append(chunk.ToolActivities, activities...)
+				}
+				if awaiting {
+					chunk.AwaitingInput = true
 				}
 			}
 		case 9: // is_message_tree_completed
@@ -1465,9 +1532,68 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 	return chunk
 }
 
-func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity) {
-	statusText, _, activities := decodeStatusUpdateResponseDetail(data)
-	return statusText, activities
+func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity, bool) {
+	statusText, _, activities, awaiting := decodeStatusUpdateResponseDetail(data)
+	return statusText, activities, awaiting
+}
+
+func isPrintableToolIdent(b []byte) bool {
+	if len(b) == 0 || !utf8.Valid(b) {
+		return false
+	}
+	for _, r := range string(b) {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeRemyToolIdentity(data []byte) (string, string) {
+	sub, err := ParseFields(data)
+	if err != nil {
+		return "", ""
+	}
+	var ns, tool string
+	var f1Bytes []byte
+	for _, sf := range sub {
+		if sf.WireType != WireBytes {
+			continue
+		}
+		switch sf.Num {
+		case 1:
+			f1Bytes = sf.Bytes
+		case 2:
+			tool = strings.TrimSpace(string(sf.Bytes))
+		}
+	}
+	if len(f1Bytes) > 0 {
+		if tool == "" {
+			if nested, nerr := ParseFields(f1Bytes); nerr == nil && len(nested) > 0 {
+				var nns, ntool string
+				validNested := true
+				for _, nf := range nested {
+					if nf.WireType != WireBytes || !isPrintableToolIdent(nf.Bytes) {
+						validNested = false
+						break
+					}
+					switch nf.Num {
+					case 1:
+						nns = strings.TrimSpace(string(nf.Bytes))
+					case 2:
+						ntool = strings.TrimSpace(string(nf.Bytes))
+					default:
+						validNested = false
+					}
+				}
+				if validNested && (nns != "" || ntool != "") {
+					return nns, ntool
+				}
+			}
+		}
+		ns = strings.TrimSpace(string(f1Bytes))
+	}
+	return ns, tool
 }
 
 func cleanToolStatusText(raw, toolName string) string {
@@ -1506,14 +1632,15 @@ func dedupToolActivities(in []RemoteToolActivity) []RemoteToolActivity {
 	return out
 }
 
-func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteToolActivity) {
+func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteToolActivity, bool) {
 	fields, err := ParseFields(data)
 	if err != nil {
-		return "", "", nil
+		return "", "", nil, false
 	}
 	var statusText string
 	var goalTitle string
 	var activities []RemoteToolActivity
+	var awaitingInput bool
 	for _, f := range fields {
 		switch f.Num {
 		case 1: // text
@@ -1585,18 +1712,13 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 							act.Action = string(tf.Bytes)
 						case 5:
 							act.Name = strings.TrimSpace(string(tf.Bytes))
-						case 8: // 도구 식별 서브메시지 (1: namespace, 2: raw_tool_name)
-							sub, _ := ParseFields(tf.Bytes)
-							for _, sf := range sub {
-								if sf.WireType != WireBytes {
-									continue
-								}
-								switch sf.Num {
-								case 1:
-									act.Namespace = strings.TrimSpace(string(sf.Bytes))
-								case 2:
-									act.ToolName = strings.TrimSpace(string(sf.Bytes))
-								}
+						case 8:
+							ns, tool := decodeRemyToolIdentity(tf.Bytes)
+							if ns != "" {
+								act.Namespace = ns
+							}
+							if tool != "" {
+								act.ToolName = tool
 							}
 						case 9:
 							if act.ID == "" {
@@ -1611,11 +1733,20 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 						act.Explanation = cleanToolStatusText(act.Explanation, act.Name)
 						activities = append(activities, act)
 					}
-				case 4: // model_thought_summary
+				case 4:
 					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
 						statusText = cleanToolStatusText(string(rf.Bytes), "")
 					}
-				case 9: // goal_title (예약 작업/태스크 제목)
+				case 5:
+					if rf.WireType == WireBytes {
+						pfs, _ := ParseFields(rf.Bytes)
+						for _, pf := range pfs {
+							if pf.Num == 1 && pf.WireType == WireVarint && pf.Varint == 2 {
+								awaitingInput = true
+							}
+						}
+					}
+				case 9:
 					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
 						title := strings.TrimSpace(string(rf.Bytes))
 						if goalTitle == "" {
@@ -1636,7 +1767,7 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 	if len(activities) > 0 && strings.Contains(statusText, "{tool_") {
 		statusText = cleanToolStatusText(statusText, activities[0].Name)
 	}
-	return statusText, goalTitle, dedupToolActivities(activities)
+	return statusText, goalTitle, dedupToolActivities(activities), awaitingInput
 }
 
 // EncodeAbortGenerationRequest는 진행 중인 생성을 중단하는 요청을 인코딩한다.

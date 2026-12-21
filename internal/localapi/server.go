@@ -873,8 +873,7 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
 	if s.remoteCtrl != nil {
 		for i := range res.Turns {
-			// 아직 실행 중인 턴의 대기 중 호출을 오탐하지 않도록 완료된 턴만 주석 처리한다.
-			if res.Turns[i].CompletenessState == proto.CompletenessPartial {
+			if res.Turns[i].CompletenessState == proto.CompletenessPartial || res.Turns[i].AwaitingInput {
 				continue
 			}
 			s.remoteCtrl.AnnotateToolActivities(convID, res.Turns[i].ToolActivities)
@@ -1279,7 +1278,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 		s.store.AddLibraryEntries(entries)
 	}
-	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 {
+	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 && !final.AwaitingInput {
 		targetConvID := strings.TrimSpace(final.ConversationID)
 		if targetConvID == "" {
 			targetConvID = strings.TrimSpace(params.ConversationID)
@@ -1320,6 +1319,8 @@ func (s *Server) recoverChatTurnAfterEOF(
 			len(turn.Artifacts) > 0 ||
 			len(turn.GeneratedImages) > 0 ||
 			len(turn.ToolActivities) > 0 ||
+			len(turn.ActionCards) > 0 ||
+			turn.AwaitingInput ||
 			turn.FollowUp != nil ||
 			turn.Elicitations != nil
 		if !hasPayload {
@@ -1412,6 +1413,12 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	}
 	if len(turn.Artifacts) > 0 {
 		out.Artifacts = turn.Artifacts
+	}
+	if len(turn.ActionCards) > 0 {
+		out.ActionCards = turn.ActionCards
+	}
+	if turn.AwaitingInput {
+		out.AwaitingInput = true
 	}
 	if turn.FollowUp != nil {
 		out.FollowUp = turn.FollowUp

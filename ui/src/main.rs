@@ -33,7 +33,7 @@ use iced::{
 use ipc::{
     BardModeOption, BotSummary, BotsResponse, ChatStreamChunk, ChatStreamRequest,
     CollapsedBrowserBlock, ConversationSummary, ConversationTurn, DevicesResponse,
-    ElicitationsGroup, FollowUpPrompt, GeminiQuotaResult, GeneratedImage, HealthResponse,
+    ActionCard, ElicitationsGroup, FollowUpPrompt, GeminiQuotaResult, GeneratedImage, HealthResponse,
     ImportEntry, LibraryEntry, LibraryResponse, ListConversationsResponse, ListSkillsResponse,
     ListTurnsResponse, ModelsResponse, MonothreadConversation, MonothreadTopicCluster, Notebook,
     NotebooksResponse, RecommendedSchedule, RegisteredDevice, RemoteEvent, RemoteSkill,
@@ -241,6 +241,8 @@ pub(crate) struct ChatMessage {
     pub(crate) artifact_metas: Vec<markdown_view::ArtifactRenderMeta>,
     pub(crate) follow_up: Option<FollowUpPrompt>,
     pub(crate) elicitations: Option<ElicitationsGroup>,
+    pub(crate) action_cards: Vec<ActionCard>,
+    pub(crate) awaiting_input: bool,
     pub(crate) is_scheduled_run: bool,
     pub(crate) scheduled_title: String,
     pub(crate) aborted: bool,
@@ -274,6 +276,8 @@ impl ChatMessage {
             artifact_metas: Vec::new(),
             follow_up: None,
             elicitations: None,
+            action_cards: Vec::new(),
+            awaiting_input: false,
             is_scheduled_run: false,
             scheduled_title: String::new(),
             aborted: false,
@@ -308,6 +312,8 @@ impl ChatMessage {
             artifact_metas: Vec::new(),
             follow_up: None,
             elicitations: None,
+            action_cards: Vec::new(),
+            awaiting_input: false,
             is_scheduled_run: false,
             scheduled_title: String::new(),
             aborted: false,
@@ -803,6 +809,8 @@ pub(crate) enum Message {
     FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
     SendElicitation(usize, usize),
+    ApproveActionCard(usize),
+    CancelActionCard(usize),
 
     // 노트북
     NewNotebook,
@@ -1528,7 +1536,9 @@ impl App {
             || !last.generated_images.is_empty()
             || !last.artifacts.is_empty()
             || last.follow_up.is_some()
-            || last.elicitations.is_some();
+            || last.elicitations.is_some()
+            || !last.action_cards.is_empty()
+            || last.awaiting_input;
         !has_body || (!last.thoughts.is_empty() && !last.thoughts_expanded && last.raw_text.is_empty())
     }
 
@@ -3501,6 +3511,8 @@ impl App {
                         || !t.artifacts.is_empty()
                         || t.follow_up.is_some()
                         || t.elicitations.is_some()
+                        || !t.action_cards.is_empty()
+                        || t.awaiting_input
                         || t.aborted
                     {
                         let mut m = ChatMessage::model(
@@ -3520,6 +3532,8 @@ impl App {
                         m.set_artifacts(t.artifacts.clone());
                         m.follow_up = t.follow_up.clone();
                         m.elicitations = t.elicitations.clone();
+                        m.action_cards = t.action_cards.clone();
+                        m.awaiting_input = t.awaiting_input;
                         m.is_scheduled_run = t.is_scheduled_run;
                         m.scheduled_title = t.scheduled_title.clone();
                         m.aborted = t.aborted;
@@ -5277,6 +5291,26 @@ impl App {
                 }
                 self.dispatch_prompt(query, Vec::new())
             }
+            Message::ApproveActionCard(idx) => {
+                if self.is_streaming {
+                    return Task::none();
+                }
+                if let Some(msg) = self.messages.get_mut(idx) {
+                    msg.awaiting_input = false;
+                }
+                let prompt = t(self.locale, "승인하고 계속 진행해줘").to_string();
+                self.dispatch_prompt(prompt, Vec::new())
+            }
+            Message::CancelActionCard(idx) => {
+                if self.is_streaming {
+                    return Task::none();
+                }
+                if let Some(msg) = self.messages.get_mut(idx) {
+                    msg.awaiting_input = false;
+                }
+                let prompt = t(self.locale, "이 작업은 취소해줘").to_string();
+                self.dispatch_prompt(prompt, Vec::new())
+            }
             Message::DismissError => {
                 self.error_banner = None;
                 Task::none()
@@ -5664,6 +5698,16 @@ impl App {
             }
             if ch.elicitations.is_some() {
                 last.elicitations = ch.elicitations.clone();
+            }
+            if !ch.action_cards.is_empty() {
+                for card in &ch.action_cards {
+                    if !last.action_cards.iter().any(|c| c.id == card.id) {
+                        last.action_cards.push(card.clone());
+                    }
+                }
+            }
+            if ch.awaiting_input {
+                last.awaiting_input = true;
             }
             for act in &ch.tool_activities {
                 let exists = last.tool_activities.iter_mut().find(|existing| {
@@ -6428,6 +6472,8 @@ mod url_safety_tests {
             artifacts: Vec::new(),
             follow_up: None,
             elicitations: None,
+            action_cards: Vec::new(),
+            awaiting_input: false,
             target_device_name: String::new(),
             title: String::new(),
             model: String::new(),
@@ -7488,6 +7534,48 @@ mod url_safety_tests {
         assert_eq!(blocked.namespace, "client");
         assert_eq!(blocked.tool_name, "write_to_file");
         assert!(blocked.policy_blocked);
+    }
+
+    #[test]
+    fn action_card_and_awaiting_input_deserialize_and_apply_to_messages() {
+        let turn: crate::ipc::ConversationTurn = serde_json::from_str(
+            r#"{
+                "conversation_id": "c_1",
+                "request_id": "r_2",
+                "response_id": "rc_2",
+                "user_text": "swarm it",
+                "model_text": "",
+                "awaiting_input": true,
+                "action_cards": [{"id": "1699684628081590327", "url": "http://googleusercontent.com/action_card_content/1699684628081590327"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(turn.awaiting_input);
+        assert_eq!(turn.action_cards.len(), 1);
+        assert_eq!(turn.action_cards[0].id, "1699684628081590327");
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_1".into());
+        app.conv_load_seq = 1;
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_1".into(),
+            Ok(crate::ipc::ListTurnsResponse { turns: vec![turn] }),
+        ));
+        assert_eq!(app.messages.len(), 2);
+        let model_msg = &app.messages[1];
+        assert!(model_msg.awaiting_input);
+        assert_eq!(model_msg.action_cards.len(), 1);
+
+        let mut ch = dummy_chunk("", "");
+        ch.awaiting_input = true;
+        ch.action_cards.push(crate::ipc::ActionCard {
+            id: "card_2".into(),
+            url: "https://googleusercontent.com/action_card_content/card_2".into(),
+        });
+        app.apply_chunk(&ch, false);
+        assert_eq!(app.messages[1].action_cards.len(), 2);
+        assert!(app.messages[1].awaiting_input);
     }
 
     #[test]

@@ -2059,11 +2059,16 @@ impl App {
                     content = content.push(thought_box);
                 }
 
+                let has_action_card = msg.awaiting_input
+                    || !msg.action_cards.is_empty()
+                    || msg.markdown.has_action_card_ref();
+
                 let has_body = !msg.raw_text.is_empty()
                     || !msg.generated_images.is_empty()
                     || !msg.artifacts.is_empty()
                     || msg.follow_up.is_some()
-                    || msg.elicitations.is_some();
+                    || msg.elicitations.is_some()
+                    || has_action_card;
 
                 if !has_body && is_streaming_here {
                     let waiting_msg = if live_tool_running || !visible_tools.is_empty() {
@@ -2102,6 +2107,153 @@ impl App {
                             },
                         );
                         content = content.push(md_view);
+                    }
+
+                    if has_action_card {
+                        let accent = pal.accent;
+                        let accent_soft = pal.accent_soft;
+                        let card_bg = if msg.awaiting_input {
+                            Color::from_rgba(warning.r, warning.g, warning.b, 0.10)
+                        } else {
+                            bg_thought
+                        };
+                        let card_border = if msg.awaiting_input {
+                            Color::from_rgba(warning.r, warning.g, warning.b, 0.38)
+                        } else {
+                            border_subtle
+                        };
+                        let badge_color = if msg.awaiting_input { warning } else { accent };
+                        let title_label = if msg.awaiting_input {
+                            t(loc, "작업 승인 대기 중")
+                        } else {
+                            t(loc, "작업 승인 요청")
+                        };
+
+                        let mut card_col = column![
+                            row![
+                                Icon::Flag.view(16.0, badge_color),
+                                text(title_label)
+                                    .size(14.0)
+                                    .font(font_semibold())
+                                    .color(text_primary),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            text(t(
+                                loc,
+                                "Gemini가 요청한 작업을 실행하기 전에 사용자 확인을 기다리고 있습니다."
+                            ))
+                            .size(13.5)
+                            .line_height(text::LineHeight::Relative(1.5))
+                            .color(text_secondary)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(8)
+                        .width(Fill);
+
+                        if !visible_tools.is_empty() {
+                            let n = visible_tools.len();
+                            let pending_label = match loc {
+                                crate::i18n::Locale::Ko => format!("대기 중인 도구 호출 {n}건"),
+                                crate::i18n::Locale::En => format!(
+                                    "{n} pending tool {}",
+                                    if n == 1 { "call" } else { "calls" }
+                                ),
+                                crate::i18n::Locale::Ja => format!("保留中のツール呼び出し {n}件"),
+                                crate::i18n::Locale::Zh => format!("待处理的工具调用 {n} 项"),
+                            };
+                            card_col = card_col.push(
+                                text(pending_label)
+                                    .size(12.5)
+                                    .font(font_medium())
+                                    .color(badge_color),
+                            );
+                        }
+
+                        if !is_streaming_here && (msg.awaiting_input || is_last) {
+                            let approve_btn = button(
+                                row![
+                                    Icon::Check.view(14.0, accent),
+                                    text(t(loc, "승인 후 계속"))
+                                        .size(13.0)
+                                        .font(font_medium())
+                                        .color(accent),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .on_press(Message::ApproveActionCard(idx))
+                            .padding([8, 14])
+                            .style(move |_, status| {
+                                let hovered = matches!(status, button::Status::Hovered);
+                                button::Style {
+                                    background: Some(Background::Color(if hovered {
+                                        Color::from_rgba(accent.r, accent.g, accent.b, 0.22)
+                                    } else {
+                                        accent_soft
+                                    })),
+                                    text_color: accent,
+                                    border: Border {
+                                        radius: 10.0.into(),
+                                        width: 1.0,
+                                        color: Color::from_rgba(accent.r, accent.g, accent.b, 0.45),
+                                    },
+                                    ..button::Style::default()
+                                }
+                            });
+
+                            let cancel_btn = button(
+                                row![
+                                    Icon::Close.view(14.0, text_secondary),
+                                    text(t(loc, "취소"))
+                                        .size(13.0)
+                                        .font(font_medium())
+                                        .color(text_primary),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .on_press(Message::CancelActionCard(idx))
+                            .padding([8, 14])
+                            .style(move |_, status| {
+                                let hovered = matches!(status, button::Status::Hovered);
+                                button::Style {
+                                    background: Some(Background::Color(if hovered {
+                                        bg_hover
+                                    } else {
+                                        bg_chip
+                                    })),
+                                    text_color: text_primary,
+                                    border: Border {
+                                        radius: 10.0.into(),
+                                        width: 1.0,
+                                        color: border_subtle,
+                                    },
+                                    ..button::Style::default()
+                                }
+                            });
+
+                            card_col = card_col.push(
+                                row![approve_btn, cancel_btn]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center),
+                            );
+                        }
+
+                        content = content.push(
+                            container(card_col)
+                                .padding([14, 16])
+                                .width(Fill)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(card_bg)),
+                                    border: Border {
+                                        radius: 14.0.into(),
+                                        width: 1.0,
+                                        color: card_border,
+                                    },
+                                    ..container::Style::default()
+                                }),
+                        );
                     }
 
                     if let Some(fu) = &msg.follow_up {

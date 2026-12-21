@@ -1940,6 +1940,24 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "アプリ名を検索",
             "搜索应用",
         ),
+        "작업 승인 대기 중" => ("Approval required", "承認待ち", "等待批准"),
+        "작업 승인 요청" => ("Action approval", "アクション承認", "操作批准"),
+        "Gemini가 요청한 작업을 실행하기 전에 사용자 확인을 기다리고 있습니다." => (
+            "Gemini paused before running the requested actions and is waiting for your confirmation.",
+            "Geminiはリクエストされたアクションを実行する前に確認を待っています。",
+            "Gemini 在执行请求的操作前已暂停，正在等待您的确认。",
+        ),
+        "승인 후 계속" => ("Approve & continue", "承認して続行", "批准并继续"),
+        "승인하고 계속 진행해줘" => (
+            "Approve and continue.",
+            "承認して続行してください。",
+            "批准并继续。",
+        ),
+        "이 작업은 취소해줘" => (
+            "Cancel this action.",
+            "この操作をキャンセルしてください。",
+            "取消此操作。",
+        ),
 
         _ => return None,
     };
@@ -1981,7 +1999,15 @@ mod tests {
 
     #[test]
     fn key_translations_cover_ko_en_ja_zh() {
-        for key in ["새 채팅", "사고 수준", "화면 테마", "언어", "허용 폴더"] {
+        for key in [
+            "새 채팅",
+            "사고 수준",
+            "화면 테마",
+            "언어",
+            "허용 폴더",
+            "작업 승인 대기 중",
+            "승인 후 계속",
+        ] {
             assert_eq!(t(Locale::Ko, key), key);
             assert_ne!(t(Locale::En, key), key, "missing EN for {key}");
             assert_ne!(t(Locale::Ja, key), key, "missing JA for {key}");

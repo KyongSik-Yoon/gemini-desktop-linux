@@ -447,7 +447,10 @@ func TestDecodeRemyToolCallF8NamespaceAndToolName(t *testing.T) {
 	status := NewBuilder()
 	status.AppendMessage(13, remy.Bytes())
 
-	_, _, acts := decodeStatusUpdateResponseDetail(status.Bytes())
+	_, _, acts, awaiting := decodeStatusUpdateResponseDetail(status.Bytes())
+	if awaiting {
+		t.Fatalf("expected awaiting=false for normal tool status")
+	}
 	if len(acts) != 2 {
 		t.Fatalf("도구 활동 2건 기대, got=%d (%+v)", len(acts), acts)
 	}
@@ -620,5 +623,127 @@ func TestDecodeGRPCStatusDetails(t *testing.T) {
 	}
 	if detail.Category != 2 || detail.Code != 1040 || detail.Message != "Review the updated Terms of Service to keep using Gemini. (1040)" {
 		t.Fatalf("unexpected detail: %+v", detail)
+	}
+}
+
+func TestDecodeActionCardAndAwaitingInputAndNestedRemyToolIdentity(t *testing.T) {
+	dt := NewBuilder()
+	dt.AppendString(1, "\nF\n\nhttp://googleusercontent.com/action_card_content/1699684628081590327")
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_d097a7f5b525d282")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendString(4, "")
+	mr.AppendInt32(19, CompletenessComplete)
+
+	nestedIdentInner := NewBuilder()
+	nestedIdentInner.AppendString(1, "client")
+	nestedIdentInner.AppendString(2, "execute_mcp")
+	nestedIdent := NewBuilder()
+	nestedIdent.AppendMessage(1, nestedIdentInner.Bytes())
+
+	nestedCall := NewBuilder()
+	nestedCall.AppendString(5, "Running MCP tool")
+	nestedCall.AppendMessage(8, nestedIdent.Bytes())
+	nestedCall.AppendString(10, "call_nested_1")
+
+	flatIdent := NewBuilder()
+	flatIdent.AppendString(1, "client")
+	flatIdent.AppendString(2, "read_file")
+
+	flatCall := NewBuilder()
+	flatCall.AppendString(5, "Reading file")
+	flatCall.AppendMessage(8, flatIdent.Bytes())
+	flatCall.AppendString(10, "call_flat_1")
+
+	pauseState := NewBuilder()
+	pauseState.AppendInt32(1, 2)
+	pauseState.AppendString(2, "c_a5b8f0331b738949")
+
+	remy := NewBuilder()
+	remy.AppendMessage(1, nestedCall.Bytes())
+	remy.AppendMessage(1, flatCall.Bytes())
+	remy.AppendMessage(5, pauseState.Bytes())
+
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendString(4, "rc_d097a7f5b525d282")
+	savedResp.AppendMessage(5, status.Bytes())
+	savedResp.AppendInt32(10, 1)
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_a5b8f0331b738949")
+	ids.AppendString(2, "r_134015137c0da2c9")
+
+	turn := NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("decode turns failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	got := decoded.Turns[0]
+	if !got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=true")
+	}
+	if strings.Contains(got.ModelText, "action_card_content") {
+		t.Fatalf("raw action_card_content URL leaked into ModelText: %q", got.ModelText)
+	}
+	if got.ModelText != "F" {
+		t.Fatalf("unexpected ModelText: got=%q want=%q", got.ModelText, "F")
+	}
+	if len(got.ActionCards) != 1 || got.ActionCards[0].ID != "1699684628081590327" ||
+		got.ActionCards[0].URL != "http://googleusercontent.com/action_card_content/1699684628081590327" {
+		t.Fatalf("unexpected ActionCards: %+v", got.ActionCards)
+	}
+	if len(got.ToolActivities) != 2 {
+		t.Fatalf("expected 2 tool activities, got %d: %+v", len(got.ToolActivities), got.ToolActivities)
+	}
+	if got.ToolActivities[0].Namespace != "client" || got.ToolActivities[0].ToolName != "execute_mcp" || !got.ToolActivities[0].IsClientTool() {
+		t.Fatalf("nested #8.#1 decode mismatch: %+v", got.ToolActivities[0])
+	}
+	if got.ToolActivities[1].Namespace != "client" || got.ToolActivities[1].ToolName != "read_file" || !got.ToolActivities[1].IsClientTool() {
+		t.Fatalf("flat #8 decode mismatch: %+v", got.ToolActivities[1])
+	}
+
+	cgr := NewBuilder()
+	cgr.AppendMessage(1, mr.Bytes())
+	cgr.AppendMessage(2, ids.Bytes())
+	cgr.AppendMessage(6, status.Bytes())
+	stream := NewBuilder()
+	stream.AppendMessage(1, cgr.Bytes())
+	frame := NewBuilder()
+	frame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+
+	chunks, err := DecodeProcessQueryResponseFrame(frame.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("decode stream frame failed: chunks=%d err=%v", len(chunks), err)
+	}
+	ch := chunks[0]
+	if !ch.AwaitingInput {
+		t.Fatalf("expected chunk AwaitingInput=true")
+	}
+	if strings.Contains(ch.Text, "action_card_content") {
+		t.Fatalf("raw action_card_content URL leaked into chunk.Text: %q", ch.Text)
+	}
+	if len(ch.ActionCards) != 1 || ch.ActionCards[0].ID != "1699684628081590327" {
+		t.Fatalf("unexpected chunk ActionCards: %+v", ch.ActionCards)
+	}
+}
+
+func TestExtractActionCardsPreservesCodeBlocks(t *testing.T) {
+	raw := "예시:\n```\nhttp://googleusercontent.com/action_card_content/999\n```\n"
+	cleaned, cards := extractActionCards(raw)
+	if len(cards) != 0 {
+		t.Fatalf("expected code-fenced action card URL to be ignored, got %+v", cards)
+	}
+	if cleaned != raw {
+		t.Fatalf("expected code-fenced text unchanged: got=%q want=%q", cleaned, raw)
 	}
 }

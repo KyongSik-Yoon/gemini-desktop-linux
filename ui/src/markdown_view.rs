@@ -107,6 +107,7 @@ pub(crate) struct ParsedMarkdown {
     blocks: Vec<MarkdownBlock>,
     image_ref_count: usize,
     canvas_ref_count: usize,
+    action_card_ref_count: usize,
 }
 
 enum MarkdownBlock {
@@ -114,6 +115,7 @@ enum MarkdownBlock {
     Table(ParsedTable),
     GeneratedImageRef(usize),
     CanvasRef(usize),
+    ActionCardRef,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +146,12 @@ impl ParsedMarkdown {
             blocks: Vec::new(),
             image_ref_count: 0,
             canvas_ref_count: 0,
+            action_card_ref_count: 0,
         }
+    }
+
+    pub(crate) fn has_action_card_ref(&self) -> bool {
+        self.action_card_ref_count > 0
     }
 
     pub(crate) fn parse(raw: &str) -> Self {
@@ -160,6 +167,7 @@ impl ParsedMarkdown {
         let mut fence_len = 0usize;
         let mut image_ref_count = 0usize;
         let mut canvas_ref_count = 0usize;
+        let mut action_card_ref_count = 0usize;
 
         let flush_rich = |buf: &mut String, out: &mut Vec<MarkdownBlock>| {
             if !buf.trim().is_empty() {
@@ -215,7 +223,6 @@ impl ParsedMarkdown {
                 }
             }
 
-            // 2. 특수 googleusercontent 플레이스홀더 URL(생성 이미지 / Canvas 칩) 분리
             if contains_special_placeholder(line) {
                 split_line_placeholders(
                     line,
@@ -223,6 +230,7 @@ impl ParsedMarkdown {
                     &mut blocks,
                     &mut image_ref_count,
                     &mut canvas_ref_count,
+                    &mut action_card_ref_count,
                 );
                 i += 1;
                 continue;
@@ -238,6 +246,7 @@ impl ParsedMarkdown {
             blocks,
             image_ref_count,
             canvas_ref_count,
+            action_card_ref_count,
         }
     }
 
@@ -341,6 +350,14 @@ fn find_code_block_in_items<'a>(
 fn contains_special_placeholder(line: &str) -> bool {
     line.contains("googleusercontent.com/image_generation_content/")
         || line.contains("googleusercontent.com/immersive_entry_chip/")
+        || line.contains("googleusercontent.com/action_card_content/")
+}
+
+#[derive(Clone, Copy)]
+enum PlaceholderKind {
+    Image,
+    Canvas,
+    ActionCard,
 }
 
 fn split_line_placeholders(
@@ -349,26 +366,25 @@ fn split_line_placeholders(
     blocks: &mut Vec<MarkdownBlock>,
     image_ref_count: &mut usize,
     canvas_ref_count: &mut usize,
+    action_card_ref_count: &mut usize,
 ) {
     let mut rest = line;
     while !rest.is_empty() {
-        let next_img = find_placeholder_span(rest, "image_generation_content/");
-        let next_canvas = find_placeholder_span(rest, "immersive_entry_chip/");
+        let candidates = [
+            find_placeholder_span(rest, "image_generation_content/")
+                .map(|(s, e)| (s, e, PlaceholderKind::Image)),
+            find_placeholder_span(rest, "immersive_entry_chip/")
+                .map(|(s, e)| (s, e, PlaceholderKind::Canvas)),
+            find_placeholder_span(rest, "action_card_content/")
+                .map(|(s, e)| (s, e, PlaceholderKind::ActionCard)),
+        ];
 
-        let chosen = match (next_img, next_canvas) {
-            (Some(a), Some(b)) => {
-                if a.0 <= b.0 {
-                    Some((a.0, a.1, true))
-                } else {
-                    Some((b.0, b.1, false))
-                }
-            }
-            (Some(a), None) => Some((a.0, a.1, true)),
-            (None, Some(b)) => Some((b.0, b.1, false)),
-            (None, None) => None,
-        };
+        let chosen = candidates
+            .into_iter()
+            .flatten()
+            .min_by_key(|(start, _, _)| *start);
 
-        let Some((start, end, is_image)) = chosen else {
+        let Some((start, end, kind)) = chosen else {
             rich_buf.push_str(rest);
             break;
         };
@@ -385,12 +401,19 @@ fn split_line_placeholders(
         }
         rich_buf.clear();
 
-        if is_image {
-            blocks.push(MarkdownBlock::GeneratedImageRef(*image_ref_count));
-            *image_ref_count += 1;
-        } else {
-            blocks.push(MarkdownBlock::CanvasRef(*canvas_ref_count));
-            *canvas_ref_count += 1;
+        match kind {
+            PlaceholderKind::Image => {
+                blocks.push(MarkdownBlock::GeneratedImageRef(*image_ref_count));
+                *image_ref_count += 1;
+            }
+            PlaceholderKind::Canvas => {
+                blocks.push(MarkdownBlock::CanvasRef(*canvas_ref_count));
+                *canvas_ref_count += 1;
+            }
+            PlaceholderKind::ActionCard => {
+                blocks.push(MarkdownBlock::ActionCardRef);
+                *action_card_ref_count += 1;
+            }
         }
         rest = &rest[end..];
     }
@@ -1102,6 +1125,7 @@ pub(crate) fn view<'a>(
             MarkdownBlock::CanvasRef(canvas_idx) => {
                 children.push(viewer.render_canvas_card(*canvas_idx, &ctx));
             }
+            MarkdownBlock::ActionCardRef => {}
         }
     }
 
@@ -3174,5 +3198,29 @@ mod tests {
             panic!("넓은 표 블록이어야 합니다");
         };
         assert!(tbl_wide.needs_hscroll);
+    }
+
+    #[test]
+    fn action_card_content_placeholder_is_stripped_into_action_card_ref() {
+        let src = "\nF\n\nhttp://googleusercontent.com/action_card_content/1699684628081590327\n";
+        let parsed = ParsedMarkdown::parse(src);
+        assert!(parsed.has_action_card_ref());
+        assert_eq!(parsed.action_card_ref_count, 1);
+        assert!(
+            parsed
+                .blocks
+                .iter()
+                .any(|b| matches!(b, MarkdownBlock::ActionCardRef))
+        );
+
+        let mut streaming = ParsedMarkdown::empty();
+        let dirty = streaming.push_delta(
+            false,
+            "http://googleusercontent.com/action_card_content/42",
+            "확인 필요\nhttp://googleusercontent.com/action_card_content/42",
+            false,
+        );
+        assert!(!dirty);
+        assert!(streaming.has_action_card_ref());
     }
 }

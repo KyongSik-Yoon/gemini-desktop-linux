@@ -673,6 +673,12 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				if len(ch.Artifacts) > 0 {
 					final.Artifacts = mergeTurnArtifacts(final.Artifacts, ch.Artifacts)
 				}
+				if len(ch.ActionCards) > 0 {
+					final.ActionCards = mergeActionCards(final.ActionCards, ch.ActionCards)
+				}
+				if ch.AwaitingInput {
+					final.AwaitingInput = true
+				}
 				if ch.FollowUp != nil {
 					final.FollowUp = ch.FollowUp
 				}
@@ -769,6 +775,28 @@ func mergeTurnArtifacts(dst, incoming []proto.TurnArtifact) []proto.TurnArtifact
 					item.Content = dst[i].Content
 				}
 				dst[i] = item
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			dst = append(dst, item)
+		}
+	}
+	return dst
+}
+
+func mergeActionCards(dst, incoming []proto.ActionCard) []proto.ActionCard {
+	for _, item := range incoming {
+		if item.ID == "" {
+			continue
+		}
+		updated := false
+		for i := range dst {
+			if dst[i].ID == item.ID {
+				if dst[i].URL == "" && item.URL != "" {
+					dst[i].URL = item.URL
+				}
 				updated = true
 				break
 			}

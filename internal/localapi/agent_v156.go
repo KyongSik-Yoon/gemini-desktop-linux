@@ -40,7 +40,7 @@ func (s *Server) handleGetAgentMonothread(w http.ResponseWriter, r *http.Request
 	}
 	if s.remoteCtrl != nil && res.ConversationID != "" {
 		for i := range res.Turns {
-			if len(res.Turns[i].ToolActivities) > 0 {
+			if len(res.Turns[i].ToolActivities) > 0 && !res.Turns[i].AwaitingInput {
 				s.remoteCtrl.AnnotateToolActivities(res.ConversationID, res.Turns[i].ToolActivities)
 			}
 		}
