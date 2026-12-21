@@ -835,6 +835,10 @@ pub struct ConversationTurn {
     pub aborted: bool,
     #[serde(default)]
     pub timestamp_unix: i64,
+    #[serde(default)]
+    pub awaiting_input: bool,
+    #[serde(default)]
+    pub ask_question: Option<AskQuestionPrompt>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -910,6 +914,41 @@ pub struct RemoteToolActivity {
 }
 
 #[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AskQuestionOption {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AskQuestionItem {
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub allow_custom_text: bool,
+    #[serde(default)]
+    pub options: Vec<AskQuestionOption>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AskQuestionPrompt {
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<AskQuestionItem>,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatStreamChunk {
     #[serde(rename = "type", default)]
@@ -954,6 +993,10 @@ pub struct ChatStreamChunk {
     pub collapsed_browsers: Vec<CollapsedBrowserBlock>,
     #[serde(default)]
     pub done: bool,
+    #[serde(default)]
+    pub awaiting_input: bool,
+    #[serde(default)]
+    pub ask_question: Option<AskQuestionPrompt>,
 }
 
 #[derive(Debug, Clone)]

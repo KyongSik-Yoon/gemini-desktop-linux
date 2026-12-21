@@ -303,6 +303,25 @@ type ElicitationsGroup struct {
 	Items   []ElicitationItem `json:"items"`
 }
 
+type AskQuestionOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Value       string `json:"value"`
+}
+
+type AskQuestionItem struct {
+	Prompt          string              `json:"prompt"`
+	MultiSelect     bool                `json:"multi_select,omitempty"`
+	AllowCustomText bool                `json:"allow_custom_text,omitempty"`
+	Options         []AskQuestionOption `json:"options,omitempty"`
+}
+
+type AskQuestionPrompt struct {
+	CallID    string            `json:"call_id,omitempty"`
+	Title     string            `json:"title,omitempty"`
+	Questions []AskQuestionItem `json:"questions,omitempty"`
+}
+
 // ConversationTurn은 대화방 내 단일 질문-응답 턴이다.
 type ConversationTurn struct {
 	ConversationID   string               `json:"conversation_id"`
@@ -320,6 +339,8 @@ type ConversationTurn struct {
 	Artifacts        []TurnArtifact       `json:"artifacts,omitempty"`
 	FollowUp         *FollowUpPrompt      `json:"follow_up,omitempty"`
 	Elicitations     *ElicitationsGroup   `json:"elicitations,omitempty"`
+	AwaitingInput    bool                 `json:"awaiting_input,omitempty"`
+	AskQuestion      *AskQuestionPrompt   `json:"ask_question,omitempty"`
 	IsScheduledRun   bool                 `json:"is_scheduled_run,omitempty"`
 	ScheduledTitle   string               `json:"scheduled_title,omitempty"`
 	ModelAttribution  string                  `json:"model_attribution,omitempty"`
@@ -430,6 +451,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			var selectedID string
 			var candidates []decodedModelResponse
 			sf, _ := ParseFields(f.Bytes)
+			logUnknownFieldsIfDebug("SavedGenerateResponse", sf, knownSavedGenerateRespFields)
 			for _, s := range sf {
 				switch s.Num {
 				case 1:
@@ -440,16 +462,23 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 					selectedID = string(s.Bytes)
 				case 5: // repeated StatusUpdateResponse (히스토리 사고/도구 요약)
 					if s.WireType == WireBytes {
-						st, goalTitle, acts := decodeStatusUpdateResponseDetail(s.Bytes)
-						if st != "" {
-							t.StatusText = st
+						detail := decodeStatusUpdateResponseDetail(s.Bytes)
+						if detail.statusText != "" {
+							t.StatusText = detail.statusText
 						}
-						if goalTitle != "" && t.ScheduledTitle == "" {
-							t.ScheduledTitle = goalTitle
+						if detail.goalTitle != "" && t.ScheduledTitle == "" {
+							t.ScheduledTitle = detail.goalTitle
 						}
-						if len(acts) > 0 {
-							t.ToolActivities = append(t.ToolActivities, acts...)
+						if len(detail.activities) > 0 {
+							t.ToolActivities = append(t.ToolActivities, detail.activities...)
 						}
+						if detail.awaitingInput {
+							t.AwaitingInput = true
+						}
+					}
+				case 10:
+					if s.Varint != 0 {
+						t.AwaitingInput = true
 					}
 				case 11:
 					t.Aborted = s.Varint != 0
@@ -480,6 +509,9 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			}
 			t.FollowUp = chosen.FollowUp
 			t.Elicitations = chosen.Elicitations
+			if t.AskQuestion == nil {
+				t.AskQuestion = ExtractAskQuestion(t.ToolActivities, t.AwaitingInput, t.ModelText)
+			}
 		case 5: // Timestamp
 			t.TimestampUnix = decodeTimestampSeconds(f.Bytes)
 		case 17: // 예약 실행 메타데이터 (f1 == 1)
@@ -924,6 +956,7 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 	var out decodedModelResponse
 	var displayText, cleanText string
 	fields, _ := ParseFields(data)
+	logUnknownFieldsIfDebug("ModelResponse", fields, knownModelRespFields)
 	for _, f := range fields {
 		switch f.Num {
 		case 1:
@@ -1322,6 +1355,8 @@ type ChatStreamChunk struct {
 	Artifacts         []TurnArtifact       `json:"artifacts,omitempty"`
 	FollowUp          *FollowUpPrompt      `json:"follow_up,omitempty"`
 	Elicitations      *ElicitationsGroup   `json:"elicitations,omitempty"`
+	AwaitingInput     bool                 `json:"awaiting_input,omitempty"`
+	AskQuestion       *AskQuestionPrompt   `json:"ask_question,omitempty"`
 	TargetDeviceName  string               `json:"target_device_name,omitempty"`
 	Title             string                  `json:"title,omitempty"`
 	ModelAttribution  string                  `json:"model,omitempty"`
@@ -1431,14 +1466,17 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 					chunk.Title = string(tf.Bytes)
 				}
 			}
-		case 6: // status_update_response (StatusUpdateResponse)
+		case 6, 8:
 			if f.WireType == WireBytes {
-				statusText, activities := decodeStatusUpdateResponse(f.Bytes)
-				if statusText != "" {
-					chunk.StatusText = statusText
+				detail := decodeStatusUpdateResponseDetail(f.Bytes)
+				if detail.statusText != "" {
+					chunk.StatusText = detail.statusText
 				}
-				if len(activities) > 0 {
-					chunk.ToolActivities = append(chunk.ToolActivities, activities...)
+				if len(detail.activities) > 0 {
+					chunk.ToolActivities = append(chunk.ToolActivities, detail.activities...)
+				}
+				if detail.awaitingInput {
+					chunk.AwaitingInput = true
 				}
 			}
 		case 9: // is_message_tree_completed
@@ -1462,12 +1500,25 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			}
 		}
 	}
+	if len(chunk.ToolActivities) > 1 {
+		chunk.ToolActivities = dedupToolActivities(chunk.ToolActivities)
+	}
+	if chunk.AskQuestion == nil {
+		chunk.AskQuestion = ExtractAskQuestion(chunk.ToolActivities, chunk.AwaitingInput, chunk.Text)
+	}
 	return chunk
 }
 
+type statusUpdateDetail struct {
+	statusText    string
+	goalTitle     string
+	activities    []RemoteToolActivity
+	awaitingInput bool
+}
+
 func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity) {
-	statusText, _, activities := decodeStatusUpdateResponseDetail(data)
-	return statusText, activities
+	detail := decodeStatusUpdateResponseDetail(data)
+	return detail.statusText, detail.activities
 }
 
 func cleanToolStatusText(raw, toolName string) string {
@@ -1506,19 +1557,87 @@ func dedupToolActivities(in []RemoteToolActivity) []RemoteToolActivity {
 	return out
 }
 
-func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteToolActivity) {
+func decodeRemyToolCall(data []byte) RemoteToolActivity {
+	tfs, _ := ParseFields(data)
+	var act RemoteToolActivity
+	for _, tf := range tfs {
+		if tf.WireType != WireBytes {
+			continue
+		}
+		switch tf.Num {
+		case 1:
+			act.Explanation = string(tf.Bytes)
+		case 2:
+			act.Summary = string(tf.Bytes)
+		case 3:
+			act.Action = string(tf.Bytes)
+		case 5:
+			act.Name = strings.TrimSpace(string(tf.Bytes))
+		case 8:
+			sub, _ := ParseFields(tf.Bytes)
+			nestedResolved := false
+			for _, sf := range sub {
+				if sf.WireType != WireBytes || sf.Num != 1 {
+					continue
+				}
+				nested, nerr := ParseFields(sf.Bytes)
+				if nerr != nil || len(nested) == 0 {
+					continue
+				}
+				var sub1, sub2 string
+				for _, nf := range nested {
+					if nf.WireType != WireBytes {
+						continue
+					}
+					switch nf.Num {
+					case 1:
+						sub1 = strings.TrimSpace(string(nf.Bytes))
+					case 2:
+						sub2 = strings.TrimSpace(string(nf.Bytes))
+					}
+				}
+				if sub1 != "" {
+					act.Namespace = sub1
+					act.ToolName = sub2
+					nestedResolved = true
+					break
+				}
+			}
+			if !nestedResolved {
+				for _, sf := range sub {
+					if sf.WireType != WireBytes {
+						continue
+					}
+					switch sf.Num {
+					case 1:
+						act.Namespace = strings.TrimSpace(string(sf.Bytes))
+					case 2:
+						act.ToolName = strings.TrimSpace(string(sf.Bytes))
+					}
+				}
+			}
+		case 9:
+			if act.ID == "" {
+				act.ID = string(tf.Bytes)
+			}
+		case 10:
+			act.ID = string(tf.Bytes)
+		}
+	}
+	return act
+}
+
+func decodeStatusUpdateResponseDetail(data []byte) statusUpdateDetail {
 	fields, err := ParseFields(data)
 	if err != nil {
-		return "", "", nil
+		return statusUpdateDetail{}
 	}
-	var statusText string
-	var goalTitle string
-	var activities []RemoteToolActivity
+	var detail statusUpdateDetail
 	for _, f := range fields {
 		switch f.Num {
 		case 1: // text
 			if f.WireType == WireBytes && len(f.Bytes) > 0 {
-				statusText = cleanToolStatusText(string(f.Bytes), "")
+				detail.statusText = cleanToolStatusText(string(f.Bytes), "")
 			}
 		case 2: // 일반 대화 도구 상태 (예: Google Search 등)
 			if f.WireType != WireBytes {
@@ -1554,9 +1673,9 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 					act.Name = "도구"
 				}
 				act.Summary = cleanToolStatusText(act.Summary, act.Name)
-				activities = append(activities, act)
-				if statusText == "" && act.Summary != "" {
-					statusText = act.Summary
+				detail.activities = append(detail.activities, act)
+				if detail.statusText == "" && act.Summary != "" {
+					detail.statusText = act.Summary
 				}
 			}
 		case 13: // remy_processing_state
@@ -1570,73 +1689,227 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 					if rf.WireType != WireBytes {
 						continue
 					}
-					tfs, _ := ParseFields(rf.Bytes)
-					var act RemoteToolActivity
-					for _, tf := range tfs {
-						if tf.WireType != WireBytes {
-							continue
-						}
-						switch tf.Num {
-						case 1:
-							act.Explanation = string(tf.Bytes)
-						case 2:
-							act.Summary = string(tf.Bytes)
-						case 3:
-							act.Action = string(tf.Bytes)
-						case 5:
-							act.Name = strings.TrimSpace(string(tf.Bytes))
-						case 8: // 도구 식별 서브메시지 (1: namespace, 2: raw_tool_name)
-							sub, _ := ParseFields(tf.Bytes)
-							for _, sf := range sub {
-								if sf.WireType != WireBytes {
-									continue
-								}
-								switch sf.Num {
-								case 1:
-									act.Namespace = strings.TrimSpace(string(sf.Bytes))
-								case 2:
-									act.ToolName = strings.TrimSpace(string(sf.Bytes))
-								}
-							}
-						case 9:
-							if act.ID == "" {
-								act.ID = string(tf.Bytes)
-							}
-						case 10:
-							act.ID = string(tf.Bytes)
-						}
-					}
+					act := decodeRemyToolCall(rf.Bytes)
 					if act.Name != "" || act.Summary != "" || act.Action != "" {
 						act.Summary = cleanToolStatusText(act.Summary, act.Name)
 						act.Explanation = cleanToolStatusText(act.Explanation, act.Name)
-						activities = append(activities, act)
+						detail.activities = append(detail.activities, act)
 					}
 				case 4: // model_thought_summary
-					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						statusText = cleanToolStatusText(string(rf.Bytes), "")
+					if detail.statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						detail.statusText = cleanToolStatusText(string(rf.Bytes), "")
+					}
+				case 5:
+					if rf.WireType == WireBytes {
+						sfs, _ := ParseFields(rf.Bytes)
+						for _, sf := range sfs {
+							if sf.Num == 1 && sf.WireType == WireVarint && sf.Varint == 2 {
+								detail.awaitingInput = true
+							}
+						}
 					}
 				case 9: // goal_title (예약 작업/태스크 제목)
 					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
 						title := strings.TrimSpace(string(rf.Bytes))
-						if goalTitle == "" {
-							goalTitle = title
+						if detail.goalTitle == "" {
+							detail.goalTitle = title
 						}
-						if statusText == "" {
-							statusText = title
+						if detail.statusText == "" {
+							detail.statusText = title
 						}
 					}
 				case 10: // summary
-					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						statusText = cleanToolStatusText(string(rf.Bytes), "")
+					if detail.statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						detail.statusText = cleanToolStatusText(string(rf.Bytes), "")
 					}
 				}
 			}
 		}
 	}
-	if len(activities) > 0 && strings.Contains(statusText, "{tool_") {
-		statusText = cleanToolStatusText(statusText, activities[0].Name)
+	if len(detail.activities) > 0 && strings.Contains(detail.statusText, "{tool_") {
+		detail.statusText = cleanToolStatusText(detail.statusText, detail.activities[0].Name)
 	}
-	return statusText, goalTitle, dedupToolActivities(activities)
+	detail.activities = dedupToolActivities(detail.activities)
+	return detail
+}
+
+var (
+	askNumberedLineRe = regexp.MustCompile(`^\s*\d+[.)]\s+(.+)$`)
+	askBulletLineRe   = regexp.MustCompile(`^\s*[-*]\s+(.+)$`)
+	askMultiSelectCue = []string{
+		"select all",
+		"multi-select",
+		"multiple",
+		"choose any",
+		"which features",
+		"복수 선택",
+		"여러 개",
+		"모두 선택",
+	}
+)
+
+func parseAskQuestionOption(raw string) AskQuestionOption {
+	s := strings.TrimSpace(raw)
+	for _, sep := range []string{" — ", " - "} {
+		if idx := strings.Index(s, sep); idx >= 0 {
+			left := strings.TrimSpace(s[:idx])
+			right := strings.TrimSpace(s[idx+len(sep):])
+			if left != "" && right != "" {
+				return AskQuestionOption{
+					Label:       left,
+					Description: right,
+					Value:       left,
+				}
+			}
+		}
+	}
+	return AskQuestionOption{
+		Label: s,
+		Value: s,
+	}
+}
+
+func isMultiSelectPrompt(prompt string) bool {
+	lower := strings.ToLower(prompt)
+	for _, cue := range askMultiSelectCue {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func ExtractAskQuestion(activities []RemoteToolActivity, awaitingInput bool, text string) *AskQuestionPrompt {
+	var act *RemoteToolActivity
+	for i := range activities {
+		a := &activities[i]
+		if a.Name == "ask_question" || a.ToolName == "ask_question" || a.Namespace == "ask_question" {
+			act = a
+			break
+		}
+	}
+	if act == nil || strings.TrimSpace(text) == "" {
+		return nil
+	}
+
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	var parsed []AskQuestionItem
+
+	for i := 0; i < len(lines); {
+		m := askNumberedLineRe.FindStringSubmatch(lines[i])
+		if len(m) < 2 {
+			i++
+			continue
+		}
+		prompt := strings.TrimSpace(m[1])
+		j := i + 1
+		var options []AskQuestionOption
+		for j < len(lines) {
+			trimmed := strings.TrimSpace(lines[j])
+			if trimmed == "" {
+				if len(options) > 0 {
+					break
+				}
+				j++
+				continue
+			}
+			bm := askBulletLineRe.FindStringSubmatch(lines[j])
+			if len(bm) < 2 {
+				break
+			}
+			opt := parseAskQuestionOption(bm[1])
+			if opt.Label != "" {
+				options = append(options, opt)
+			}
+			j++
+		}
+		if prompt != "" && len(options) >= 2 {
+			parsed = append(parsed, AskQuestionItem{
+				Prompt:          prompt,
+				MultiSelect:     isMultiSelectPrompt(prompt),
+				AllowCustomText: true,
+				Options:         options,
+			})
+			i = j
+			continue
+		}
+		i++
+	}
+
+	if len(parsed) == 0 {
+		var currentPrompt string
+		for i := 0; i < len(lines); {
+			trimmed := strings.TrimSpace(lines[i])
+			if trimmed == "" {
+				i++
+				continue
+			}
+			if bm := askBulletLineRe.FindStringSubmatch(lines[i]); len(bm) >= 2 {
+				var options []AskQuestionOption
+				j := i
+				for j < len(lines) {
+					m := askBulletLineRe.FindStringSubmatch(lines[j])
+					if len(m) < 2 {
+						break
+					}
+					opt := parseAskQuestionOption(m[1])
+					if opt.Label != "" {
+						options = append(options, opt)
+					}
+					j++
+				}
+				if currentPrompt != "" && len(options) >= 2 {
+					parsed = append(parsed, AskQuestionItem{
+						Prompt:          currentPrompt,
+						MultiSelect:     isMultiSelectPrompt(currentPrompt),
+						AllowCustomText: true,
+						Options:         options,
+					})
+					currentPrompt = ""
+				}
+				i = j
+				continue
+			}
+			if nm := askNumberedLineRe.FindStringSubmatch(lines[i]); len(nm) >= 2 {
+				var options []AskQuestionOption
+				j := i
+				for j < len(lines) {
+					m := askNumberedLineRe.FindStringSubmatch(lines[j])
+					if len(m) < 2 {
+						break
+					}
+					opt := parseAskQuestionOption(m[1])
+					if opt.Label != "" {
+						options = append(options, opt)
+					}
+					j++
+				}
+				if currentPrompt != "" && len(options) >= 2 {
+					parsed = append(parsed, AskQuestionItem{
+						Prompt:          currentPrompt,
+						MultiSelect:     isMultiSelectPrompt(currentPrompt),
+						AllowCustomText: true,
+						Options:         options,
+					})
+					currentPrompt = ""
+				}
+				i = j
+				continue
+			}
+			currentPrompt = trimmed
+			i++
+		}
+	}
+
+	if len(parsed) == 0 {
+		return nil
+	}
+
+	return &AskQuestionPrompt{
+		CallID:    act.ID,
+		Title:     act.Explanation,
+		Questions: parsed,
+	}
 }
 
 // EncodeAbortGenerationRequest는 진행 중인 생성을 중단하는 요청을 인코딩한다.

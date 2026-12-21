@@ -694,3 +694,90 @@ fn 좁은_창에서도_보내기_버튼이_눌리지_않는다() {
         assert!(send.x + send.width <= width, "창 폭 {width}: 화면 밖으로 나감");
     }
 }
+
+#[test]
+fn ask_question_스냅샷() {
+    if out_dir().is_none() {
+        return;
+    }
+    for (mode, tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        let mut app = sample_app(mode);
+        app.active_conv_id = Some("c-ask".into());
+        app.active_title = "배포 대상 확인".into();
+        app.messages.push(ChatMessage::user(
+            "새 버전을 배포해 줘".into(),
+            Vec::new(),
+        ));
+        let mut q_msg = ChatMessage::model(
+            String::new(),
+            String::new(),
+            "Gemini 3 Pro".into(),
+        );
+        q_msg.awaiting_input = true;
+        q_msg.ask_question = Some(de(json!({
+            "call_id": "call-ask-1",
+            "title": "배포 옵션 선택",
+            "questions": [
+                {
+                    "prompt": "어느 환경에 배포할까요?",
+                    "multi_select": false,
+                    "allow_custom_text": false,
+                    "options": [
+                        {"label": "Staging", "description": "내부 검증 환경", "value": "staging"},
+                        {"label": "Production", "description": "실서비스 환경", "value": "production"},
+                        {"label": "Canary", "description": "일부 트래픽만 적용", "value": "canary"}
+                    ]
+                },
+                {
+                    "prompt": "함께 실행할 작업을 고르세요",
+                    "multi_select": true,
+                    "allow_custom_text": true,
+                    "options": [
+                        {"label": "마이그레이션 실행", "description": "DB 스키마 갱신", "value": "migrate"},
+                        {"label": "캐시 워밍업", "description": "주요 경로 사전 로드", "value": "warmup"},
+                        {"label": "슬랙 알림", "description": "배포 채널에 공지", "value": "notify"}
+                    ]
+                }
+            ]
+        })));
+        q_msg.ask_question_state = crate::AskQuestionUiState {
+            answers: vec![
+                crate::AskQuestionAnswerState {
+                    selected_options: vec![0],
+                    custom_text: String::new(),
+                },
+                crate::AskQuestionAnswerState {
+                    selected_options: vec![],
+                    custom_text: String::new(),
+                },
+            ],
+            submitted: false,
+        };
+        app.messages.push(q_msg);
+        shoot(&app, &format!("ask-question-{tag}"));
+
+        let mut app = sample_app(mode);
+        app.active_conv_id = Some("c-await".into());
+        app.active_title = "추가 확인 필요".into();
+        app.messages.push(ChatMessage::user(
+            "정리 스크립트를 실행해 줘".into(),
+            Vec::new(),
+        ));
+        let mut await_msg = ChatMessage::model(
+            String::new(),
+            String::new(),
+            "Gemini 3 Pro".into(),
+        );
+        await_msg.awaiting_input = true;
+        await_msg.tool_activities = de(json!([
+            {
+                "id": "a1",
+                "name": "ask_question",
+                "tool_name": "ask_question",
+                "explanation": "오래된 로그 파일을 삭제하기 전에 보관 기간(일)을 알려주세요."
+            }
+        ]));
+        app.messages.push(await_msg);
+        shoot(&app, &format!("awaiting-input-{tag}"));
+    }
+}

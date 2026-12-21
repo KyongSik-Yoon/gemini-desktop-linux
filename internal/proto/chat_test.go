@@ -447,7 +447,8 @@ func TestDecodeRemyToolCallF8NamespaceAndToolName(t *testing.T) {
 	status := NewBuilder()
 	status.AppendMessage(13, remy.Bytes())
 
-	_, _, acts := decodeStatusUpdateResponseDetail(status.Bytes())
+	detail := decodeStatusUpdateResponseDetail(status.Bytes())
+	acts := detail.activities
 	if len(acts) != 2 {
 		t.Fatalf("도구 활동 2건 기대, got=%d (%+v)", len(acts), acts)
 	}
@@ -620,5 +621,224 @@ func TestDecodeGRPCStatusDetails(t *testing.T) {
 	}
 	if detail.Category != 2 || detail.Code != 1040 || detail.Message != "Review the updated Terms of Service to keep using Gemini. (1040)" {
 		t.Fatalf("unexpected detail: %+v", detail)
+	}
+}
+
+func TestDecodeRemyToolCallNestedAndFlatF8(t *testing.T) {
+	nestedInner := NewBuilder()
+	nestedInner.AppendString(1, "ask_question")
+	nestedInner.AppendString(2, "ask_question")
+	nestedF8 := NewBuilder()
+	nestedF8.AppendMessage(1, nestedInner.Bytes())
+
+	nestedTC := NewBuilder()
+	nestedTC.AppendString(1, "Need user preference")
+	nestedTC.AppendString(5, "ask_question")
+	nestedTC.AppendMessage(8, nestedF8.Bytes())
+	nestedTC.AppendString(10, "call_ask_1")
+
+	gotNested := decodeRemyToolCall(nestedTC.Bytes())
+	if gotNested.ID != "call_ask_1" || gotNested.Namespace != "ask_question" || gotNested.ToolName != "ask_question" || gotNested.Explanation != "Need user preference" {
+		t.Fatalf("nested f8 mismatch: %+v", gotNested)
+	}
+
+	flatF8 := NewBuilder()
+	flatF8.AppendString(1, "client")
+	flatF8.AppendString(2, "view_file")
+
+	flatTC := NewBuilder()
+	flatTC.AppendString(1, "Read file")
+	flatTC.AppendString(5, "view_file")
+	flatTC.AppendMessage(8, flatF8.Bytes())
+	flatTC.AppendString(9, "call_view_1")
+
+	gotFlat := decodeRemyToolCall(flatTC.Bytes())
+	if gotFlat.ID != "call_view_1" || gotFlat.Namespace != "client" || gotFlat.ToolName != "view_file" || !gotFlat.IsClientTool() {
+		t.Fatalf("flat f8 mismatch: %+v", gotFlat)
+	}
+}
+
+func TestDecodeConversationTurnAwaitingInputWithEmptyText(t *testing.T) {
+	state := NewBuilder()
+	state.AppendInt32(1, 2)
+	remy := NewBuilder()
+	remy.AppendMessage(5, state.Bytes())
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_empty")
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendString(4, "rc_empty")
+	savedResp.AppendMessage(5, status.Bytes())
+	savedResp.AppendInt32(10, 1)
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_wait")
+	ids.AppendString(2, "r_wait")
+
+	turn := NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("decode failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	if !decoded.Turns[0].AwaitingInput {
+		t.Fatalf("expected AwaitingInput=true: %+v", decoded.Turns[0])
+	}
+
+	mrOnly := NewBuilder()
+	mrOnly.AppendString(1, "rc_only")
+	savedRespField10 := NewBuilder()
+	savedRespField10.AppendMessage(1, mrOnly.Bytes())
+	savedRespField10.AppendInt32(10, 1)
+	turnField10 := NewBuilder()
+	turnField10.AppendMessage(1, ids.Bytes())
+	turnField10.AppendMessage(4, savedRespField10.Bytes())
+	respField10 := NewBuilder()
+	respField10.AppendMessage(1, turnField10.Bytes())
+
+	decodedField10, err := DecodeListConversationTurnsResponse(respField10.Bytes())
+	if err != nil || len(decodedField10.Turns) != 1 || !decodedField10.Turns[0].AwaitingInput {
+		t.Fatalf("expected field #10 to set AwaitingInput=true: %+v err=%v", decodedField10, err)
+	}
+
+	savedRespRemy := NewBuilder()
+	savedRespRemy.AppendMessage(1, mrOnly.Bytes())
+	savedRespRemy.AppendMessage(5, status.Bytes())
+	turnRemy := NewBuilder()
+	turnRemy.AppendMessage(1, ids.Bytes())
+	turnRemy.AppendMessage(4, savedRespRemy.Bytes())
+	respRemy := NewBuilder()
+	respRemy.AppendMessage(1, turnRemy.Bytes())
+
+	decodedRemy, err := DecodeListConversationTurnsResponse(respRemy.Bytes())
+	if err != nil || len(decodedRemy.Turns) != 1 || !decodedRemy.Turns[0].AwaitingInput {
+		t.Fatalf("expected remy state #5.#1=2 to set AwaitingInput=true: %+v err=%v", decodedRemy, err)
+	}
+}
+
+func TestDecodeProcessQueryResponseFrameAskQuestion(t *testing.T) {
+	buildFrame := func(text string) []byte {
+		nestedInner := NewBuilder()
+		nestedInner.AppendString(1, "ask_question")
+		nestedInner.AppendString(2, "ask_question")
+		nestedF8 := NewBuilder()
+		nestedF8.AppendMessage(1, nestedInner.Bytes())
+
+		tc := NewBuilder()
+		tc.AppendString(1, "Clarify requirements")
+		tc.AppendString(5, "ask_question")
+		tc.AppendMessage(8, nestedF8.Bytes())
+		tc.AppendString(10, "call_q1")
+
+		state := NewBuilder()
+		state.AppendInt32(1, 2)
+
+		remy := NewBuilder()
+		remy.AppendMessage(1, tc.Bytes())
+		remy.AppendMessage(5, state.Bytes())
+
+		status := NewBuilder()
+		status.AppendMessage(13, remy.Bytes())
+
+		dt := NewBuilder()
+		dt.AppendString(1, text)
+
+		mr := NewBuilder()
+		mr.AppendString(1, "rc_q1")
+		mr.AppendMessage(2, dt.Bytes())
+
+		cgr := NewBuilder()
+		cgr.AppendMessage(1, mr.Bytes())
+		cgr.AppendMessage(8, status.Bytes())
+
+		stream := NewBuilder()
+		stream.AppendMessage(1, cgr.Bytes())
+
+		frame := NewBuilder()
+		frame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+		return frame.Bytes()
+	}
+
+	multiText := "1. Which language should we use?\n- Go\n- Rust\n- Python\n\n2. Which features would you like?\n- JSON output — machine readable\n- Colored output - terminal friendly"
+	chunks, err := DecodeProcessQueryResponseFrame(buildFrame(multiText))
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("multi decode failed: chunks=%d err=%v", len(chunks), err)
+	}
+	ch := chunks[0]
+	if !ch.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=true: %+v", ch)
+	}
+	if ch.AskQuestion == nil || ch.AskQuestion.CallID != "call_q1" || ch.AskQuestion.Title != "Clarify requirements" {
+		t.Fatalf("unexpected AskQuestion header: %+v", ch.AskQuestion)
+	}
+	if len(ch.AskQuestion.Questions) != 2 {
+		t.Fatalf("expected 2 questions: %+v", ch.AskQuestion.Questions)
+	}
+	q1 := ch.AskQuestion.Questions[0]
+	if q1.MultiSelect || !q1.AllowCustomText || len(q1.Options) != 3 || q1.Options[0].Label != "Go" || q1.Options[0].Value != "Go" {
+		t.Fatalf("unexpected q1: %+v", q1)
+	}
+	q2 := ch.AskQuestion.Questions[1]
+	if !q2.MultiSelect || !q2.AllowCustomText || len(q2.Options) != 2 {
+		t.Fatalf("unexpected q2: %+v", q2)
+	}
+	if q2.Options[0].Label != "JSON output" || q2.Options[0].Description != "machine readable" || q2.Options[0].Value != "JSON output" {
+		t.Fatalf("unexpected q2 option 0: %+v", q2.Options[0])
+	}
+	if q2.Options[1].Label != "Colored output" || q2.Options[1].Description != "terminal friendly" || q2.Options[1].Value != "Colored output" {
+		t.Fatalf("unexpected q2 option 1: %+v", q2.Options[1])
+	}
+
+	singleText := "Which color do you prefer?\n1. Red\n2. Green\n3. Blue"
+	singleChunks, err := DecodeProcessQueryResponseFrame(buildFrame(singleText))
+	if err != nil || len(singleChunks) != 1 {
+		t.Fatalf("single decode failed: chunks=%d err=%v", len(singleChunks), err)
+	}
+	sch := singleChunks[0]
+	if !sch.AwaitingInput || sch.AskQuestion == nil || len(sch.AskQuestion.Questions) != 1 {
+		t.Fatalf("unexpected single AskQuestion: %+v", sch)
+	}
+	sq := sch.AskQuestion.Questions[0]
+	if sq.Prompt != "Which color do you prefer?" || sq.MultiSelect || !sq.AllowCustomText || len(sq.Options) != 3 || sq.Options[2].Label != "Blue" {
+		t.Fatalf("unexpected single question item: %+v", sq)
+	}
+}
+
+func TestExtractAskQuestionEdgeCases(t *testing.T) {
+	askAct := []RemoteToolActivity{{ID: "id_1", Name: "ask_question", Explanation: "Pick options"}}
+	otherAct := []RemoteToolActivity{{ID: "id_2", Name: "search", ToolName: "web_search"}}
+
+	if got := ExtractAskQuestion(otherAct, true, "Pick one:\n- A\n- B"); got != nil {
+		t.Fatalf("expected nil for non-ask_question tool: %+v", got)
+	}
+	if got := ExtractAskQuestion(askAct, true, "Pick one:\n- Only one"); got != nil {
+		t.Fatalf("expected nil when fewer than 2 options: %+v", got)
+	}
+	if got := ExtractAskQuestion(askAct, true, "   "); got != nil {
+		t.Fatalf("expected nil for blank text: %+v", got)
+	}
+
+	got := ExtractAskQuestion(askAct, true, "Pick all that apply (복수 선택):\n- Fast — low latency\n- Safe - strict checks")
+	if got == nil || len(got.Questions) != 1 {
+		t.Fatalf("expected 1 question: %+v", got)
+	}
+	q := got.Questions[0]
+	if !q.MultiSelect || !q.AllowCustomText {
+		t.Fatalf("expected multi-select and allow custom text: %+v", q)
+	}
+	if q.Options[0].Label != "Fast" || q.Options[0].Description != "low latency" || q.Options[0].Value != "Fast" {
+		t.Fatalf("unexpected option 0: %+v", q.Options[0])
+	}
+	if q.Options[1].Label != "Safe" || q.Options[1].Description != "strict checks" || q.Options[1].Value != "Safe" {
+		t.Fatalf("unexpected option 1: %+v", q.Options[1])
 	}
 }

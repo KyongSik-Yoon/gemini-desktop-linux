@@ -6,14 +6,13 @@ use crate::selectable_text::{SelectableArea, selectable_text};
 use crate::theme::{AppTheme, font_medium, font_regular, font_semibold, mix};
 use crate::{
     ActiveSection, App, CHAT_SCROLL_ID, CONTENT_MAX_WIDTH, ChatMessage, ChatViewport, ComposerMode,
-    Message,
-    Role, THINKING_HIGH, THINKING_LOW, WELCOME_MAX_WIDTH, chunk_elements, feature_mode_label,
-    format_turn_timestamp, ghost_btn_style, is_attachment_image, local_day_number,
-    truncate_single_line,
+    Message, Role, THINKING_HIGH, THINKING_LOW, WELCOME_MAX_WIDTH, chunk_elements,
+    feature_mode_label, format_ask_question_submission, format_turn_timestamp, ghost_btn_style,
+    is_attachment_image, local_day_number, truncate_single_line,
 };
 use iced::widget::{
     button, canvas, column, container, image, row, scrollable, space, stack, text, text_editor,
-    tooltip,
+    text_input, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Fill, Length, Padding, Shadow,
@@ -2062,8 +2061,12 @@ impl App {
                 let has_body = !msg.raw_text.is_empty()
                     || !msg.generated_images.is_empty()
                     || !msg.artifacts.is_empty()
+                    || msg.ask_question.is_some()
+                    || msg.awaiting_input
                     || msg.follow_up.is_some()
-                    || msg.elicitations.is_some();
+                    || msg.elicitations.is_some()
+                    || msg.ask_question.is_some()
+                    || msg.awaiting_input;
 
                 if !has_body && is_streaming_here {
                     let waiting_msg = if live_tool_running || !visible_tools.is_empty() {
@@ -2079,9 +2082,13 @@ impl App {
                         text_secondary,
                     ));
                 } else if has_body {
-                    if !msg.raw_text.is_empty()
-                        || !msg.generated_images.is_empty()
-                        || !msg.artifacts.is_empty()
+                    let suppress_duplicate_markdown = msg.ask_question.is_some()
+                        && msg.generated_images.is_empty()
+                        && msg.artifacts.is_empty();
+                    if !suppress_duplicate_markdown
+                        && (!msg.raw_text.is_empty()
+                            || !msg.generated_images.is_empty()
+                            || !msg.artifacts.is_empty())
                     {
                         let md_view = markdown_view::view(
                             &msg.markdown,
@@ -2236,6 +2243,317 @@ impl App {
                                 bottom: 0.0,
                                 left: 0.0,
                             }),
+                        );
+                    }
+
+                    if !is_streaming_here
+                        && let Some(prompt) = &msg.ask_question
+                        && !prompt.questions.is_empty()
+                    {
+                        let interactive = idx == self.messages.len().saturating_sub(1)
+                            && !msg.ask_question_state.submitted
+                            && !self.is_streaming;
+                        let mut card_col = column![].spacing(14).width(Fill);
+                        if let Some(title) = prompt.title.as_deref()
+                            && !title.trim().is_empty()
+                        {
+                            card_col = card_col.push(
+                                text(title)
+                                    .size(15.0)
+                                    .font(font_semibold())
+                                    .color(text_primary)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            );
+                        }
+                        let multi_q = prompt.questions.len() > 1;
+                        for (q_idx, q) in prompt.questions.iter().enumerate() {
+                            let mut q_col = column![].spacing(8).width(Fill);
+                            let q_label = if multi_q {
+                                format!("{}. {}", q_idx + 1, q.prompt)
+                            } else {
+                                q.prompt.clone()
+                            };
+                            if !q_label.trim().is_empty() {
+                                q_col = q_col.push(
+                                    text(q_label)
+                                        .size(14.5)
+                                        .font(font_medium())
+                                        .color(text_primary)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                );
+                            }
+                            let selected_list = msg
+                                .ask_question_state
+                                .answers
+                                .get(q_idx)
+                                .map(|a| a.selected_options.as_slice())
+                                .unwrap_or(&[]);
+                            for (opt_idx, opt) in q.options.iter().enumerate() {
+                                let is_selected = selected_list.contains(&opt_idx);
+                                let indicator: Element<'_, Message> = if is_selected {
+                                    container(Icon::Check.view(14.0, accent))
+                                        .width(Length::Fixed(18.0))
+                                        .height(Length::Fixed(18.0))
+                                        .center_x(Length::Fixed(18.0))
+                                        .center_y(Length::Fixed(18.0))
+                                        .style(move |_| container::Style {
+                                            background: Some(Background::Color(accent_soft)),
+                                            border: Border {
+                                                radius: if q.multi_select {
+                                                    4.0.into()
+                                                } else {
+                                                    9.0.into()
+                                                },
+                                                width: 1.0,
+                                                color: accent,
+                                            },
+                                            ..container::Style::default()
+                                        })
+                                        .into()
+                                } else {
+                                    container(space::horizontal())
+                                        .width(Length::Fixed(18.0))
+                                        .height(Length::Fixed(18.0))
+                                        .style(move |_| container::Style {
+                                            border: Border {
+                                                radius: if q.multi_select {
+                                                    4.0.into()
+                                                } else {
+                                                    9.0.into()
+                                                },
+                                                width: 1.0,
+                                                color: border_subtle,
+                                            },
+                                            ..container::Style::default()
+                                        })
+                                        .into()
+                                };
+                                let mut opt_text_col = column![
+                                    text(&opt.label)
+                                        .size(13.5)
+                                        .font(font_medium())
+                                        .color(if is_selected { accent } else { text_primary })
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                ]
+                                .spacing(2)
+                                .width(Fill);
+                                if let Some(desc) = opt.description.as_deref()
+                                    && !desc.trim().is_empty()
+                                {
+                                    opt_text_col = opt_text_col.push(
+                                        text(desc)
+                                            .size(12.0)
+                                            .color(text_secondary)
+                                            .wrapping(text::Wrapping::WordOrGlyph),
+                                    );
+                                }
+                                let opt_btn = button(
+                                    row![indicator, opt_text_col]
+                                        .spacing(10)
+                                        .align_y(Alignment::Center)
+                                        .width(Fill),
+                                )
+                                .padding([10, 12])
+                                .width(Fill)
+                                .style(move |_, status| {
+                                    let hovered =
+                                        interactive && matches!(status, button::Status::Hovered);
+                                    button::Style {
+                                        background: Some(Background::Color(if is_selected {
+                                            accent_soft
+                                        } else if hovered {
+                                            bg_hover
+                                        } else {
+                                            bg_chip
+                                        })),
+                                        text_color: text_primary,
+                                        border: Border {
+                                            radius: 12.0.into(),
+                                            width: 1.0,
+                                            color: if is_selected {
+                                                accent
+                                            } else {
+                                                border_subtle
+                                            },
+                                        },
+                                        ..button::Style::default()
+                                    }
+                                });
+                                let opt_btn = if interactive {
+                                    opt_btn.on_press(Message::AskQuestionSelectOption(
+                                        idx, q_idx, opt_idx,
+                                    ))
+                                } else {
+                                    opt_btn
+                                };
+                                q_col = q_col.push(opt_btn);
+                            }
+                            if q.allow_custom_text && interactive {
+                                let custom_val = msg
+                                    .ask_question_state
+                                    .answers
+                                    .get(q_idx)
+                                    .map(|a| a.custom_text.as_str())
+                                    .unwrap_or("");
+                                let input = text_input(t(loc, "직접 입력..."), custom_val)
+                                    .on_input(move |v| {
+                                        Message::AskQuestionCustomInput(idx, q_idx, v)
+                                    })
+                                    .on_submit(Message::AskQuestionSubmit(idx))
+                                    .size(13.5)
+                                    .padding([9, 12])
+                                    .style(move |_, status| {
+                                        let focused =
+                                            matches!(status, text_input::Status::Focused { .. });
+                                        text_input::Style {
+                                            background: Background::Color(bg_thought),
+                                            border: Border {
+                                                radius: 10.0.into(),
+                                                width: 1.0,
+                                                color: if focused {
+                                                    accent
+                                                } else {
+                                                    border_subtle
+                                                },
+                                            },
+                                            icon: text_secondary,
+                                            placeholder: text_muted,
+                                            value: text_primary,
+                                            selection: accent_soft,
+                                        }
+                                    });
+                                q_col = q_col.push(input);
+                            }
+                            card_col = card_col.push(q_col);
+                        }
+                        let show_submit = interactive
+                            && (prompt.questions.len() > 1
+                                || prompt.questions.iter().any(|q| q.multi_select)
+                                || prompt.questions.iter().any(|q| q.allow_custom_text));
+                        if show_submit {
+                            let accent_fg = pal.accent_fg;
+                            let can_submit =
+                                format_ask_question_submission(prompt, &msg.ask_question_state)
+                                    .is_some();
+                            let submit_btn = button(
+                                text(t(loc, "답변 보내기"))
+                                    .size(13.5)
+                                    .font(font_medium())
+                                    .color(if can_submit {
+                                        accent_fg
+                                    } else {
+                                        text_muted
+                                    }),
+                            )
+                            .padding([8, 16])
+                            .style(move |_, status| {
+                                let hovered =
+                                    can_submit && matches!(status, button::Status::Hovered);
+                                button::Style {
+                                    background: Some(Background::Color(if can_submit {
+                                        if hovered {
+                                            mix(accent, Color::BLACK, 0.08)
+                                        } else {
+                                            accent
+                                        }
+                                    } else {
+                                        bg_chip
+                                    })),
+                                    text_color: if can_submit {
+                                        accent_fg
+                                    } else {
+                                        text_muted
+                                    },
+                                    border: Border {
+                                        radius: 18.0.into(),
+                                        width: if can_submit { 0.0 } else { 1.0 },
+                                        color: border_subtle,
+                                    },
+                                    ..button::Style::default()
+                                }
+                            });
+                            let submit_btn = if can_submit {
+                                submit_btn.on_press(Message::AskQuestionSubmit(idx))
+                            } else {
+                                submit_btn
+                            };
+                            card_col = card_col.push(
+                                row![space::horizontal(), submit_btn]
+                                    .width(Fill)
+                                    .align_y(Alignment::Center),
+                            );
+                        }
+                        content = content.push(
+                            container(card_col)
+                                .padding([14, 16])
+                                .width(Fill)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(bg_thought)),
+                                    border: Border {
+                                        radius: 14.0.into(),
+                                        width: 1.0,
+                                        color: border_subtle,
+                                    },
+                                    ..container::Style::default()
+                                }),
+                        );
+                    }
+
+                    if !is_streaming_here
+                        && msg.awaiting_input
+                        && msg.raw_text.trim().is_empty()
+                        && msg.ask_question.is_none()
+                    {
+                        let explanation = msg
+                            .tool_activities
+                            .iter()
+                            .rev()
+                            .find(|act| {
+                                act.name == "ask_question" || act.tool_name == "ask_question"
+                            })
+                            .map(|act| act.explanation.trim())
+                            .filter(|s| !s.is_empty());
+                        let mut banner_col = column![
+                            row![
+                                Icon::Sparkle.view(14.0, accent),
+                                text(t(loc, "Gemini가 답변을 기다리고 있습니다"))
+                                    .size(13.5)
+                                    .font(font_semibold())
+                                    .color(text_primary),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(6)
+                        .width(Fill);
+                        if let Some(exp) = explanation {
+                            banner_col = banner_col.push(
+                                text(exp)
+                                    .size(13.5)
+                                    .line_height(text::LineHeight::Relative(1.5))
+                                    .color(text_primary)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            );
+                        }
+                        banner_col = banner_col.push(
+                            text(t(loc, "아래 입력창에 답장해 계속하세요."))
+                                .size(12.5)
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        );
+                        content = content.push(
+                            container(banner_col)
+                                .padding([12, 14])
+                                .width(Fill)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(accent_soft)),
+                                    border: Border {
+                                        radius: 12.0.into(),
+                                        width: 1.0,
+                                        color: accent,
+                                    },
+                                    ..container::Style::default()
+                                }),
                         );
                     }
                 }

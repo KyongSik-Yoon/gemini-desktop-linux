@@ -31,7 +31,7 @@ use iced::{
     clipboard, event, keyboard, mouse, system, task, time, window,
 };
 use ipc::{
-    BardModeOption, BotSummary, BotsResponse, ChatStreamChunk, ChatStreamRequest,
+    AskQuestionPrompt, BardModeOption, BotSummary, BotsResponse, ChatStreamChunk, ChatStreamRequest,
     CollapsedBrowserBlock, ConversationSummary, ConversationTurn, DevicesResponse,
     ElicitationsGroup, FollowUpPrompt, GeminiQuotaResult, GeneratedImage, HealthResponse,
     ImportEntry, LibraryEntry, LibraryResponse, ListConversationsResponse, ListSkillsResponse,
@@ -245,6 +245,36 @@ pub(crate) struct ChatMessage {
     pub(crate) scheduled_title: String,
     pub(crate) aborted: bool,
     pub(crate) timestamp_unix: i64,
+    pub(crate) awaiting_input: bool,
+    pub(crate) ask_question: Option<AskQuestionPrompt>,
+    pub(crate) ask_question_state: AskQuestionUiState,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AskQuestionAnswerState {
+    pub(crate) selected_options: Vec<usize>,
+    pub(crate) custom_text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AskQuestionUiState {
+    pub(crate) answers: Vec<AskQuestionAnswerState>,
+    pub(crate) submitted: bool,
+}
+
+pub(crate) fn format_ask_question_submission(prompt: &AskQuestionPrompt, state: &AskQuestionUiState) -> Option<String> {
+    let answers: Vec<String> = prompt.questions.iter().enumerate().map(|(i, question)| {
+        let Some(answer) = state.answers.get(i) else { return String::new(); };
+        let mut parts: Vec<String> = answer.selected_options.iter().filter_map(|idx| question.options.get(*idx)).map(|option| {
+            if option.value.is_empty() { option.label.clone() } else { option.value.clone() }
+        }).collect();
+        let custom = answer.custom_text.trim();
+        if !custom.is_empty() { parts.push(custom.to_string()); }
+        parts.join(", ")
+    }).collect();
+    if answers.len() == 1 { return (!answers[0].is_empty()).then(|| answers[0].clone()); }
+    let result = answers.iter().enumerate().filter(|(_, a)| !a.is_empty()).map(|(i, a)| format!("{}. {}", i + 1, a)).collect::<Vec<_>>().join("\n");
+    (!result.is_empty()).then_some(result)
 }
 
 impl ChatMessage {
@@ -278,6 +308,9 @@ impl ChatMessage {
             scheduled_title: String::new(),
             aborted: false,
             timestamp_unix: 0,
+            awaiting_input: false,
+            ask_question: None,
+            ask_question_state: AskQuestionUiState::default(),
         }
     }
 
@@ -312,6 +345,9 @@ impl ChatMessage {
             scheduled_title: String::new(),
             aborted: false,
             timestamp_unix: 0,
+            awaiting_input: false,
+            ask_question: None,
+            ask_question_state: AskQuestionUiState::default(),
         }
     }
 
@@ -802,6 +838,9 @@ pub(crate) enum Message {
     SendFeedback(usize, bool),
     FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
+    AskQuestionSelectOption(usize, usize, usize),
+    AskQuestionCustomInput(usize, usize, String),
+    AskQuestionSubmit(usize),
     SendElicitation(usize, usize),
 
     // 노트북
@@ -1528,7 +1567,9 @@ impl App {
             || !last.generated_images.is_empty()
             || !last.artifacts.is_empty()
             || last.follow_up.is_some()
-            || last.elicitations.is_some();
+            || last.elicitations.is_some()
+            || last.awaiting_input
+            || last.ask_question.is_some();
         !has_body || (!last.thoughts.is_empty() && !last.thoughts_expanded && last.raw_text.is_empty())
     }
 
@@ -3501,6 +3542,8 @@ impl App {
                         || !t.artifacts.is_empty()
                         || t.follow_up.is_some()
                         || t.elicitations.is_some()
+                        || t.awaiting_input
+                        || t.ask_question.is_some()
                         || t.aborted
                     {
                         let mut m = ChatMessage::model(
@@ -3520,6 +3563,11 @@ impl App {
                         m.set_artifacts(t.artifacts.clone());
                         m.follow_up = t.follow_up.clone();
                         m.elicitations = t.elicitations.clone();
+                        m.awaiting_input = t.awaiting_input;
+                        m.ask_question = t.ask_question.clone();
+                        if let Some(prompt) = &m.ask_question {
+                            m.ask_question_state.answers.resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
+                        }
                         m.is_scheduled_run = t.is_scheduled_run;
                         m.scheduled_title = t.scheduled_title.clone();
                         m.aborted = t.aborted;
@@ -5234,6 +5282,45 @@ impl App {
                 }
                 Task::none()
             }
+            Message::AskQuestionSelectOption(msg_idx, q_idx, opt_idx) => {
+                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
+                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
+                if msg.ask_question_state.submitted { return Task::none(); }
+                let Some(prompt) = msg.ask_question.clone() else { return Task::none(); };
+                msg.ask_question_state.answers.resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
+                let Some(q) = prompt.questions.get(q_idx) else { return Task::none(); };
+                let Some(opt) = q.options.get(opt_idx) else { return Task::none(); };
+                let value = if opt.value.is_empty() { opt.label.clone() } else { opt.value.clone() };
+                if prompt.questions.len() == 1 && !q.multi_select {
+                    msg.ask_question_state.answers[q_idx].selected_options = vec![opt_idx];
+                    msg.ask_question_state.submitted = true;
+                    return self.dispatch_prompt(value, Vec::new());
+                }
+                let selected = &mut msg.ask_question_state.answers[q_idx].selected_options;
+                if q.multi_select {
+                    if selected.contains(&opt_idx) { selected.retain(|i| *i != opt_idx); } else { selected.push(opt_idx); }
+                    selected.sort_unstable();
+                } else { *selected = vec![opt_idx]; }
+                Task::none()
+            }
+            Message::AskQuestionCustomInput(msg_idx, q_idx, value) => {
+                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
+                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
+                if msg.ask_question_state.submitted { return Task::none(); }
+                let Some(prompt) = &msg.ask_question else { return Task::none(); };
+                msg.ask_question_state.answers.resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
+                if let Some(answer) = msg.ask_question_state.answers.get_mut(q_idx) { answer.custom_text = value; }
+                Task::none()
+            }
+            Message::AskQuestionSubmit(msg_idx) => {
+                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
+                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
+                if msg.ask_question_state.submitted { return Task::none(); }
+                let Some(prompt) = &msg.ask_question else { return Task::none(); };
+                let Some(reply) = format_ask_question_submission(prompt, &msg.ask_question_state) else { return Task::none(); };
+                msg.ask_question_state.submitted = true;
+                self.dispatch_prompt(reply, Vec::new())
+            }
             Message::SendFollowUp(idx) => {
                 if self.is_streaming {
                     return Task::none();
@@ -5664,6 +5751,20 @@ impl App {
             }
             if ch.elicitations.is_some() {
                 last.elicitations = ch.elicitations.clone();
+            }
+            if ch.awaiting_input {
+                last.awaiting_input = true;
+            }
+            if let Some(prompt) = &ch.ask_question {
+                last.ask_question = Some(prompt.clone());
+                last.ask_question_state
+                    .answers
+                    .resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
+            }
+            last.awaiting_input = ch.awaiting_input;
+            if let Some(prompt) = &ch.ask_question {
+                last.ask_question = Some(prompt.clone());
+                last.ask_question_state.answers.resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
             }
             for act in &ch.tool_activities {
                 let exists = last.tool_activities.iter_mut().find(|existing| {
@@ -6436,6 +6537,8 @@ mod url_safety_tests {
             segment_breaks: Vec::new(),
             collapsed_browsers: Vec::new(),
             done: false,
+            awaiting_input: false,
+            ask_question: None,
         }
     }
 
@@ -8614,6 +8717,8 @@ mod url_safety_tests {
                     artifacts: Vec::new(),
                     follow_up: None,
                     elicitations: None,
+                    awaiting_input: false,
+                    ask_question: None,
                     is_scheduled_run: false,
                     scheduled_title: String::new(),
                     aborted: false,
@@ -8624,6 +8729,161 @@ mod url_safety_tests {
         assert!(
             !app.text_selection.has_selection(),
             "reloading turns must clear chat selection"
+        );
+    }
+
+    #[test]
+    fn ask_question_역직렬화_및_응답_포맷() {
+        use super::{
+            AskQuestionAnswerState, AskQuestionPrompt, AskQuestionUiState, ConversationTurn,
+            format_ask_question_submission,
+        };
+        use crate::ipc::{AskQuestionItem, AskQuestionOption};
+
+        let turn_json = r#"{
+            "conversation_id": "c1",
+            "awaiting_input": true,
+            "ask_question": {
+                "call_id": "call-1",
+                "title": "Select target",
+                "questions": [{
+                    "prompt": "Which OS?",
+                    "multi_select": false,
+                    "allow_custom_text": true,
+                    "options": [{"label": "Linux", "description": "Desktop", "value": "linux"}]
+                }]
+            }
+        }"#;
+        let turn: ConversationTurn = serde_json::from_str(turn_json).unwrap();
+        assert!(turn.awaiting_input);
+        let q = turn.ask_question.as_ref().unwrap();
+        assert_eq!(q.call_id.as_deref(), Some("call-1"));
+        assert_eq!(q.title.as_deref(), Some("Select target"));
+        assert_eq!(q.questions.len(), 1);
+        assert_eq!(q.questions[0].options[0].value, "linux");
+
+        let chunk_json = r#"{
+            "type": "chunk",
+            "awaiting_input": true,
+            "ask_question": {
+                "questions": [{"prompt": "Confirm?", "options": [{"label": "Yes", "value": "yes"}]}]
+            }
+        }"#;
+        let chunk: ChatStreamChunk = serde_json::from_str(chunk_json).unwrap();
+        assert!(chunk.awaiting_input);
+        assert_eq!(chunk.ask_question.unwrap().questions[0].options[0].label, "Yes");
+
+        let single_prompt = AskQuestionPrompt {
+            call_id: None,
+            title: None,
+            questions: vec![AskQuestionItem {
+                prompt: "Env?".into(),
+                multi_select: false,
+                allow_custom_text: true,
+                options: vec![
+                    AskQuestionOption {
+                        label: "Dev".into(),
+                        description: None,
+                        value: "dev".into(),
+                    },
+                    AskQuestionOption {
+                        label: "Prod".into(),
+                        description: None,
+                        value: String::new(),
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            format_ask_question_submission(&single_prompt, &AskQuestionUiState::default()),
+            None
+        );
+        let state_single = AskQuestionUiState {
+            answers: vec![AskQuestionAnswerState {
+                selected_options: vec![0],
+                custom_text: String::new(),
+            }],
+            submitted: false,
+        };
+        assert_eq!(
+            format_ask_question_submission(&single_prompt, &state_single).as_deref(),
+            Some("dev")
+        );
+        let state_fallback_label = AskQuestionUiState {
+            answers: vec![AskQuestionAnswerState {
+                selected_options: vec![1],
+                custom_text: "  staging  ".into(),
+            }],
+            submitted: false,
+        };
+        assert_eq!(
+            format_ask_question_submission(&single_prompt, &state_fallback_label).as_deref(),
+            Some("Prod, staging")
+        );
+
+        let multi_prompt = AskQuestionPrompt {
+            call_id: None,
+            title: None,
+            questions: vec![
+                AskQuestionItem {
+                    prompt: "First".into(),
+                    multi_select: false,
+                    allow_custom_text: false,
+                    options: vec![AskQuestionOption {
+                        label: "A".into(),
+                        description: None,
+                        value: "a".into(),
+                    }],
+                },
+                AskQuestionItem {
+                    prompt: "Second".into(),
+                    multi_select: true,
+                    allow_custom_text: true,
+                    options: vec![
+                        AskQuestionOption {
+                            label: "X".into(),
+                            description: None,
+                            value: "x".into(),
+                        },
+                        AskQuestionOption {
+                            label: "Y".into(),
+                            description: None,
+                            value: "y".into(),
+                        },
+                    ],
+                },
+            ],
+        };
+        let state_multi = AskQuestionUiState {
+            answers: vec![
+                AskQuestionAnswerState {
+                    selected_options: vec![0],
+                    custom_text: String::new(),
+                },
+                AskQuestionAnswerState {
+                    selected_options: vec![0, 1],
+                    custom_text: "z".into(),
+                },
+            ],
+            submitted: false,
+        };
+        assert_eq!(
+            format_ask_question_submission(&multi_prompt, &state_multi).as_deref(),
+            Some("1. a\n2. x, y, z")
+        );
+        let state_multi_partial = AskQuestionUiState {
+            answers: vec![
+                AskQuestionAnswerState::default(),
+                AskQuestionAnswerState {
+                    selected_options: vec![1],
+                    custom_text: String::new(),
+                },
+            ],
+            submitted: false,
+        };
+        assert_eq!(
+            format_ask_question_submission(&multi_prompt, &state_multi_partial).as_deref(),
+            Some("2. y")
         );
     }
 }

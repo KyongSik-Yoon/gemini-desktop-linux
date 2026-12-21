@@ -110,6 +110,7 @@ var (
 		2:  true, // ResponseIdentifiers
 		4:  true, // TitleUpdate
 		6:  true, // status_update_response (StatusUpdateResponse)
+		8:  true,
 		9:  true, // is_message_tree_completed
 		25: true, // bard_mode_id
 		30: true, // model_attribution_name
@@ -120,6 +121,38 @@ var (
 		53: true, // reply_context (1.153)
 		54: true, // m10n_turn_promo_token (1.156)
 		55: true, // minichat_v2_routing_decision (1.156)
+	}
+	knownSavedGenerateRespFields = map[uint32]bool{
+		1:  true,
+		4:  true,
+		5:  true,
+		10: true,
+		11: true,
+		16: true,
+		17: true,
+		18: true,
+		21: true,
+		22: true,
+		23: true,
+		24: true,
+		26: true,
+		27: true,
+		29: true,
+		30: true,
+	}
+	knownModelRespFields = map[uint32]bool{
+		1:  true,
+		2:  true,
+		4:  true,
+		5:  true,
+		7:  true,
+		9:  true,
+		11: true,
+		12: true,
+		13: true,
+		19: true,
+		20: true,
+		29: true,
 	}
 	knownClientSyncActionFields = map[uint32]bool{
 		1:  true, // RefreshConversation

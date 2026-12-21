@@ -1321,7 +1321,9 @@ func (s *Server) recoverChatTurnAfterEOF(
 			len(turn.GeneratedImages) > 0 ||
 			len(turn.ToolActivities) > 0 ||
 			turn.FollowUp != nil ||
-			turn.Elicitations != nil
+			turn.Elicitations != nil ||
+			turn.AwaitingInput ||
+			turn.AskQuestion != nil
 		if !hasPayload {
 			continue
 		}
@@ -1418,6 +1420,12 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	}
 	if turn.Elicitations != nil {
 		out.Elicitations = turn.Elicitations
+	}
+	if turn.AwaitingInput {
+		out.AwaitingInput = true
+	}
+	if turn.AskQuestion != nil {
+		out.AskQuestion = turn.AskQuestion
 	}
 	return out
 }

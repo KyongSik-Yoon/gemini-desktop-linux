@@ -127,6 +127,10 @@ pub fn t(locale: Locale, ko: &str) -> &str {
 /// `(English, 日本語, 简体中文)` 번역 테이블.
 fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
     let entry = match ko {
+        "직접 입력..." => ("Type a custom answer...", "自由に入力...", "输入自定义回答..."),
+        "답변 보내기" => ("Send answer", "回答を送信", "发送回答"),
+        "Gemini가 답변을 기다리고 있습니다" => ("Gemini is waiting for your clarification", "Geminiが回答を待っています", "Gemini 正在等待您的补充说明"),
+        "아래 입력창에 답장해 계속하세요." => ("Reply below to continue.", "下の入力欄から返信して続行してください。", "请在下方回复以继续。"),
         // 공통 · 테마 · 언어 · 필터 · 기능 모드
         "시스템" => ("System", "システム", "系统"),
         "라이트" => ("Light", "ライト", "浅色"),

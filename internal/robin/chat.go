@@ -679,6 +679,15 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				if ch.Elicitations != nil {
 					final.Elicitations = ch.Elicitations
 				}
+				if ch.CompletenessState != 0 {
+					final.CompletenessState = ch.CompletenessState
+				}
+				if ch.AwaitingInput {
+					final.AwaitingInput = true
+				}
+				if ch.AskQuestion != nil {
+					final.AskQuestion = ch.AskQuestion
+				}
 
 				if ch.Type == "data" {
 					if ch.Text != "" {
@@ -702,6 +711,10 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 					if ch.TreeCompleted {
 						final.TreeCompleted = true
 					}
+				}
+				if aq := proto.ExtractAskQuestion(final.ToolActivities, final.AwaitingInput, final.Text); aq != nil {
+					final.AskQuestion = aq
+					ch.AskQuestion = aq
 				}
 
 				if onChunk != nil && (ch.Type == "data" || ch.Type == "identifiers" || ch.Type == "end_of_data") {
