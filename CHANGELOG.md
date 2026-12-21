@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **Button Names in Normal Mode**: Computer use outside fast mode now gets the names and positions of the buttons in the front window, including icon buttons with no text, and can click them by number. This never worked on systems without the `pyatspi` package; it now uses the same reader as plan mode (`python-gobject` and `at-spi2-core`). GTK apps share names out of the box, while Qt and Chromium apps share them only when your desktop's accessibility features are on.
+
 ## [v0.8.0] - 2026-12-21
 
 
