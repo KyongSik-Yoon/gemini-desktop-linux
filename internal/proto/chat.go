@@ -335,6 +335,7 @@ type ConversationTurn struct {
 	Thoughts         string               `json:"thoughts,omitempty"`
 	StatusText       string               `json:"status_text,omitempty"`
 	ToolActivities   []RemoteToolActivity `json:"tool_activities,omitempty"`
+	Subagents        []SubagentActivity   `json:"subagents,omitempty"`
 	GeneratedImages  []GeneratedImage     `json:"generated_images,omitempty"`
 	Artifacts        []TurnArtifact       `json:"artifacts,omitempty"`
 	FollowUp         *FollowUpPrompt      `json:"follow_up,omitempty"`
@@ -352,6 +353,8 @@ type ConversationTurn struct {
 	CollapsedBrowsers []CollapsedBrowserBlock `json:"collapsed_browsers,omitempty"`
 	Aborted           bool                    `json:"aborted,omitempty"`
 	TimestampUnix     int64                   `json:"timestamp_unix"`
+	// TargetDeviceID는 이 턴의 도구가 실행될 기기다. 화면에 쓰지 않는 기기 식별자라 JSON으로 내보내지 않는다.
+	TargetDeviceID string `json:"-"`
 }
 
 // ResponseSegmentBreak는 Gemini 1.153 ROBINBlockNode #67 응답 세그먼트 구분자다.
@@ -446,12 +449,19 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 						}
 					}
 				}
+				if r.Num == 8 && r.WireType == WireBytes { // SavedRemoteDeviceTarget
+					df, _ := ParseFields(r.Bytes)
+					for _, d := range df {
+						if d.Num == 1 && d.WireType == WireBytes {
+							t.TargetDeviceID = strings.TrimSpace(string(d.Bytes))
+						}
+					}
+				}
 			}
 		case 4: // SavedGenerateResponse
 			var selectedID string
 			var candidates []decodedModelResponse
 			sf, _ := ParseFields(f.Bytes)
-			logUnknownFieldsIfDebug("SavedGenerateResponse", sf, knownSavedGenerateRespFields)
 			for _, s := range sf {
 				switch s.Num {
 				case 1:
@@ -462,18 +472,21 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 					selectedID = string(s.Bytes)
 				case 5: // repeated StatusUpdateResponse (히스토리 사고/도구 요약)
 					if s.WireType == WireBytes {
-						detail := decodeStatusUpdateResponseDetail(s.Bytes)
-						if detail.statusText != "" {
-							t.StatusText = detail.statusText
+						st, goalTitle, acts, subs := decodeStatusUpdateResponseDetail(s.Bytes)
+						if st != "" {
+							t.StatusText = st
 						}
-						if detail.goalTitle != "" && t.ScheduledTitle == "" {
-							t.ScheduledTitle = detail.goalTitle
+						if goalTitle != "" && t.ScheduledTitle == "" {
+							t.ScheduledTitle = goalTitle
 						}
-						if len(detail.activities) > 0 {
-							t.ToolActivities = append(t.ToolActivities, detail.activities...)
+						if len(acts) > 0 {
+							t.ToolActivities = append(t.ToolActivities, acts...)
 						}
-						if detail.awaitingInput {
-							t.AwaitingInput = true
+						if len(subs) > 0 {
+							t.Subagents = MergeSubagentActivities(t.Subagents, subs)
+						}
+						if waiting, known := decodeAwaitingInput(s.Bytes); known {
+							t.AwaitingInput = waiting
 						}
 					}
 				case 11:
@@ -505,9 +518,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			}
 			t.FollowUp = chosen.FollowUp
 			t.Elicitations = chosen.Elicitations
-			if t.AskQuestion == nil {
-				t.AskQuestion = ExtractAskQuestion(t.ToolActivities, t.AwaitingInput, t.ModelText)
-			}
+			t.AskQuestion = ExtractAskQuestion(t.ToolActivities, t.AwaitingInput, t.ModelText)
 		case 5: // Timestamp
 			t.TimestampUnix = decodeTimestampSeconds(f.Bytes)
 		case 17: // 예약 실행 메타데이터 (f1 == 1)
@@ -952,7 +963,6 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 	var out decodedModelResponse
 	var displayText, cleanText string
 	fields, _ := ParseFields(data)
-	logUnknownFieldsIfDebug("ModelResponse", fields, knownModelRespFields)
 	for _, f := range fields {
 		switch f.Num {
 		case 1:
@@ -1319,6 +1329,31 @@ func EncodeProcessQueryFrames(metadata []byte, p ChatQueryParams) (frame1, frame
 	return f1.Bytes(), f2.Bytes(), f3.Bytes()
 }
 
+// SubagentActivity.State 값. 로컬 도우미 카드에 쓴다.
+const (
+	SubagentRunning int32 = 1
+	SubagentEnded   int32 = 2
+)
+
+// SubagentActivity.Outcome 값. 비어 있으면 잘 끝났거나 아직 도는 중이다.
+const (
+	SubagentStopped = "stopped"
+	SubagentFailed  = "failed"
+)
+
+type SubagentActivity struct {
+	ConversationID string               `json:"conversation_id,omitempty"`
+	Title          string               `json:"title,omitempty"`
+	StatusText     string               `json:"status_text,omitempty"`
+	Summary        string               `json:"summary,omitempty"`
+	ThoughtSummary string               `json:"thought_summary,omitempty"`
+	Completed      bool                 `json:"completed,omitempty"`
+	State          int32                `json:"state,omitempty"`
+	Outcome        string               `json:"outcome,omitempty"`
+	Local          bool                 `json:"local,omitempty"` // 이 PC의 데몬이 맡긴 도우미. 답을 멈추면 함께 멈춘다.
+	ToolActivities []RemoteToolActivity `json:"tool_activities,omitempty"`
+}
+
 // RemoteToolActivity는 에이전트 태스크 실행 중 서버가 보고하는 도구 호출 진행 상태다.
 type RemoteToolActivity struct {
 	ID            string `json:"id,omitempty"`
@@ -1336,6 +1371,12 @@ func (a RemoteToolActivity) IsClientTool() bool {
 	return a.Namespace == "client"
 }
 
+// CanCheckArrival은 이 호출이 PC에 도착했는지를 호출 ID로 확인할 수 있는지 반환한다.
+// 서버는 list_mcp·execute_mcp를 PC로 보낼 때 ID를 비우므로, 도착했어도 ID로는 찾을 수 없다.
+func (a RemoteToolActivity) CanCheckArrival() bool {
+	return a.IsClientTool() && a.ID != "" && a.ToolName != "list_mcp" && a.ToolName != "execute_mcp"
+}
+
 // ChatStreamChunk는 ProcessQuery 스트림에서 디코딩된 단일 응답 이벤트다.
 type ChatStreamChunk struct {
 	Type              string               `json:"type"` // initial, identifiers, data, end_of_data, half_close
@@ -1348,6 +1389,7 @@ type ChatStreamChunk struct {
 	ThoughtsDelta     string               `json:"thoughts_delta,omitempty"`
 	StatusText        string               `json:"status_text,omitempty"`
 	ToolActivities    []RemoteToolActivity `json:"tool_activities,omitempty"`
+	Subagents         []SubagentActivity   `json:"subagents,omitempty"`
 	Artifacts         []TurnArtifact       `json:"artifacts,omitempty"`
 	FollowUp          *FollowUpPrompt      `json:"follow_up,omitempty"`
 	Elicitations      *ElicitationsGroup   `json:"elicitations,omitempty"`
@@ -1462,17 +1504,20 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 					chunk.Title = string(tf.Bytes)
 				}
 			}
-		case 6, 8:
+		case 6, 8: // status_update_response (StatusUpdateResponse)
 			if f.WireType == WireBytes {
-				detail := decodeStatusUpdateResponseDetail(f.Bytes)
-				if detail.statusText != "" {
-					chunk.StatusText = detail.statusText
+				statusText, activities, subs := decodeStatusUpdateResponse(f.Bytes)
+				if statusText != "" {
+					chunk.StatusText = statusText
 				}
-				if len(detail.activities) > 0 {
-					chunk.ToolActivities = append(chunk.ToolActivities, detail.activities...)
+				if len(activities) > 0 {
+					chunk.ToolActivities = append(chunk.ToolActivities, activities...)
 				}
-				if detail.awaitingInput {
-					chunk.AwaitingInput = true
+				if len(subs) > 0 {
+					chunk.Subagents = MergeSubagentActivities(chunk.Subagents, subs)
+				}
+				if waiting, known := decodeAwaitingInput(f.Bytes); known {
+					chunk.AwaitingInput = waiting
 				}
 			}
 		case 9: // is_message_tree_completed
@@ -1499,22 +1544,37 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 	if len(chunk.ToolActivities) > 1 {
 		chunk.ToolActivities = dedupToolActivities(chunk.ToolActivities)
 	}
-	if chunk.AskQuestion == nil {
-		chunk.AskQuestion = ExtractAskQuestion(chunk.ToolActivities, chunk.AwaitingInput, chunk.Text)
-	}
+	chunk.AskQuestion = ExtractAskQuestion(chunk.ToolActivities, chunk.AwaitingInput, chunk.Text)
 	return chunk
 }
 
-type statusUpdateDetail struct {
-	statusText    string
-	goalTitle     string
-	activities    []RemoteToolActivity
-	awaitingInput bool
+func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity, []SubagentActivity) {
+	statusText, _, activities, subagents := decodeStatusUpdateResponseDetail(data)
+	return statusText, activities, subagents
 }
 
-func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity) {
-	detail := decodeStatusUpdateResponseDetail(data)
-	return detail.statusText, detail.activities
+// decodeRemyToolIdentity는 도구 식별 서브메시지에서 네임스페이스와 도구 이름을 꺼낸다.
+// 실서버는 두 값을 한 겹 더 감싸 보낸다: 1 { 1: namespace, 2: tool_name }.
+func decodeRemyToolIdentity(data []byte) (namespace, toolName string) {
+	fields, _ := ParseFields(data)
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 1:
+			// 감싼 메시지는 1번 칸의 태그(줄바꿈 글자)로 시작하므로 이름 글자와 헷갈리지 않는다.
+			if len(f.Bytes) > 0 && f.Bytes[0] == '\n' {
+				if _, err := ParseFields(f.Bytes); err == nil {
+					return decodeRemyToolIdentity(f.Bytes)
+				}
+			}
+			namespace = strings.TrimSpace(string(f.Bytes))
+		case 2:
+			toolName = strings.TrimSpace(string(f.Bytes))
+		}
+	}
+	return namespace, toolName
 }
 
 func cleanToolStatusText(raw, toolName string) string {
@@ -1553,7 +1613,81 @@ func dedupToolActivities(in []RemoteToolActivity) []RemoteToolActivity {
 	return out
 }
 
-func decodeRemyToolCall(data []byte) RemoteToolActivity {
+func MergeSubagentActivities(dst, incoming []SubagentActivity) []SubagentActivity {
+	for _, s := range incoming {
+		key := s.ConversationID
+		if key == "" {
+			key = s.Title
+		}
+		if key == "" {
+			continue
+		}
+		idx := -1
+		for i := range dst {
+			dk := dst[i].ConversationID
+			if dk == "" {
+				dk = dst[i].Title
+			}
+			if dk == key {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			if len(s.ToolActivities) > 1 {
+				s.ToolActivities = dedupToolActivities(s.ToolActivities)
+			}
+			dst = append(dst, s)
+			continue
+		}
+		if s.ConversationID != "" {
+			dst[idx].ConversationID = s.ConversationID
+		}
+		if s.Title != "" {
+			dst[idx].Title = s.Title
+		}
+		if s.StatusText != "" {
+			dst[idx].StatusText = s.StatusText
+		}
+		if s.Summary != "" {
+			dst[idx].Summary = s.Summary
+		}
+		if s.ThoughtSummary != "" {
+			dst[idx].ThoughtSummary = s.ThoughtSummary
+		}
+		if s.State != 0 {
+			dst[idx].State = s.State
+		}
+		if s.Outcome != "" {
+			dst[idx].Outcome = s.Outcome
+		}
+		if s.Local {
+			dst[idx].Local = true
+		}
+		if s.Completed {
+			dst[idx].Completed = true
+		}
+		if dst[idx].State == 2 && dst[idx].Summary != "" {
+			dst[idx].Completed = true
+		}
+		if len(s.ToolActivities) > 0 {
+			merged := make([]RemoteToolActivity, 0, len(dst[idx].ToolActivities)+len(s.ToolActivities))
+			merged = append(merged, dst[idx].ToolActivities...)
+			merged = append(merged, s.ToolActivities...)
+			dst[idx].ToolActivities = dedupToolActivities(merged)
+		}
+	}
+	return dst
+}
+
+func dedupSubagentActivities(in []SubagentActivity) []SubagentActivity {
+	if len(in) <= 1 {
+		return in
+	}
+	return MergeSubagentActivities(make([]SubagentActivity, 0, len(in)), in)
+}
+
+func decodeRemyToolCall(data []byte) (RemoteToolActivity, bool) {
 	tfs, _ := ParseFields(data)
 	var act RemoteToolActivity
 	for _, tf := range tfs {
@@ -1569,49 +1703,8 @@ func decodeRemyToolCall(data []byte) RemoteToolActivity {
 			act.Action = string(tf.Bytes)
 		case 5:
 			act.Name = strings.TrimSpace(string(tf.Bytes))
-		case 8:
-			sub, _ := ParseFields(tf.Bytes)
-			nestedResolved := false
-			for _, sf := range sub {
-				if sf.WireType != WireBytes || sf.Num != 1 {
-					continue
-				}
-				nested, nerr := ParseFields(sf.Bytes)
-				if nerr != nil || len(nested) == 0 {
-					continue
-				}
-				var sub1, sub2 string
-				for _, nf := range nested {
-					if nf.WireType != WireBytes {
-						continue
-					}
-					switch nf.Num {
-					case 1:
-						sub1 = strings.TrimSpace(string(nf.Bytes))
-					case 2:
-						sub2 = strings.TrimSpace(string(nf.Bytes))
-					}
-				}
-				if sub1 != "" {
-					act.Namespace = sub1
-					act.ToolName = sub2
-					nestedResolved = true
-					break
-				}
-			}
-			if !nestedResolved {
-				for _, sf := range sub {
-					if sf.WireType != WireBytes {
-						continue
-					}
-					switch sf.Num {
-					case 1:
-						act.Namespace = strings.TrimSpace(string(sf.Bytes))
-					case 2:
-						act.ToolName = strings.TrimSpace(string(sf.Bytes))
-					}
-				}
-			}
+		case 8: // 도구 식별 서브메시지
+			act.Namespace, act.ToolName = decodeRemyToolIdentity(tf.Bytes)
 		case 9:
 			if act.ID == "" {
 				act.ID = string(tf.Bytes)
@@ -1620,20 +1713,110 @@ func decodeRemyToolCall(data []byte) RemoteToolActivity {
 			act.ID = string(tf.Bytes)
 		}
 	}
-	return act
+	if act.Name != "" || act.Summary != "" || act.Action != "" {
+		act.Summary = cleanToolStatusText(act.Summary, act.Name)
+		act.Explanation = cleanToolStatusText(act.Explanation, act.Name)
+		return act, true
+	}
+	return RemoteToolActivity{}, false
 }
 
-func decodeStatusUpdateResponseDetail(data []byte) statusUpdateDetail {
+func decodeSubagentActivity(data []byte) (SubagentActivity, bool) {
 	fields, err := ParseFields(data)
 	if err != nil {
-		return statusUpdateDetail{}
+		return SubagentActivity{}, false
 	}
-	var detail statusUpdateDetail
+	var sub SubagentActivity
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 1:
+			sub.Title = strings.TrimSpace(string(f.Bytes))
+		case 2:
+			sub.ConversationID = strings.TrimSpace(string(f.Bytes))
+		case 3:
+			rfs, _ := ParseFields(f.Bytes)
+			for _, rf := range rfs {
+				switch rf.Num {
+				case 1:
+					if rf.WireType == WireBytes {
+						if act, ok := decodeRemyToolCall(rf.Bytes); ok {
+							sub.ToolActivities = append(sub.ToolActivities, act)
+						}
+					}
+				case 3:
+					if rf.WireType == WireBytes {
+						sfs, _ := ParseFields(rf.Bytes)
+						for _, sf := range sfs {
+							switch sf.Num {
+							case 2:
+								if sf.WireType == WireVarint {
+									sub.State = int32(sf.Varint)
+								}
+							case 3:
+								if sf.WireType == WireBytes && len(sf.Bytes) > 0 {
+									sub.StatusText = cleanToolStatusText(string(sf.Bytes), "")
+								}
+							}
+						}
+					}
+				case 4:
+					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						sub.ThoughtSummary = cleanToolStatusText(string(rf.Bytes), "")
+					}
+				case 5:
+					if rf.WireType == WireBytes && sub.ConversationID == "" {
+						sfs, _ := ParseFields(rf.Bytes)
+						for _, sf := range sfs {
+							if sf.Num == 2 && sf.WireType == WireBytes {
+								sub.ConversationID = strings.TrimSpace(string(sf.Bytes))
+							}
+						}
+					}
+				case 9:
+					if rf.WireType == WireBytes && sub.Title == "" {
+						sub.Title = strings.TrimSpace(string(rf.Bytes))
+					}
+				case 10:
+					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						sub.Summary = cleanToolStatusText(string(rf.Bytes), "")
+					}
+				case 14:
+					if rf.WireType == WireVarint && rf.Varint != 0 {
+						sub.Completed = true
+					}
+				}
+			}
+		}
+	}
+	if sub.State == 2 && sub.Summary != "" {
+		sub.Completed = true
+	}
+	if len(sub.ToolActivities) > 1 {
+		sub.ToolActivities = dedupToolActivities(sub.ToolActivities)
+	}
+	if sub.ConversationID == "" && sub.Title == "" && sub.Summary == "" && sub.StatusText == "" && sub.ThoughtSummary == "" && len(sub.ToolActivities) == 0 {
+		return SubagentActivity{}, false
+	}
+	return sub, true
+}
+
+func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteToolActivity, []SubagentActivity) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return "", "", nil, nil
+	}
+	var statusText string
+	var goalTitle string
+	var activities []RemoteToolActivity
+	var subagents []SubagentActivity
 	for _, f := range fields {
 		switch f.Num {
 		case 1: // text
 			if f.WireType == WireBytes && len(f.Bytes) > 0 {
-				detail.statusText = cleanToolStatusText(string(f.Bytes), "")
+				statusText = cleanToolStatusText(string(f.Bytes), "")
 			}
 		case 2: // 일반 대화 도구 상태 (예: Google Search 등)
 			if f.WireType != WireBytes {
@@ -1669,9 +1852,9 @@ func decodeStatusUpdateResponseDetail(data []byte) statusUpdateDetail {
 					act.Name = "도구"
 				}
 				act.Summary = cleanToolStatusText(act.Summary, act.Name)
-				detail.activities = append(detail.activities, act)
-				if detail.statusText == "" && act.Summary != "" {
-					detail.statusText = act.Summary
+				activities = append(activities, act)
+				if statusText == "" && act.Summary != "" {
+					statusText = act.Summary
 				}
 			}
 		case 13: // remy_processing_state
@@ -1685,48 +1868,42 @@ func decodeStatusUpdateResponseDetail(data []byte) statusUpdateDetail {
 					if rf.WireType != WireBytes {
 						continue
 					}
-					act := decodeRemyToolCall(rf.Bytes)
-					if act.Name != "" || act.Summary != "" || act.Action != "" {
-						act.Summary = cleanToolStatusText(act.Summary, act.Name)
-						act.Explanation = cleanToolStatusText(act.Explanation, act.Name)
-						detail.activities = append(detail.activities, act)
+					if act, ok := decodeRemyToolCall(rf.Bytes); ok {
+						activities = append(activities, act)
 					}
 				case 4: // model_thought_summary
-					if detail.statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						detail.statusText = cleanToolStatusText(string(rf.Bytes), "")
-					}
-				case 5:
-					if rf.WireType == WireBytes {
-						sfs, _ := ParseFields(rf.Bytes)
-						for _, sf := range sfs {
-							if sf.Num == 1 && sf.WireType == WireVarint && sf.Varint == 2 {
-								detail.awaitingInput = true
-							}
-						}
+					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						statusText = cleanToolStatusText(string(rf.Bytes), "")
 					}
 				case 9: // goal_title (예약 작업/태스크 제목)
 					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
 						title := strings.TrimSpace(string(rf.Bytes))
-						if detail.goalTitle == "" {
-							detail.goalTitle = title
+						if goalTitle == "" {
+							goalTitle = title
 						}
-						if detail.statusText == "" {
-							detail.statusText = title
+						if statusText == "" {
+							statusText = title
 						}
 					}
 				case 10: // summary
-					if detail.statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						detail.statusText = cleanToolStatusText(string(rf.Bytes), "")
+					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						statusText = cleanToolStatusText(string(rf.Bytes), "")
+					}
+				case 11:
+					if rf.WireType != WireBytes {
+						continue
+					}
+					if sub, ok := decodeSubagentActivity(rf.Bytes); ok {
+						subagents = append(subagents, sub)
 					}
 				}
 			}
 		}
 	}
-	if len(detail.activities) > 0 && strings.Contains(detail.statusText, "{tool_") {
-		detail.statusText = cleanToolStatusText(detail.statusText, detail.activities[0].Name)
+	if len(activities) > 0 && strings.Contains(statusText, "{tool_") {
+		statusText = cleanToolStatusText(statusText, activities[0].Name)
 	}
-	detail.activities = dedupToolActivities(detail.activities)
-	return detail
+	return statusText, goalTitle, dedupToolActivities(activities), dedupSubagentActivities(subagents)
 }
 
 var (
@@ -1982,6 +2159,30 @@ func ExtractAskQuestion(activities []RemoteToolActivity, awaitingInput bool, tex
 		Title:     act.Explanation,
 		Questions: parsed,
 	}
+}
+
+// decodeAwaitingInput은 remy_processing_state(13) 안의 상태(5.1)가 "답변 대기"(2)인지 본다.
+// known은 상태가 실려 왔는지를 뜻한다. 안 실려 왔으면 앞서 받은 상태를 그대로 둬야 한다.
+func decodeAwaitingInput(status []byte) (waiting, known bool) {
+	fields, _ := ParseFields(status)
+	for _, f := range fields {
+		if f.Num != 13 || f.WireType != WireBytes {
+			continue
+		}
+		remy, _ := ParseFields(f.Bytes)
+		for _, rf := range remy {
+			if rf.Num != 5 || rf.WireType != WireBytes {
+				continue
+			}
+			state, _ := ParseFields(rf.Bytes)
+			for _, sf := range state {
+				if sf.Num == 1 && sf.WireType == WireVarint {
+					waiting, known = sf.Varint == 2, true
+				}
+			}
+		}
+	}
+	return waiting, known
 }
 
 // EncodeAbortGenerationRequest는 진행 중인 생성을 중단하는 요청을 인코딩한다.

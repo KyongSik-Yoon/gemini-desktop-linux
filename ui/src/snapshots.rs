@@ -211,6 +211,26 @@ fn 채팅_화면_스냅샷() {
         app.error_banner = Some("스트리밍 오류: 연결이 끊어졌습니다".into());
         app.toast = Some(("클립보드에 복사했습니다".into(), 3));
         shoot(&app, &format!("chat-banner-toast-{tag}"));
+
+        // 도우미 카드: 도는 중, 끝남(펼침), 멈춤, 실패
+        let mut app = sample_app(mode);
+        app.active_conv_id = Some("c1".into());
+        app.active_title = "폴더 정리".into();
+        app.messages.push(ChatMessage::user("폴더 네 개를 도우미에게 나눠 정리해 줘".into(), Vec::new()));
+        let mut answer = ChatMessage::model(String::new(), String::new(), "Gemini 3 Pro".into());
+        answer.subagents = de(json!([
+            {"conversation_id": "s1", "title": "사진 폴더", "state": 1, "status_text": "Running command"},
+            {"conversation_id": "s2", "title": "문서 폴더", "state": 2, "completed": true,
+             "summary": "문서 12개를 연도별로 옮겼습니다.\n겹치는 이름은 없었습니다.",
+             "tool_activities": [{"id": "t1", "name": "Listing directory", "explanation": "문서 폴더의 내용 목록 확인"}]},
+            {"conversation_id": "s3", "title": "내려받기 폴더", "state": 2, "completed": true, "outcome": "stopped",
+             "status_text": "Running command"},
+            {"conversation_id": "s4", "title": "음악 폴더", "state": 2, "completed": true, "outcome": "failed",
+             "status_text": "gRPC 오류 (status=8, msg=quota exceeded)"}
+        ]));
+        answer.expanded_subagents.insert(1);
+        app.messages.push(answer);
+        shoot(&app, &format!("chat-subagents-{tag}"));
     }
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
+	"github.com/sam/gemini-remote-linux/internal/tools"
 )
 
 func TestHandleWakeUpPreservesHandshakeSession(t *testing.T) {
@@ -565,6 +566,45 @@ func TestEnsureProactiveSessionStartsOnceAndReuses(t *testing.T) {
 	d.cfg.SetRemoteEnabled(false)
 	if d.EnsureProactiveSession("c_disabled") {
 		t.Fatal("원격 제어 비활성 상태에서는 선제 세션을 거부해야 합니다")
+	}
+}
+
+func TestStoppedConversationAcceptsToolsAgainOnNextQuestion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := &config.Config{}
+	cfg.SetRemoteEnabled(true)
+	d := &Daemon{
+		cfg:            cfg,
+		executor:       tools.NewExecutor(cfg, nil, nil, nil),
+		activeSessions: make(map[string]*sessionEntry),
+		lastHintProbe:  make(map[string]time.Time),
+		sessionRunner: func(sCtx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error {
+			<-sCtx.Done()
+			return sCtx.Err()
+		},
+	}
+	defer d.executor.Close()
+	d.setServeCtx(ctx)
+	defer d.setServeCtx(nil)
+
+	refused := func(conv string) bool {
+		_, failed := d.executor.ExecuteCall(ctx, tools.CallRequest{
+			Name: "run_command", SessionID: conv, Args: map[string]any{"command": "true", "working_directory": t.TempDir()},
+		}, false).Response["error"]
+		return failed
+	}
+	d.EnsureProactiveSession("c_1")
+	d.StopConversation("c_1")
+	if !refused("c_1") {
+		t.Fatal("멈춘 대화의 도구 호출을 거절해야 합니다")
+	}
+	d.EnsureProactiveSession("c_2")
+	if !refused("c_1") || refused("c_2") {
+		t.Fatal("다른 대화에 질문했다고 멈춘 대화가 풀리면 안 됩니다")
+	}
+	if !d.EnsureProactiveSession("c_1") || refused("c_1") {
+		t.Fatal("같은 대화에 다시 질문하면 도구 호출을 받아야 합니다")
 	}
 }
 

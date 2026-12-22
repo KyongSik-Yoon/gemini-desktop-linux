@@ -39,15 +39,20 @@ type Daemon struct {
 	closeOnce     sync.Once
 
 	// 테스트 주입용 원격 RPC/재시도 훅 (nil이면 기본 robinCli·백오프 사용)
-	registerDeviceFn     func(ctx context.Context) (*proto.RegisterDeviceResult, error)
-	unregisterDeviceFn   func(ctx context.Context) error
-	reportPresenceFn     func(ctx context.Context) error
-	initialRetryDelays   []time.Duration
-	presenceInterval     time.Duration
-	registerInterval     time.Duration
-	hintRecoveryDelay    time.Duration
-	hintRecoveryMinIdle  time.Duration
-	hintRecoveryCooldown time.Duration
+	registerDeviceFn       func(ctx context.Context) (*proto.RegisterDeviceResult, error)
+	unregisterDeviceFn     func(ctx context.Context) error
+	reportPresenceFn       func(ctx context.Context) error
+	streamQueryFn          func(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error)
+	listTurnsFn            func(ctx context.Context, conversationID string, pageSize int32, pageToken string) (*proto.ListConversationTurnsResult, error)
+	abortTurnFn            func(ctx context.Context, conversationID, requestID string) error
+	initialRetryDelays     []time.Duration
+	presenceInterval       time.Duration
+	registerInterval       time.Duration
+	hintRecoveryDelay      time.Duration
+	hintRecoveryMinIdle    time.Duration
+	hintRecoveryCooldown   time.Duration
+	localAgentPollInterval time.Duration
+	localAgentSettleDelay  time.Duration
 
 	initialRegistering  atomic.Bool
 	periodicRegInFlight atomic.Bool
@@ -57,6 +62,16 @@ type Daemon struct {
 	// showQuickBar는 작은 창을 띄운다. Serve 전(시험)에는 nil이라 아무것도 띄우지 않는다.
 	showQuickBar func()
 	screenBusy   atomic.Bool
+
+	subagentRecorderMu sync.RWMutex
+	subagentRecorder   func(parentConvID, childConvID, title string)
+	subagentChecker    func(convID string) bool
+
+	localAgentMu   sync.Mutex
+	localAgentSem  chan struct{}
+	localAgents    map[*localAgentRun]struct{} // 지금 도는 도우미
+	stoppedParents map[string]time.Time        // 부모 대화 → 마지막으로 멈춘 때
+	agentCards     localAgentCards             // Serve가 시작할 때 한 번 정한다
 
 	cfgMu          sync.RWMutex
 	serveCtxMu     sync.RWMutex
@@ -74,6 +89,7 @@ type Daemon struct {
 	subscribers          map[chan robin.ToolExecEvent]struct{}
 	observedSessions     map[string]*observedSession
 	observedSessionOrder []string
+	observedSinceUnix    int64 // 이 시각까지 도착한 호출은 기록이 없을 수 있다(데몬을 켜기 전, 밀려난 세션)
 }
 
 type sessionEntry struct {
@@ -125,6 +141,8 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 		activeSessions: make(map[string]*sessionEntry),
 		lastHintProbe:  make(map[string]time.Time),
 		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+
+		observedSinceUnix: time.Now().Unix(),
 	}
 	executor.ComputerUse().SetLiveInfo(d.live.Info)
 	d.chrome = executor.EnableChrome(mcpReg)
@@ -133,6 +151,7 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 	}
 	executor.ComputerUse().SetA11y(cua.A11ySwitch{})
 	executor.ComputerUse().SetOnChange(d.computerUseChanged)
+	executor.SetLocalAgentRunner(d.runLocalAgentTask)
 	executor.SetOnFoldersChanged(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -355,6 +374,10 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if sockPath, err := config.SocketPath(); err == nil {
 		apiSrv := localapi.NewServer(d.cfg, d.robinCli, sockPath)
 		apiSrv.SetRemoteController(d)
+		d.setSubagentRecorder(apiSrv.RecordSubagent)
+		d.setSubagentChecker(apiSrv.IsSubagentConversation)
+		d.agentCards = apiSrv
+		d.resumeLocalAgents(apiSrv.UnfinishedSubagents())
 		go func() {
 			if err := apiSrv.Serve(ctx); err != nil && ctx.Err() == nil {
 				fmt.Printf("[daemon] 로컬 IPC 서버 경고: %v\n", err)
@@ -463,6 +486,7 @@ func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
 	if parentCtx.Err() != nil {
 		return false
 	}
+	d.ResumeConversation(routingKey)
 
 	d.sessionMu.Lock()
 	if prev, exists := d.activeSessions[routingKey]; exists && prev != nil {
@@ -491,6 +515,20 @@ func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
 		d.runSessionLoop(parentCtx, sessionCtx, routingKey, entry, "", true)
 	}()
 	return true
+}
+
+// StopConversation은 사용자가 멈춘 대화의 도구 실행을 이 PC에서 끊고, 그 뒤의 호출은 거절한다.
+func (d *Daemon) StopConversation(convID string) {
+	if d.executor != nil {
+		d.executor.StopConversation(convID)
+	}
+}
+
+// ResumeConversation은 멈춘 대화의 도구 호출을 다시 받는다.
+func (d *Daemon) ResumeConversation(convID string) {
+	if d.executor != nil {
+		d.executor.ResumeConversation(convID)
+	}
 }
 
 func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKey string, entry *sessionEntry, initialToken string, proactive bool) {
@@ -531,6 +569,18 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 		},
 		OnToolEvent: func(ev robin.ToolExecEvent) {
 			d.recordToolEvent(ev)
+			if ev.Phase == "turn_completed" {
+				d.stopLocalAgentsIfAborted(routingKey)
+			}
+		},
+		OnTurnEndedEarly: func() {
+			go func() {
+				ctx, cancel := context.WithTimeout(parentCtx, localAgentStopTimeout)
+				defer cancel()
+				if err := d.StopLocalAgents(ctx, routingKey); err != nil {
+					fmt.Printf("[daemon] %v\n", err)
+				}
+			}()
 		},
 		RefreshCh: entry.refreshCh,
 	}

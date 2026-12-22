@@ -16,14 +16,31 @@ import (
 )
 
 const (
-	maxRecentToolEvents          = 30
-	maxObservedSessions          = 64
-	maxObservedCallIDsPerSession = 256
+	maxRecentToolEvents        = 30
+	maxObservedSessions        = 64
+	maxObservedCallsPerSession = 256
 )
 
+// observedCall은 PC에 도착한 도구 호출 한 건이다. list_mcp·execute_mcp는 ID 없이 온다.
+type observedCall struct {
+	id string
+	at int64
+}
+
 type observedSession struct {
+	calls     []observedCall
 	callIDs   map[string]struct{}
-	callOrder []string
+	sinceUnix int64 // 이 시각 뒤에 도착한 호출은 빠짐없이 기록돼 있다
+}
+
+// reachedDuring은 턴이 도는 동안 호출이 하나라도 PC에 도착했는지 반환한다.
+func (o *observedSession) reachedDuring(turn localapi.ToolTurn) bool {
+	for _, c := range o.calls {
+		if c.at >= turn.StartedUnix && (turn.NextUnix == 0 || c.at < turn.NextUnix) {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoteStatus는 현재 이 PC 원격 제어 데몬의 실시간 상태 스냅샷을 반환한다.
@@ -106,8 +123,8 @@ func (d *Daemon) SubscribeRemoteEvents() (<-chan robin.ToolExecEvent, func()) {
 	return ch, unsub
 }
 
-func (d *Daemon) recordObservedSessionLocked(sessionID, callID string) {
-	sessionID = strings.TrimSpace(sessionID)
+func (d *Daemon) recordObservedSessionLocked(ev robin.ToolExecEvent) {
+	sessionID := strings.TrimSpace(ev.SessionID)
 	if sessionID == "" {
 		return
 	}
@@ -119,53 +136,59 @@ func (d *Daemon) recordObservedSessionLocked(sessionID, callID string) {
 		if len(d.observedSessionOrder) >= maxObservedSessions {
 			evict := d.observedSessionOrder[0]
 			d.observedSessionOrder = d.observedSessionOrder[1:]
+			if calls := d.observedSessions[evict].calls; len(calls) > 0 {
+				d.observedSinceUnix = max(d.observedSinceUnix, calls[len(calls)-1].at)
+			}
 			delete(d.observedSessions, evict)
 		}
 		obs = &observedSession{
-			callIDs: make(map[string]struct{}),
+			callIDs:   make(map[string]struct{}),
+			sinceUnix: d.observedSinceUnix,
 		}
 		d.observedSessions[sessionID] = obs
 		d.observedSessionOrder = append(d.observedSessionOrder, sessionID)
 	}
-	callID = strings.TrimSpace(callID)
-	if callID == "" {
+	if ev.Phase != "started" {
 		return
 	}
-	if _, seen := obs.callIDs[callID]; seen {
-		return
+	callID := strings.TrimSpace(ev.CallID)
+	if callID != "" {
+		if _, seen := obs.callIDs[callID]; seen {
+			return
+		}
+		obs.callIDs[callID] = struct{}{}
 	}
-	if len(obs.callOrder) >= maxObservedCallIDsPerSession {
-		evictCall := obs.callOrder[0]
-		obs.callOrder = obs.callOrder[1:]
-		delete(obs.callIDs, evictCall)
+	if len(obs.calls) >= maxObservedCallsPerSession {
+		evictCall := obs.calls[0]
+		obs.calls = obs.calls[1:]
+		delete(obs.callIDs, evictCall.id)
+		obs.sinceUnix = evictCall.at
 	}
-	obs.callIDs[callID] = struct{}{}
-	obs.callOrder = append(obs.callOrder, callID)
+	obs.calls = append(obs.calls, observedCall{id: callID, at: ev.TimestampUnix})
 }
 
-// AnnotateToolActivities는 데몬이 실제로 연결·관찰한 세션에서 PC로 도착하지 않은
-// client:* 도구 호출에 PolicyBlocked = true를 마킹한다.
-// 관찰하지 않은 세션(재시작 이전 과거 대화·다른 기기), 비-client 도구, ID가 비어 있는 항목은 건드리지 않는다.
-func (d *Daemon) AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity) {
-	convID = strings.TrimSpace(convID)
-	if convID == "" || len(acts) == 0 {
+// AnnotateToolActivities는 PC에 도착하지 않은 client 도구 호출에 PolicyBlocked를 표시한다.
+// 서버는 막은 호출도 성공한 호출과 똑같이 보고하므로 "도착하지 않음"이 유일한 단서다.
+// 그래서 이 PC로 보낸 턴이고, 도착 기록이 온전하며, 그동안 PC가 실제로 호출을 받고 있었을 때만 판단한다.
+// 데몬을 켜기 전의 턴, 다른 기기의 턴, PC가 꺼져 있던 턴에서는 막히지 않은 호출도 도착 기록이 없다.
+func (d *Daemon) AnnotateToolActivities(turn localapi.ToolTurn, acts []proto.RemoteToolActivity) {
+	if len(acts) == 0 || !strings.EqualFold(strings.TrimSpace(turn.DeviceID), d.cfg.DeviceID) {
 		return
 	}
 	d.statusMu.RLock()
-	obs := d.observedSessions[convID]
-	if obs == nil {
-		d.statusMu.RUnlock()
+	defer d.statusMu.RUnlock()
+	obs := d.observedSessions[strings.TrimSpace(turn.ConversationID)]
+	if obs == nil || turn.StartedUnix <= obs.sinceUnix || !obs.reachedDuring(turn) {
 		return
 	}
 	for i := range acts {
-		if !acts[i].IsClientTool() || acts[i].ID == "" {
+		if !acts[i].CanCheckArrival() {
 			continue
 		}
-		if _, received := obs.callIDs[acts[i].ID]; !received {
+		if _, arrived := obs.callIDs[acts[i].ID]; !arrived {
 			acts[i].PolicyBlocked = true
 		}
 	}
-	d.statusMu.RUnlock()
 }
 
 func (d *Daemon) recordToolEvent(ev robin.ToolExecEvent) {
@@ -196,7 +219,7 @@ func (d *Daemon) recordToolEvent(ev robin.ToolExecEvent) {
 	d.statusMu.Lock()
 	switch ev.Phase {
 	case "session_connected", "started", "finished", "error", "turn_completed":
-		d.recordObservedSessionLocked(ev.SessionID, ev.CallID)
+		d.recordObservedSessionLocked(ev)
 	}
 	switch ev.Phase {
 	case "started":

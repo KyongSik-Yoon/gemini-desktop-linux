@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -89,16 +90,20 @@ type UIPreferences struct {
 	NotebookLinks      map[string][]string `json:"notebook_links,omitempty"`
 }
 
+const maxStoredSubagents = 512
+
 // WorkspaceStore는 노트북·예약 작업·라이브러리·UI 설정을 ~/.config/gemini-remote/ 하위에 영속 저장한다.
 type WorkspaceStore struct {
-	mu            sync.Mutex
-	dir           string
-	notebooks     []Notebook
-	schedules     []ScheduledTask
-	library       []LibraryEntry
-	askQuestions  []StoredAskQuestion
-	prefs         UIPreferences
-	runningScheds map[string]bool
+	mu              sync.Mutex
+	dir             string
+	notebooks       []Notebook
+	schedules       []ScheduledTask
+	library         []LibraryEntry
+	prefs           UIPreferences
+	subagentParents map[string]string
+	subagentOrder   []string
+	askQuestions    []StoredAskQuestion
+	runningScheds   map[string]bool
 }
 
 func newWorkspaceStore() *WorkspaceStore {
@@ -134,6 +139,15 @@ func (st *WorkspaceStore) load() {
 	readJSON("schedules.json", &st.schedules)
 	readJSON("library.json", &st.library)
 	readJSON(askQuestionsFile, &st.askQuestions)
+	readJSON("subagents.json", &st.subagentParents)
+	if st.subagentParents == nil {
+		st.subagentParents = map[string]string{}
+	}
+	st.subagentOrder = make([]string, 0, len(st.subagentParents))
+	for id := range st.subagentParents {
+		st.subagentOrder = append(st.subagentOrder, id)
+	}
+	sort.Strings(st.subagentOrder)
 
 	hasThinkingLevel := false
 	if data, err := os.ReadFile(filepath.Join(st.dir, "ui_prefs.json")); err == nil {
@@ -256,6 +270,65 @@ func (st *WorkspaceStore) PatchPreferences(patch map[string]any) (UIPreferences,
 		return st.clonePreferencesLocked(), err
 	}
 	return st.clonePreferencesLocked(), nil
+}
+
+func (st *WorkspaceStore) RecordSubagents(parentConvID string, subs []proto.SubagentActivity) {
+	parentConvID = strings.TrimSpace(parentConvID)
+	if len(subs) == 0 {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.subagentParents == nil {
+		st.subagentParents = map[string]string{}
+	}
+	changed := false
+	for _, s := range subs {
+		id := strings.TrimSpace(s.ConversationID)
+		if id == "" || id == parentConvID {
+			continue
+		}
+		_, existed := st.subagentParents[id]
+		if !existed || st.subagentParents[id] != parentConvID {
+			st.subagentParents[id] = parentConvID
+			if !existed {
+				st.subagentOrder = append(st.subagentOrder, id)
+			}
+			changed = true
+		}
+	}
+	for len(st.subagentParents) > maxStoredSubagents && len(st.subagentOrder) > 0 {
+		oldest := st.subagentOrder[0]
+		st.subagentOrder = st.subagentOrder[1:]
+		delete(st.subagentParents, oldest)
+		changed = true
+	}
+	if changed {
+		_ = st.saveFileLocked("subagents.json", st.subagentParents)
+	}
+}
+
+// ForgetSubagent는 이 대화를 다시 대화 목록에 보이게 한다.
+func (st *WorkspaceStore) ForgetSubagent(convID string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, ok := st.subagentParents[convID]; !ok {
+		return
+	}
+	delete(st.subagentParents, convID)
+	st.subagentOrder = slices.DeleteFunc(st.subagentOrder, func(id string) bool { return id == convID })
+	_ = st.saveFileLocked("subagents.json", st.subagentParents)
+}
+
+func (st *WorkspaceStore) IsSubagentConversation(convID string) bool {
+	convID = strings.TrimSpace(convID)
+	if convID == "" {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	_, ok := st.subagentParents[convID]
+	return ok
 }
 
 func (st *WorkspaceStore) SetUnreadOverride(convID string, unread bool) error {
