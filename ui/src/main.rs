@@ -438,6 +438,8 @@ fn merge_subagents(dst: &mut Vec<SubagentActivity>, incoming: &[SubagentActivity
 struct MessageExpandState {
     tools_expanded: Option<bool>,
     thoughts_expanded: Option<bool>,
+    /// 답을 받는 동안 잰 시간. 서버에는 없어서 다시 읽으면 사라진다.
+    worked_secs: Option<u64>,
     /// 펼친 도우미 카드의 대화 번호. 다시 읽으면 카드 순서가 바뀔 수 있어 자리로 기억하지 않는다.
     subagents: Vec<String>,
 }
@@ -447,6 +449,7 @@ impl MessageExpandState {
         Self {
             tools_expanded: m.tools_expanded,
             thoughts_expanded: m.thoughts_expanded,
+            worked_secs: m.worked_secs,
             subagents: m
                 .expanded_subagents
                 .iter()
@@ -457,12 +460,16 @@ impl MessageExpandState {
     }
 
     fn has_override(&self) -> bool {
-        self.tools_expanded.is_some() || self.thoughts_expanded.is_some() || !self.subagents.is_empty()
+        self.tools_expanded.is_some()
+            || self.thoughts_expanded.is_some()
+            || self.worked_secs.is_some()
+            || !self.subagents.is_empty()
     }
 
     fn apply_to(&self, m: &mut ChatMessage) {
         m.tools_expanded = self.tools_expanded;
         m.thoughts_expanded = self.thoughts_expanded;
+        m.worked_secs = self.worked_secs;
         m.expanded_subagents = (0..m.subagents.len())
             .filter(|&i| self.subagents.contains(&m.subagents[i].conversation_id))
             .collect();
@@ -483,6 +490,7 @@ impl ExpandedStateSnapshot {
             m.role == Role::Model
                 && (m.tools_expanded.is_some()
                     || m.thoughts_expanded.is_some()
+                    || m.worked_secs.is_some()
                     || !m.expanded_subagents.is_empty())
         });
         if !has_any_override {
@@ -5421,7 +5429,6 @@ impl App {
                 }
                 self.dispatch_prompt(query, Vec::new())
             }
-
             Message::DismissError => {
                 self.error_banner = None;
                 Task::none()
@@ -8467,6 +8474,18 @@ mod url_safety_tests {
 
         assert_eq!(app.messages[1].thoughts_expanded, None);
         assert!(!app.messages[1].thoughts_expanded.unwrap_or(false));
+
+        // 작업 시간은 이 앱만 안다. 끝난 답을 다시 읽어도 "N초 동안 작업함"이 남아야 한다.
+        app.messages[1].worked_secs = Some(56);
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_thoughts".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![make_turn("r_1", "rc_1"), make_turn("r_2", "rc_2")],
+            }),
+        ));
+        assert_eq!(app.messages[1].worked_secs, Some(56));
+        assert_eq!(app.messages[3].worked_secs, None);
 
         let _ = app.update(Message::ToggleMessageThoughts(1));
         assert_eq!(app.messages[1].thoughts_expanded, Some(true));
