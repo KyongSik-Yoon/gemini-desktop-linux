@@ -754,8 +754,43 @@ fn ask_question_스냅샷() {
             submitted: false,
             active_question: 1,
         };
+        let answered_prompt = q_msg.ask_question.clone();
+        let mut answered_state = q_msg.ask_question_state.clone();
+        answered_state.submitted = true;
         app.messages.push(q_msg);
         shoot(&app, &format!("ask-question-{tag}"));
+
+        let mut answered_app = sample_app(mode);
+        answered_app.locale = Locale::En;
+        answered_app.active_conv_id = Some("c-ask-answered".into());
+        answered_app.active_title = "Branch and PR flow".into();
+        answered_app.messages.push(ChatMessage::user(
+            "Merge the latest changes to main".into(),
+            Vec::new(),
+        ));
+        let mut answered_msg = ChatMessage::model(
+            String::new(),
+            String::new(),
+            "Gemini 3 Pro".into(),
+        );
+        answered_msg.ask_question = answered_prompt;
+        answered_msg.ask_question_state = answered_state;
+        let submitted_reply = crate::format_ask_question_submission(
+            answered_msg.ask_question.as_ref().unwrap(),
+            &answered_msg.ask_question_state,
+        )
+        .unwrap();
+        answered_app.messages.push(answered_msg);
+        answered_app.messages.push(ChatMessage::user(
+            submitted_reply,
+            Vec::new(),
+        ));
+        answered_app.messages.push(ChatMessage::model(
+            "Starting staging deployment with database migrations.".into(),
+            String::new(),
+            "Gemini 3 Pro".into(),
+        ));
+        shoot(&answered_app, &format!("ask-question-answered-{tag}"));
 
         let mut app = sample_app(mode);
         app.active_conv_id = Some("c-await".into());

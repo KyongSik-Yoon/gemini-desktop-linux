@@ -708,6 +708,9 @@ impl App {
         let mut last_header_ts: i64 = 0;
 
         for (idx, msg) in self.messages.iter().enumerate() {
+            if crate::is_redundant_ask_question_reply(&self.messages, idx) {
+                continue;
+            }
             let ts = msg.timestamp_unix;
             if ts > 0 {
                 let show_header = last_header_ts == 0

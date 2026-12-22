@@ -278,6 +278,159 @@ pub(crate) fn format_ask_question_submission(prompt: &AskQuestionPrompt, state: 
     (!result.is_empty()).then_some(result)
 }
 
+fn match_ask_question_option(question: &ipc::AskQuestionItem, token: &str) -> Option<usize> {
+    question.options.iter().position(|opt| {
+        let effective = if opt.value.is_empty() {
+            opt.label.as_str()
+        } else {
+            opt.value.as_str()
+        };
+        effective == token || opt.label == token
+    })
+}
+
+fn parse_ask_question_answer(
+    question: &ipc::AskQuestionItem,
+    raw: &str,
+    allow_unmatched_custom: bool,
+) -> Option<AskQuestionAnswerState> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(opt_idx) = match_ask_question_option(question, trimmed) {
+        return Some(AskQuestionAnswerState {
+            selected_options: vec![opt_idx],
+            custom_text: String::new(),
+        });
+    }
+    if !question.multi_select {
+        return allow_unmatched_custom.then(|| AskQuestionAnswerState {
+            selected_options: Vec::new(),
+            custom_text: trimmed.to_string(),
+        });
+    }
+    let mut selected_options = Vec::new();
+    let mut all_matched = true;
+    for part in trimmed.split(", ") {
+        let piece = part.trim();
+        if piece.is_empty() {
+            all_matched = false;
+            break;
+        }
+        if let Some(opt_idx) = match_ask_question_option(question, piece) {
+            if !selected_options.contains(&opt_idx) {
+                selected_options.push(opt_idx);
+            }
+        } else {
+            all_matched = false;
+            break;
+        }
+    }
+    if all_matched && !selected_options.is_empty() {
+        selected_options.sort_unstable();
+        return Some(AskQuestionAnswerState {
+            selected_options,
+            custom_text: String::new(),
+        });
+    }
+    allow_unmatched_custom.then(|| AskQuestionAnswerState {
+        selected_options: Vec::new(),
+        custom_text: trimmed.to_string(),
+    })
+}
+
+pub(crate) fn hydrate_ask_question_state_from_reply(
+    prompt: &AskQuestionPrompt,
+    reply_text: &str,
+) -> Option<AskQuestionUiState> {
+    let trimmed = reply_text.trim();
+    if prompt.questions.is_empty() || trimmed.is_empty() {
+        return None;
+    }
+    if prompt.questions.len() == 1 {
+        let answer = parse_ask_question_answer(&prompt.questions[0], trimmed, false)?;
+        let state = AskQuestionUiState {
+            answers: vec![answer],
+            submitted: true,
+            active_question: 0,
+        };
+        return (format_ask_question_submission(prompt, &state).as_deref() == Some(trimmed))
+            .then_some(state);
+    }
+    let mut answers = vec![AskQuestionAnswerState::default(); prompt.questions.len()];
+    let mut last_num = 0usize;
+    let mut matched_any = false;
+    for line in trimmed.lines() {
+        let (num_str, rest) = line.split_once(". ")?;
+        let num: usize = num_str.parse().ok()?;
+        if num == 0 || num > prompt.questions.len() || num <= last_num {
+            return None;
+        }
+        let q_idx = num - 1;
+        answers[q_idx] = parse_ask_question_answer(&prompt.questions[q_idx], rest, true)?;
+        last_num = num;
+        matched_any = true;
+    }
+    if !matched_any {
+        return None;
+    }
+    let state = AskQuestionUiState {
+        answers,
+        submitted: true,
+        active_question: 0,
+    };
+    (format_ask_question_submission(prompt, &state).as_deref() == Some(trimmed)).then_some(state)
+}
+
+fn hydrate_ask_question_states_from_replies(messages: &mut [ChatMessage]) {
+    for idx in 0..messages.len().saturating_sub(1) {
+        if messages[idx].role != Role::Model || messages[idx].ask_question_state.submitted {
+            continue;
+        }
+        let next = &messages[idx + 1];
+        if next.role != Role::User
+            || !next.attachments.is_empty()
+            || !next.attachment_items.is_empty()
+        {
+            continue;
+        }
+        let reply_text = next.raw_text.clone();
+        if let Some(prompt) = &messages[idx].ask_question
+            && let Some(hydrated) = hydrate_ask_question_state_from_reply(prompt, &reply_text)
+        {
+            messages[idx].ask_question_state = hydrated;
+        }
+    }
+}
+
+pub(crate) fn is_redundant_ask_question_reply(messages: &[ChatMessage], idx: usize) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let Some(user_msg) = messages.get(idx) else {
+        return false;
+    };
+    if user_msg.role != Role::User
+        || !user_msg.attachments.is_empty()
+        || !user_msg.attachment_items.is_empty()
+    {
+        return false;
+    }
+    let prev = &messages[idx - 1];
+    if prev.role != Role::Model || !prev.ask_question_state.submitted {
+        return false;
+    }
+    let Some(prompt) = &prev.ask_question else {
+        return false;
+    };
+    if prompt.questions.is_empty() {
+        return false;
+    }
+    format_ask_question_submission(prompt, &prev.ask_question_state).as_deref()
+        == Some(user_msg.raw_text.trim())
+}
+
 impl ChatMessage {
     fn user(text: String, attachments: Vec<String>) -> Self {
         Self {
@@ -3723,6 +3876,7 @@ impl App {
                         self.messages.push(m);
                     }
                 }
+                hydrate_ask_question_states_from_replies(&mut self.messages);
                 if let Some(last) = turns.last() {
                     self.parent_request_id = last.request_id.clone();
                     self.parent_response_id = last.response_id.clone();
@@ -9249,6 +9403,137 @@ mod url_safety_tests {
         assert!(state.answers[0].custom_text.is_empty());
         assert_eq!(state.active_question, 0);
         assert!(!state.submitted);
+    }
+
+    #[test]
+    fn ask_question_제출된_답변_버블은_중복표시에서_숨긴다() {
+        use crate::{
+            AskQuestionAnswerState, AskQuestionPrompt, AskQuestionUiState,
+            format_ask_question_submission, is_redundant_ask_question_reply,
+        };
+        let prompt = AskQuestionPrompt {
+            call_id: Some("call_dup".into()),
+            title: Some("Clarifying branch flow".into()),
+            questions: vec![
+                ask_question_item(
+                    "How should we branch and merge?",
+                    false,
+                    false,
+                    &[
+                        "Branch off origin/test, PR and merge to test first (matching #76-#118), then promote test to main",
+                        "Merge directly to main",
+                    ],
+                ),
+                ask_question_item(
+                    "Should I clean up merged branches?",
+                    false,
+                    false,
+                    &[
+                        "Delete merged feature/fix branches (keep main, test, backup, and t3 worktrees)",
+                        "Keep all branches",
+                    ],
+                ),
+            ],
+        };
+        let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
+        model_msg.ask_question = Some(prompt.clone());
+        model_msg.ask_question_state = AskQuestionUiState {
+            answers: vec![
+                AskQuestionAnswerState {
+                    selected_options: vec![0],
+                    custom_text: String::new(),
+                },
+                AskQuestionAnswerState {
+                    selected_options: vec![0],
+                    custom_text: String::new(),
+                },
+            ],
+            submitted: true,
+            active_question: 1,
+        };
+        let reply = format_ask_question_submission(&prompt, &model_msg.ask_question_state).unwrap();
+        let messages = vec![
+            ChatMessage::user("Merge latest changes".into(), Vec::new()),
+            model_msg,
+            ChatMessage::user(reply, Vec::new()),
+        ];
+        assert!(!is_redundant_ask_question_reply(&messages, 0));
+        assert!(!is_redundant_ask_question_reply(&messages, 1));
+        assert!(is_redundant_ask_question_reply(&messages, 2));
+    }
+
+    #[test]
+    fn ask_question_재로드시_후속_사용자답변을_카드에_복원하고_중복버블을_숨긴다() {
+        use crate::{
+            AskQuestionPrompt, hydrate_ask_question_states_from_replies,
+            is_redundant_ask_question_reply,
+        };
+        let prompt = AskQuestionPrompt {
+            call_id: Some("call_reload".into()),
+            title: Some("Clarifying branch flow".into()),
+            questions: vec![
+                ask_question_item(
+                    "How should we branch and merge?",
+                    false,
+                    false,
+                    &["Branch off origin/test, PR and merge to test first", "Direct to main"],
+                ),
+                ask_question_item(
+                    "Should I clean up merged branches?",
+                    false,
+                    true,
+                    &["Delete merged branches (keep main, test)", "Keep all"],
+                ),
+            ],
+        };
+        let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
+        model_msg.ask_question = Some(prompt);
+        let reply = "1. Branch off origin/test, PR and merge to test first\n2. Delete merged branches (keep main, test)".to_string();
+        let mut messages = vec![model_msg, ChatMessage::user(reply, Vec::new())];
+
+        hydrate_ask_question_states_from_replies(&mut messages);
+
+        assert!(messages[0].ask_question_state.submitted);
+        assert_eq!(messages[0].ask_question_state.answers[0].selected_options, vec![0]);
+        assert_eq!(messages[0].ask_question_state.answers[1].selected_options, vec![0]);
+        assert!(is_redundant_ask_question_reply(&messages, 1));
+    }
+
+    #[test]
+    fn ask_question_자유입력이나_첨부파일이_있는_사용자메시지는_숨기지_않는다() {
+        use crate::{
+            AskQuestionPrompt, hydrate_ask_question_states_from_replies,
+            is_redundant_ask_question_reply,
+        };
+        let prompt = AskQuestionPrompt {
+            call_id: Some("call_freeform".into()),
+            title: None,
+            questions: vec![ask_question_item("Continue?", false, false, &["Yes", "No"])],
+        };
+        let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
+        model_msg.ask_question = Some(prompt);
+        let mut freeform = vec![
+            model_msg,
+            ChatMessage::user("Actually skip that and check tests instead".into(), Vec::new()),
+        ];
+        hydrate_ask_question_states_from_replies(&mut freeform);
+        assert!(!freeform[0].ask_question_state.submitted);
+        assert!(!is_redundant_ask_question_reply(&freeform, 1));
+
+        let prompt_single = AskQuestionPrompt {
+            call_id: Some("call_att".into()),
+            title: None,
+            questions: vec![ask_question_item("Continue?", false, false, &["Yes", "No"])],
+        };
+        let mut model_with_att = ChatMessage::model(String::new(), String::new(), String::new());
+        model_with_att.ask_question = Some(prompt_single);
+        let mut with_att = vec![
+            model_with_att,
+            ChatMessage::user("Yes".into(), vec!["screenshot.png".into()]),
+        ];
+        hydrate_ask_question_states_from_replies(&mut with_att);
+        assert!(!with_att[0].ask_question_state.submitted);
+        assert!(!is_redundant_ask_question_reply(&with_att, 1));
     }
 
     #[test]
