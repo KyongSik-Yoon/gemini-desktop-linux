@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -701,5 +703,17 @@ func TestStreamKeepsOnlyCardsOfTheLatestText(t *testing.T) {
 	_, final = streamChunks(t, answerEvent("Done\n\n"+url+"42", "", 2), taskEvent("", 1))
 	if len(final.ActionCards) != 1 || final.ActionCards[0].ID != "42" {
 		t.Fatalf("a later event without text dropped the card: %+v", final.ActionCards)
+	}
+}
+
+func TestStreamTellsWhenGeminiStopsWaiting(t *testing.T) {
+	chunks, final := streamChunks(t, taskEvent("Asking", 2), answerEvent("Which one?", "", 1), taskEvent("Working again", 4))
+	var states []string
+	for _, ch := range chunks {
+		b, _ := json.Marshal(ch)
+		states = append(states, fmt.Sprint(strings.Contains(string(b), `"has_task_state":true`), ch.AwaitingInput))
+	}
+	if got := strings.Join(states, ","); got != "true true,false false,true false" || final.AwaitingInput {
+		t.Fatalf("has state / awaiting per event: %s, at the end: %v", got, final.AwaitingInput)
 	}
 }

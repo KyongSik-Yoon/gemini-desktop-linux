@@ -5834,17 +5834,11 @@ impl App {
             if ch.elicitations.is_some() {
                 last.elicitations = ch.elicitations.clone();
             }
-            if !ch.action_cards.is_empty() {
-                for card in &ch.action_cards {
-                    if !last.action_cards.iter().any(|c| c.id == card.id) {
-                        last.action_cards.push(card.clone());
-                    }
-                }
+            if is_done || !ch.action_cards.is_empty() {
+                last.action_cards = ch.action_cards.clone();
             }
-            if is_done {
+            if is_done || ch.has_task_state {
                 last.awaiting_input = ch.awaiting_input;
-            } else if ch.awaiting_input {
-                last.awaiting_input = true;
             }
             for act in &ch.tool_activities {
                 let exists = last.tool_activities.iter_mut().find(|existing| {
@@ -6633,6 +6627,7 @@ mod url_safety_tests {
             elicitations: None,
             action_cards: Vec::new(),
             awaiting_input: false,
+            has_task_state: false,
             target_device_name: String::new(),
             title: String::new(),
             model: String::new(),
@@ -7761,14 +7756,23 @@ mod url_safety_tests {
         assert_eq!(model_msg.action_cards.len(), 1);
 
         let mut ch = dummy_chunk("", "");
+        ch.has_task_state = true;
         ch.awaiting_input = true;
         ch.action_cards.push(crate::ipc::ActionCard {
             id: "card_2".into(),
             url: "https://googleusercontent.com/action_card_content/card_2".into(),
         });
         app.apply_chunk(&ch, false);
-        assert_eq!(app.messages[1].action_cards.len(), 2);
+        assert_eq!(app.messages[1].action_cards[0].id, "card_2");
         assert!(app.messages[1].awaiting_input);
+
+        // 상태를 싣지 않은 조각은 그대로 두고, 다시 일한다는 조각은 바로 반영한다.
+        app.apply_chunk(&dummy_chunk("Which one?", ""), false);
+        assert!(app.messages[1].awaiting_input);
+        let mut resumed = dummy_chunk("", "");
+        resumed.has_task_state = true;
+        app.apply_chunk(&resumed, false);
+        assert!(!app.messages[1].awaiting_input);
 
         let done_ch = dummy_chunk("", "completed");
         app.apply_chunk(&done_ch, true);

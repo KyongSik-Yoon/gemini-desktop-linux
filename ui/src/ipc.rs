@@ -1018,6 +1018,9 @@ pub struct ChatStreamChunk {
     pub action_cards: Vec<ActionCard>,
     #[serde(default)]
     pub awaiting_input: bool,
+    /// 거짓이면 이 조각은 기다리는지를 말하지 않는다(`awaiting_input`을 믿지 않는다).
+    #[serde(default)]
+    pub has_task_state: bool,
     #[serde(default)]
     pub target_device_name: String,
     #[serde(default)]

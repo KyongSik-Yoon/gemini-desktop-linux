@@ -1465,7 +1465,7 @@ type ChatStreamChunk struct {
 	Elicitations      *ElicitationsGroup   `json:"elicitations,omitempty"`
 	ActionCards       []ActionCard         `json:"action_cards,omitempty"`
 	AwaitingInput     bool                 `json:"awaiting_input,omitempty"`
-	HasRemyState      bool                 `json:"-"`
+	HasRemyState      bool                 `json:"has_task_state,omitempty"` // 거짓이면 AwaitingInput은 아직 모른다는 뜻이다
 	TargetDeviceName  string               `json:"target_device_name,omitempty"`
 	Title             string                  `json:"title,omitempty"`
 	ModelAttribution  string                  `json:"model,omitempty"`

@@ -683,8 +683,6 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				}
 				if ch.HasRemyState {
 					final.AwaitingInput = ch.AwaitingInput
-				} else if ch.AwaitingInput {
-					final.AwaitingInput = true
 				}
 				if ch.FollowUp != nil {
 					final.FollowUp = ch.FollowUp
