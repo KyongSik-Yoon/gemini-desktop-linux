@@ -2363,9 +2363,7 @@ impl App {
                 }
 
                 let active_awaiting_input = msg.awaiting_input && is_last;
-                let has_action_card = active_awaiting_input
-                    || !msg.action_cards.is_empty()
-                    || msg.markdown.has_action_card_ref();
+                let has_action_card = active_awaiting_input || !msg.action_cards.is_empty();
 
                 let has_body = !msg.raw_text.is_empty()
                     || !msg.generated_images.is_empty()
