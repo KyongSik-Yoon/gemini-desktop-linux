@@ -87,7 +87,8 @@ func TestRunLocalAgentTaskRecoversAfterPartialChunkWithZeroFinalState(t *testing
 	d := newTestLocalAgentDaemon(t, nil)
 	d.streamQueryFn = func(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
 		_ = onChunk(proto.ChatStreamChunk{ConversationID: "c_sub_partial", Text: "I am starting.", CompletenessState: proto.CompletenessPartial})
-		return &proto.ChatStreamChunk{ConversationID: "c_sub_partial", Text: "I am starting."}, nil
+		_ = onChunk(proto.ChatStreamChunk{ConversationID: "c_sub_partial", Text: "I am starting. Still working."})
+		return &proto.ChatStreamChunk{ConversationID: "c_sub_partial", Text: "I am starting. Still working."}, nil
 	}
 	var polls atomic.Int32
 	d.listTurnsFn = func(ctx context.Context, conversationID string, pageSize int32, pageToken string) (*proto.ListConversationTurnsResult, error) {

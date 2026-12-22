@@ -733,6 +733,8 @@ func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequ
 		attachChild(chunk.ConversationID)
 		if chunk.Text != "" {
 			lastText = chunk.Text
+		}
+		if chunk.CompletenessState != 0 {
 			lastState = chunk.CompletenessState
 		}
 		if chunk.StatusText != "" {

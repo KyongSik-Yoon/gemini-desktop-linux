@@ -342,7 +342,7 @@ func IsPermanentError(err error) bool {
 		}
 	}
 	lower := strings.ToLower(err.Error())
-	for _, marker := range []string{"not found", "status=5", "http 404", "permission denied", "status=7", "http 403", "unauthenticated", "status=16", "http 401", "invalid argument", "status=3", "http 400"} {
+	for _, marker := range []string{"not found", "status=5", "http 404", "permission denied", "status=7", "http 403", "unauthenticated", "status=16", "http 401", "invalid argument", "status=3", "http 400", "failed precondition", "status=9", "unimplemented", "status=12"} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
