@@ -959,13 +959,15 @@ func (c *Client) ExecuteRemoteToolsSessionWithHooks(ctx context.Context, session
 	everHadHealthy := false
 	everHadToolCalls := false
 	currentToken := routingToken
+	var carried []proto.RemoteFunctionCall // 닫는 중인 스트림에 도착해 다음 스트림에서 처리할 호출
 
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		res := c.runSingleRemoteToolStream(ctx, sessionRoutingKey, currentToken, hooks)
+		res := c.runSingleRemoteToolStream(ctx, sessionRoutingKey, currentToken, hooks, carried...)
+		carried = res.unanswered
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -1083,22 +1085,13 @@ type streamResult struct {
 	fromHintRefresh    bool
 	duration           time.Duration
 	err                error
+	unanswered         []proto.RemoteFunctionCall // 받았지만 실행하지 않은 호출
 }
 
-// drainResponseUntilEOF는 클라이언트 half-close 이후 서버가 응답 스트림을 정상 EOF로 닫아줄 때까지
-// 최대 timeout 동안 대기한다. 서버가 정상 종료하면 true, 시간 초과로 강제 종료되면 false를 반환한다.
-func drainResponseUntilEOF(body io.ReadCloser, timeout time.Duration, forceClose func()) bool {
-	t := time.AfterFunc(timeout, forceClose)
-	defer t.Stop()
-	if _, err := io.Copy(io.Discard, io.LimitReader(body, 64*1024)); err != nil {
-		return false
-	}
-	var b [1]byte
-	_, err := body.Read(b[:])
-	return err == io.EOF
-}
-
-func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKey, routingToken string, hooks SessionHooks) streamResult {
+// runSingleRemoteToolStream은 스트림 하나를 열어 끝날 때까지 도구 호출을 처리한다.
+// carried는 앞 스트림이 닫히는 동안 도착한 호출이다. 서버는 같은 호출을 다시 보내지 않고 답이 없으면 빈 답으로
+// 턴을 끝내므로, 연결되자마자 이 스트림에서 실행하고 답한다.
+func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKey, routingToken string, hooks SessionHooks, carried ...proto.RemoteFunctionCall) streamResult {
 	streamStartedAt := time.Now()
 	hadHealthyActivity := false
 	makeRes := func(outcome streamOutcome, hadToolCalls bool, grpcStatus string, gracefulEOF, fromHintRefresh bool, err error) streamResult {
@@ -1111,6 +1104,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			fromHintRefresh:    fromHintRefresh,
 			duration:           time.Since(streamStartedAt),
 			err:                err,
+			unanswered:         carried,
 		}
 	}
 
@@ -1317,7 +1311,11 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			if err != nil {
 				return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", false, byHint, nil)
 			}
-			// 이미 클라이언트 half-close를 보냈으므로 서버 EOF까지 잔여 프레임을 흘려보낸다.
+			// 이미 half-close를 보내 이 스트림으로는 답할 수 없다. 서버 EOF까지 읽으면서 호출은 다음 스트림으로 넘긴다.
+			if ev, err := proto.DecodeExecuteRemoteToolsResponse(frameBytes); err == nil && len(ev.FunctionCalls) > 0 {
+				fmt.Printf("[robin] 스트림을 닫는 중에 도구 호출 %d건 수신 -> 다음 스트림에서 처리 (routing_key=%s)\n", len(ev.FunctionCalls), sessionRoutingKey)
+				carried = append(carried, ev.FunctionCalls...)
+			}
 			continue
 		}
 		if err == io.EOF {
@@ -1361,6 +1359,8 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				return makeRes(streamNoActiveSession, hadToolCalls, "0", true, false, nil)
 			}
 			hadHealthyActivity = true
+			ev.FunctionCalls = append(carried, ev.FunctionCalls...)
+			carried = nil
 			if hooks.OnToolEvent != nil {
 				sid := ev.SessionID
 				if sid == "" {
@@ -1378,10 +1378,9 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		if len(ev.FunctionCalls) > 0 {
 			stateMu.Lock()
 			if closingForRenew {
-				byHint = closedByHintRefresh
 				stateMu.Unlock()
-				gracefulEOF := drainResponseUntilEOF(resp.Body, c.streamGracefulCloseTimeout(), closeRespBody)
-				return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", gracefulEOF, byHint, nil)
+				carried = append(carried, ev.FunctionCalls...)
+				continue
 			}
 			inToolExecution = true
 			turnActive = true
@@ -1525,6 +1524,9 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				graceTimer = nil
 			}
 			closingForRenew = true
+			if drainTimer == nil {
+				drainTimer = time.AfterFunc(c.streamGracefulCloseTimeout(), closeRespBody)
+			}
 			stateMu.Unlock()
 			rolloverTimer.Stop()
 
@@ -1542,8 +1544,6 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				})
 			}
 			closeReqWrite()
-			gracefulEOF := drainResponseUntilEOF(resp.Body, c.streamGracefulCloseTimeout(), closeRespBody)
-			return makeRes(streamRenewAcrossTurns, hadToolCalls, "0", gracefulEOF, false, nil)
 		}
 	}
 }
