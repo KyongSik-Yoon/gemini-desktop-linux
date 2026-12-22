@@ -27,6 +27,7 @@ type Server struct {
 	sockPath   string
 	httpSrv    *http.Server
 	store      *WorkspaceStore
+	cards      *subagentCards
 	remoteCtrl RemoteController
 
 	avatarMu    sync.Mutex
@@ -64,6 +65,7 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 		store:    newWorkspaceStore(),
 		imgCache: newImageCache(64<<20, 128, 10*time.Minute),
 	}
+	s.cards = newSubagentCards(s.store, s.latestTurn)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/profile", s.handleGetProfile)
@@ -194,6 +196,27 @@ func (s *Server) requireRobinClient(w http.ResponseWriter) bool {
 		return false
 	}
 	return true
+}
+
+func (s *Server) RecordSubagent(parentConvID, childConvID, title string) {
+	if s == nil || s.store == nil {
+		return
+	}
+	childConvID = strings.TrimSpace(childConvID)
+	if childConvID == "" {
+		return
+	}
+	s.store.RecordSubagents(parentConvID, []proto.SubagentActivity{{
+		ConversationID: childConvID,
+		Title:          title,
+	}})
+}
+
+func (s *Server) IsSubagentConversation(convID string) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	return s.store.IsSubagentConversation(convID)
 }
 
 func sanitizeImageContentType(ct string) string {
@@ -349,6 +372,15 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	}
 	// 첫 대화 목록 로드 시 백그라운드로 미디어 캐시를 예열해 대화 클릭 시 동기 블로킹을 줄인다.
 	s.warmMediaCacheAsync()
+	if r.URL.Query().Get("include_subagents") != "1" {
+		filtered := res.Conversations[:0]
+		for _, c := range res.Conversations {
+			if !s.store.IsSubagentConversation(c.ConversationID) {
+				filtered = append(filtered, c)
+			}
+		}
+		res.Conversations = filtered
+	}
 	prefs := s.store.GetPreferences()
 	if len(prefs.UnreadOverrides) > 0 {
 		for i := range res.Conversations {
@@ -871,6 +903,7 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
+	s.attachSubagents(convID, res.Turns)
 	s.annotateSavedTurns(convID, res.Turns)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -1119,6 +1152,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
+	go s.deleteLocalSubagents(r.Context(), convID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1141,20 +1175,26 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	}
 	// 서버는 임시 대화의 중단 요청에 성공이라고 답하고도 하던 일을 계속한다. 그래서 이 PC의 도구부터 끊고,
 	// 서버가 정말 멈추는 보통 대화만 다시 받는다. 그래야 휴대폰에서 이어 쓴 질문이 막히지 않는다.
+	// 부모와 도우미는 함께 멈춘다. 한쪽이 실패해도 다른 쪽은 멈춰야 한다.
+	var wg sync.WaitGroup
+	var helperErr error
 	if s.remoteCtrl != nil {
 		s.remoteCtrl.StopConversation(req.ConversationID)
+		wg.Go(func() { helperErr = s.remoteCtrl.StopLocalAgents(r.Context(), req.ConversationID) })
 	}
-	if err := s.robinCli.AbortGeneration(r.Context(), req.ConversationID, req.RequestID); err != nil {
+	err := s.robinCli.AbortGeneration(r.Context(), req.ConversationID, req.RequestID)
+	wg.Wait()
+	if s.remoteCtrl != nil && err == nil && !req.Temporary {
+		s.remoteCtrl.ResumeConversation(req.ConversationID)
+	}
+	if err := errors.Join(err, helperErr); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
-	}
-	if s.remoteCtrl != nil && !req.Temporary {
-		s.remoteCtrl.ResumeConversation(req.ConversationID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// startSSE는 이벤트 스트림을 열고 이벤트 하나를 보내는 함수를 돌려준다.
+// startSSE는 이벤트 스트림을 열고 이벤트 하나를 보내는 함수를 돌려준다. 그 함수는 여러 고루틴에서 불러도 된다.
 func startSSE(w http.ResponseWriter) (func(event string, payload any) error, bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -1166,11 +1206,14 @@ func startSSE(w http.ResponseWriter) (func(event string, payload any) error, boo
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	var mu sync.Mutex
 	return func(event string, payload any) error {
 		b, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
 			return err
 		}
@@ -1237,6 +1280,11 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	cards := s.cards.openStream(r.Context(), params.Temporary, func(parent string, subs []proto.SubagentActivity) error {
+		return writeSSE("chunk", proto.ChatStreamChunk{Type: "subagents", ConversationID: parent, Subagents: subs})
+	})
+	defer cards.close()
+	cards.note(params.ConversationID, "")
 	startedUnix := time.Now().Unix()
 	var lastState int32
 	var prevSentText, prevSentThoughts string
@@ -1248,6 +1296,14 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			proactiveStarted = true
 			s.remoteCtrl.EnsureProactiveSession(chunk.ConversationID)
 		}
+		if len(chunk.Subagents) > 0 {
+			parentID := strings.TrimSpace(chunk.ConversationID)
+			if parentID == "" {
+				parentID = strings.TrimSpace(params.ConversationID)
+			}
+			s.store.RecordSubagents(parentID, chunk.Subagents)
+		}
+		cards.note(chunk.ConversationID, chunk.RequestID)
 		wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
 		return writeSSE("chunk", wire)
 	})
@@ -1311,6 +1367,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 		s.store.AddLibraryEntries(entries)
 	}
+	if len(final.Subagents) > 0 {
+		parentID := strings.TrimSpace(final.ConversationID)
+		if parentID == "" {
+			parentID = strings.TrimSpace(params.ConversationID)
+		}
+		s.store.RecordSubagents(parentID, final.Subagents)
+	}
 	// 연결이 먼저 닫혀 답이 아직 끝나지 않았으면 판단하지 않는다. 다시 열 때 저장된 턴으로 판단한다.
 	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 && lastState != proto.CompletenessPartial {
 		targetConvID := strings.TrimSpace(final.ConversationID)
@@ -1323,6 +1386,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			StartedUnix:    startedUnix,
 		}, final.ToolActivities)
 	}
+	cards.note(final.ConversationID, final.RequestID)
+	final.Subagents = append(final.Subagents, cards.close()...)
 	if werr := writeSSE("done", final); werr != nil {
 		fmt.Printf("[localapi] chat/stream done SSE 전송 실패 (conv=%s, err=%v)\n", final.ConversationID, werr)
 	}
@@ -1357,6 +1422,7 @@ func (s *Server) recoverChatTurnAfterEOF(
 			len(turn.Artifacts) > 0 ||
 			len(turn.GeneratedImages) > 0 ||
 			len(turn.ToolActivities) > 0 ||
+			len(turn.Subagents) > 0 ||
 			turn.FollowUp != nil ||
 			turn.Elicitations != nil
 		if !hasPayload {
@@ -1446,6 +1512,9 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	}
 	if len(turn.ToolActivities) > 0 {
 		out.ToolActivities = turn.ToolActivities
+	}
+	if len(turn.Subagents) > 0 {
+		out.Subagents = proto.MergeSubagentActivities(out.Subagents, turn.Subagents)
 	}
 	if len(turn.Artifacts) > 0 {
 		out.Artifacts = turn.Artifacts

@@ -629,7 +629,7 @@ type BridgeServer struct {
 	daemonHTTP           *http.Client
 	subscribeHints       func(ctx context.Context, convID string) (<-chan struct{}, func())
 	checkLocalDaemon     func(ctx context.Context) bool
-	ensureLocalSession   func(ctx context.Context, routingKey string) bool
+	ensureLocalSession   func(ctx context.Context, routingKey string, temporary bool) bool
 	getwd                func() (string, error)
 
 	liveStatusMu       sync.Mutex
@@ -1752,7 +1752,7 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 			if queryParams.TargetIsLocalSession && !proactiveRequested {
 				if cid := strings.TrimSpace(ch.ConversationID); cid != "" {
 					proactiveRequested = true
-					go s.ensureDaemonSession(jobCtx, cid)
+					go s.ensureDaemonSession(jobCtx, cid, queryParams.Temporary)
 				}
 			}
 			now := time.Now()
@@ -1949,19 +1949,21 @@ func (s *BridgeServer) checkDaemonLocalReady(ctx context.Context) bool {
 	return st.RemoteEnabled
 }
 
-func (s *BridgeServer) ensureDaemonSession(ctx context.Context, routingKey string) bool {
+// ensureDaemonSession은 데몬에게 이 대화의 도구 스트림을 열게 한다. 임시 대화이면 그것도 알려서,
+// 데몬이 그 내용을 계정에 저장되는 도우미 대화로 넘기지 않게 한다.
+func (s *BridgeServer) ensureDaemonSession(ctx context.Context, routingKey string, temporary bool) bool {
 	rk := strings.TrimSpace(routingKey)
 	if rk == "" {
 		return false
 	}
 	if s.ensureLocalSession != nil {
-		return s.ensureLocalSession(ctx, rk)
+		return s.ensureLocalSession(ctx, rk, temporary)
 	}
 	sock := strings.TrimSpace(s.daemonSocketPath)
 	if sock == "" {
 		return false
 	}
-	body, err := json.Marshal(map[string]string{"routing_key": rk})
+	body, err := json.Marshal(map[string]any{"routing_key": rk, "temporary": temporary})
 	if err != nil {
 		return false
 	}
@@ -2638,7 +2640,7 @@ func (s *BridgeServer) handleRun(ctx context.Context, rawArgs json.RawMessage, p
 		go func() {
 			defer preWG.Done()
 			if queryParams.ConversationID != "" {
-				localSessionReady = s.ensureDaemonSession(ctx, queryParams.ConversationID)
+				localSessionReady = s.ensureDaemonSession(ctx, queryParams.ConversationID, queryParams.Temporary)
 			} else {
 				localSessionReady = s.checkDaemonLocalReady(ctx)
 			}

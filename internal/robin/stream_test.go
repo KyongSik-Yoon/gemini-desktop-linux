@@ -399,6 +399,30 @@ func TestCanParallelizeToolBatch(t *testing.T) {
 	}) {
 		t.Fatal("셸 명령이 포함된 배치는 순차 실행해야 함")
 	}
+	if !canParallelizeToolBatch([]proto.RemoteFunctionCall{
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "local_agent", "ToolName": "delegate_task"},
+		},
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "local_agent", "ToolName": "delegate_task"},
+		},
+	}) {
+		t.Fatal("local_agent delegate_task batches should run in parallel")
+	}
+	if canParallelizeToolBatch([]proto.RemoteFunctionCall{
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "local_agent", "ToolName": "delegate_task"},
+		},
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "git", "ToolName": "git_status"},
+		},
+	}) {
+		t.Fatal("non-local_agent execute_mcp calls must not be parallelized")
+	}
 }
 
 func TestExecuteRemoteToolsProactiveRetriesUntilSessionReady(t *testing.T) {

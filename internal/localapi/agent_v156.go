@@ -38,6 +38,11 @@ func (s *Server) handleGetAgentMonothread(w http.ResponseWriter, r *http.Request
 			TopicClusters: []proto.MonothreadTopicCluster{},
 		}
 	}
+	parentConvID := res.ConversationID
+	if parentConvID == "" {
+		parentConvID = convID
+	}
+	s.attachSubagents(parentConvID, res.Turns)
 	s.annotateSavedTurns(res.ConversationID, res.Turns)
 	writeJSON(w, http.StatusOK, res)
 }

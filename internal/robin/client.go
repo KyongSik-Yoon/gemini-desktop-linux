@@ -328,6 +328,37 @@ type grpcStatusError struct {
 	robinMessage string
 }
 
+func IsPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var gerr *grpcStatusError
+	if errors.As(err, &gerr) {
+		switch gerr.status {
+		case "3", "5", "7", "9", "12", "16":
+			return true
+		default:
+			return false
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{"not found", "status=5", "http 404", "permission denied", "status=7", "http 403", "unauthenticated", "status=16", "http 401", "invalid argument", "status=3", "http 400", "failed precondition", "status=9", "unimplemented", "status=12"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsNotFoundError는 서버가 그런 것이 없다고 답한 오류인지 알려 준다.
+func IsNotFoundError(err error) bool {
+	var gerr *grpcStatusError
+	if errors.As(err, &gerr) {
+		return gerr.status == "5"
+	}
+	return err != nil && strings.Contains(err.Error(), "status=5")
+}
+
 func (e *grpcStatusError) Error() string {
 	prefix := e.prefix
 	if prefix == "" {
@@ -803,6 +834,8 @@ type SessionHooks struct {
 	OnToolCallEnd   func()
 	OnIdle          func(idle bool)
 	OnToolEvent     func(ToolExecEvent)
+	// OnTurnEndedEarly는 도구 호출에 답하기도 전에 턴이 끝났을 때 불린다. 사용자가 답을 멈춘 때다.
+	OnTurnEndedEarly func()
 	// RefreshCh에 신호가 도착하면 현재 스트림이 완전 유휴 상태일 때만 정상 종료 후 재연결한다.
 	RefreshCh <-chan struct{}
 	// Proactive가 true이면 ProcessQuery 직후 선제 연결에서 초기 세션 미등록(NoActiveSession/NOT_FOUND) 시 짧게 재시도한다.
@@ -876,7 +909,7 @@ func canParallelizeToolBatch(calls []proto.RemoteFunctionCall) bool {
 		return false
 	}
 	for _, fc := range calls {
-		if !isParallelSafeReadOnlyTool(fc.Name) {
+		if !isParallelSafeReadOnlyTool(fc.Name) && !tools.IsLocalAgentDelegateCall(fc.Name, fc.Args) {
 			return false
 		}
 	}
@@ -1088,6 +1121,16 @@ type streamResult struct {
 	unanswered         []proto.RemoteFunctionCall // 받았지만 실행하지 않은 호출
 }
 
+// onlyLocalAgentCalls는 이 프레임이 로컬 도우미를 부르는 호출로만 되어 있는지 알려 준다.
+func onlyLocalAgentCalls(calls []proto.RemoteFunctionCall) bool {
+	for _, fc := range calls {
+		if !tools.IsLocalAgentDelegateCall(fc.Name, fc.Args) {
+			return false
+		}
+	}
+	return len(calls) > 0
+}
+
 // runSingleRemoteToolStream은 스트림 하나를 열어 끝날 때까지 도구 호출을 처리한다.
 // carried는 앞 스트림이 닫히는 동안 도착한 호출이다. 서버는 같은 호출을 다시 보내지 않고 답이 없으면 빈 답으로
 // 턴을 끝내므로, 연결되자마자 이 스트림에서 실행하고 답한다.
@@ -1118,9 +1161,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 	var closeWriteOnce sync.Once
 	closeReqWrite := func() {
 		closeWriteOnce.Do(func() {
-			writeMu.Lock()
 			_ = pw.Close()
-			writeMu.Unlock()
 		})
 	}
 	sendFrame := func(payload []byte) error {
@@ -1189,7 +1230,8 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 	// macOS Gemini.app 동일 사양: 240초(4분) 선제적 스트림 롤오버 워치독
 	// 단, 도구 실행 중이거나 도구 호출 이후 SessionComplete 대기 중인 활성 턴에서는 즉시 끊지 않고 지연한다.
 	var stateMu sync.Mutex
-	inToolExecution := false
+	openCalls := 0  // 아직 답을 다 보내지 못한 도구 호출 프레임 수
+	unanswered := 0 // 그중 답을 보내기 시작하지도 않은 수
 	turnActive := false
 	closingForRenew := false
 	closedByHintRefresh := false
@@ -1218,7 +1260,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		grace := c.streamActiveTurnRolloverGrace()
 		graceTimer = time.AfterFunc(grace, func() {
 			stateMu.Lock()
-			if closingForRenew || inToolExecution || !rolloverDeferred {
+			if closingForRenew || openCalls > 0 || !rolloverDeferred {
 				stateMu.Unlock()
 				return
 			}
@@ -1238,7 +1280,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			stateMu.Unlock()
 			return
 		}
-		if inToolExecution {
+		if openCalls > 0 {
 			rolloverDeferred = true
 			stateMu.Unlock()
 			fmt.Printf("[robin] 240초 롤오버 지연 -> 도구 실행 완료 대기 (routing_key=%s)\n", sessionRoutingKey)
@@ -1271,7 +1313,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					return
 				case <-hooks.RefreshCh:
 					stateMu.Lock()
-					if closingForRenew || inToolExecution || turnActive {
+					if closingForRenew || openCalls > 0 || turnActive {
 						stateMu.Unlock()
 						continue
 					}
@@ -1292,6 +1334,43 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		}()
 	}
 
+	// 로컬 도우미를 부르는 호출은 프레임 하나에 하나씩 온다. 끝날 때까지 기다리면 다음 호출을 읽지 못해
+	// 도우미가 함께 돌지 못하므로 따로 실행한다. 이 호출에는 id가 없어 서버가 순서로 짝을 맞춘다.
+	// 그래서 먼저 끝난 도우미가 있어도 답은 언제나 호출이 온 순서대로 보낸다.
+	callCtx, cancelCalls := context.WithCancel(ctx)
+	defer cancelCalls()
+	var replies sync.WaitGroup
+	lastReply := make(chan struct{}) // 바로 앞 프레임의 답이 나가면 닫힌다
+	close(lastReply)
+	sendReply := func(prev <-chan struct{}, sent chan<- struct{}, results []proto.FunctionResponseInput) error {
+		defer close(sent)
+		<-prev
+		stateMu.Lock()
+		unanswered--
+		stateMu.Unlock()
+		var err error
+		if callCtx.Err() == nil { // 턴이 이미 끝났으면 답을 받을 곳이 없다
+			if err = sendFrame(proto.EncodeRemoteToolResultRequest(c.buildMetadata(), results)); err == nil {
+				fmt.Printf("[robin] 도구 실행 결과 %d건 응답 완료\n", len(results))
+			}
+		}
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		openCalls--
+		if openCalls > 0 {
+			return err
+		}
+		// 240초 롤오버가 지연되어 있더라도 턴 완료(SessionComplete)가 도착할 때까지 즉시 끊지 않고
+		// 안전 유예 타이머만 가동해 1회 갱신으로 수렴시킨다.
+		if err == nil && rolloverDeferred && turnActive {
+			startDeferredGraceLocked()
+		}
+		if hooks.OnToolCallEnd != nil {
+			hooks.OnToolCallEnd()
+		}
+		return err
+	}
+
 	for {
 		select {
 		case werr := <-errCh:
@@ -1300,6 +1379,12 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		}
 
 		frameBytes, err := ReadGRPCFrame(resp.Body)
+		if err != nil {
+			// 끊긴 스트림은 돌고 있는 호출이 모두 끝난 뒤에 다시 연다.
+			cancelCalls()
+			closeReqWrite()
+			replies.Wait()
+		}
 		stateMu.Lock()
 		renewClosing := closingForRenew
 		byHint := closedByHintRefresh
@@ -1382,24 +1467,25 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				carried = append(carried, ev.FunctionCalls...)
 				continue
 			}
-			inToolExecution = true
+			openCalls++
+			unanswered++
 			turnActive = true
 			if graceTimer != nil {
 				graceTimer.Stop()
 				graceTimer = nil
 			}
-			stateMu.Unlock()
-
-			hadHealthyActivity = true
-			hadToolCalls = true
+			// 따로 도는 호출이 끝나며 부르는 OnToolCallEnd와 앞뒤가 바뀌지 않도록 잠근 채로 알린다.
 			if hooks.OnIdle != nil {
 				hooks.OnIdle(false)
 			}
 			if hooks.OnToolCallStart != nil {
 				hooks.OnToolCallStart()
 			}
+			stateMu.Unlock()
 
-			results := make([]proto.FunctionResponseInput, len(ev.FunctionCalls))
+			hadHealthyActivity = true
+			hadToolCalls = true
+
 			execOne := func(i int, fc proto.RemoteFunctionCall) proto.FunctionResponseInput {
 				startedAt := time.Now()
 				argsBrief := summarizeToolArgs(fc.Args)
@@ -1421,7 +1507,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					})
 				}
 				skipPost := i < len(ev.FunctionCalls)-1
-				callResp := c.executor.ExecuteCall(ctx, tools.CallRequest{
+				callResp := c.executor.ExecuteCall(callCtx, tools.CallRequest{
 					ID:        fc.ID,
 					Name:      fc.Name,
 					Args:      fc.Args,
@@ -1471,7 +1557,14 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				}
 			}
 
-			if canParallelizeToolBatch(ev.FunctionCalls) {
+			execAll := func() []proto.FunctionResponseInput {
+				results := make([]proto.FunctionResponseInput, len(ev.FunctionCalls))
+				if !canParallelizeToolBatch(ev.FunctionCalls) {
+					for i, fc := range ev.FunctionCalls {
+						results[i] = execOne(i, fc)
+					}
+					return results
+				}
 				sem := make(chan struct{}, 4)
 				var batchWG sync.WaitGroup
 				for i, fc := range ev.FunctionCalls {
@@ -1484,38 +1577,47 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					}(i, fc)
 				}
 				batchWG.Wait()
+				return results
+			}
+
+			prev, sent := lastReply, make(chan struct{})
+			lastReply = sent
+			if onlyLocalAgentCalls(ev.FunctionCalls) {
+				replies.Go(func() {
+					if err := sendReply(prev, sent, execAll()); err != nil {
+						fmt.Printf("[robin] 로컬 도우미 결과 전송 실패: %v\n", err)
+					}
+				})
 			} else {
-				for i, fc := range ev.FunctionCalls {
-					results[i] = execOne(i, fc)
+				results := execAll()
+				select {
+				case <-prev:
+					if err := sendReply(prev, sent, results); err != nil {
+						return makeRes(streamError, hadToolCalls, "", false, false, fmt.Errorf("도구 실행 결과 전송 실패: %w", err))
+					}
+				default:
+					// 앞선 도우미가 아직 답하지 않았다. 여기서 기다리면 다음 호출을 못 읽으므로 답만 줄을 세운다.
+					replies.Go(func() {
+						if err := sendReply(prev, sent, results); err != nil {
+							fmt.Printf("[robin] 도구 실행 결과 전송 실패: %v\n", err)
+						}
+					})
 				}
-			}
-
-			resMsg := proto.EncodeRemoteToolResultRequest(c.buildMetadata(), results)
-			if err := sendFrame(resMsg); err != nil {
-				stateMu.Lock()
-				inToolExecution = false
-				stateMu.Unlock()
-				if hooks.OnToolCallEnd != nil {
-					hooks.OnToolCallEnd()
-				}
-				return makeRes(streamError, hadToolCalls, "", false, false, fmt.Errorf("도구 실행 결과 전송 실패: %w", err))
-			}
-			fmt.Printf("[robin] 도구 실행 결과 %d건 응답 완료\n", len(results))
-
-			stateMu.Lock()
-			inToolExecution = false
-			// 240초 롤오버가 지연되어 있더라도 턴 완료(SessionComplete)가 도착할 때까지 즉시 끊지 않고
-			// 안전 유예 타이머만 가동해 1회 갱신으로 수렴시킨다.
-			if rolloverDeferred && turnActive {
-				startDeferredGraceLocked()
-			}
-			stateMu.Unlock()
-			if hooks.OnToolCallEnd != nil {
-				hooks.OnToolCallEnd()
 			}
 		}
 
 		if ev.SessionComplete {
+			stateMu.Lock()
+			endedEarly := unanswered > 0
+			stateMu.Unlock()
+			if endedEarly {
+				fmt.Printf("[robin] 도구 호출에 답하기 전에 턴이 끝남 -> 남은 호출 취소 (routing_key=%s)\n", sessionRoutingKey)
+				if hooks.OnTurnEndedEarly != nil {
+					hooks.OnTurnEndedEarly()
+				}
+				cancelCalls()
+			}
+			replies.Wait()
 			stateMu.Lock()
 			turnActive = false
 			rolloverDeferred = false
