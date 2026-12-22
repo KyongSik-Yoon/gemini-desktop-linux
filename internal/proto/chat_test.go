@@ -1147,3 +1147,42 @@ func TestDecodeStoppedTurnIsNotAwaitingInput(t *testing.T) {
 		t.Fatalf("a stopped turn must not wait for the user: aborted=%v awaiting=%v", got.Aborted, got.AwaitingInput)
 	}
 }
+
+func TestHalfStreamedActionCardURLIsNeverShown(t *testing.T) {
+	decode := func(text string, state int32) decodedModelResponse {
+		dt := NewBuilder()
+		dt.AppendString(1, text)
+		mr := NewBuilder()
+		mr.AppendMessage(2, dt.Bytes())
+		mr.AppendInt32(19, state)
+		return decodeModelResponse(mr.Bytes())
+	}
+	for _, card := range []string{actionCardURLPath + "1699684628081590327", "[Approve](http://" + actionCardURLPath + "17)"} {
+		if !strings.HasPrefix(card, "[") {
+			card = "https://" + card
+		}
+		full := "Intro\n\n" + card
+		for n := strings.Index(full, "://") + 3; n <= len(full); n++ {
+			got := decode(full[:n], CompletenessPartial)
+			if n < len(full) && len(got.ActionCards) != 0 {
+				t.Fatalf("a card was made from a cut URL %q: %+v", full[:n], got.ActionCards)
+			}
+			if got.Text != "Intro" {
+				t.Fatalf("URL piece shown while streaming %q: %q", full[:n], got.Text)
+			}
+		}
+		if got := decode(full, CompletenessComplete); got.Text != "Intro" || len(got.ActionCards) != 1 {
+			t.Fatalf("finished text: %q %+v", got.Text, got.ActionCards)
+		}
+	}
+	for _, text := range []string{
+		"See https://example.com/a",
+		"See https://googleusercontent.com/other/1",
+		"```\nhttp://" + actionCardURLPath + "1",
+		"Use `http://" + actionCardURLPath + "1`",
+	} {
+		if got := decode(text, CompletenessPartial); got.Text != text || len(got.ActionCards) != 0 {
+			t.Fatalf("%q was changed to %q %+v", text, got.Text, got.ActionCards)
+		}
+	}
+}

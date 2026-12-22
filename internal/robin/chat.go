@@ -676,8 +676,9 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				if len(ch.Artifacts) > 0 {
 					final.Artifacts = mergeTurnArtifacts(final.Artifacts, ch.Artifacts)
 				}
-				if len(ch.ActionCards) > 0 {
-					final.ActionCards = mergeActionCards(final.ActionCards, ch.ActionCards)
+				if ch.Text != "" || len(ch.ActionCards) > 0 {
+					// 글은 늘 처음부터 다시 오므로 거기서 찾은 카드도 전부다. 덜 온 글에서 잘못 찾은 카드를 남기지 않는다.
+					final.ActionCards = ch.ActionCards
 				}
 				if ch.HasRemyState {
 					final.AwaitingInput = ch.AwaitingInput
@@ -836,28 +837,6 @@ func mergeTurnArtifacts(dst, incoming []proto.TurnArtifact) []proto.TurnArtifact
 					item.Content = dst[i].Content
 				}
 				dst[i] = item
-				updated = true
-				break
-			}
-		}
-		if !updated {
-			dst = append(dst, item)
-		}
-	}
-	return dst
-}
-
-func mergeActionCards(dst, incoming []proto.ActionCard) []proto.ActionCard {
-	for _, item := range incoming {
-		if item.ID == "" {
-			continue
-		}
-		updated := false
-		for i := range dst {
-			if dst[i].ID == item.ID {
-				if dst[i].URL == "" && item.URL != "" {
-					dst[i].URL = item.URL
-				}
 				updated = true
 				break
 			}

@@ -18,6 +18,7 @@ var (
 	incompleteInteractiveRe = regexp.MustCompile(`(?m)(?:^|\n)[ \t]*<ElicitationsGroup(?:\s+[^>]*)?>\s*(?:<[\s\S]*)?$|(?s)<(?:FollowUp|ElicitationsGroup|Elicitation)\b[^<>]*$`)
 	actionCardPlaceholderRe = regexp.MustCompile(`(?:\!?\[[^\]]*\]\((https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*))\)|(https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)))`)
 	excessiveNewlinesRe     = regexp.MustCompile(`\n{3,}`)
+	trailingURLRe           = regexp.MustCompile(`(?:!?\[[^\]\n]*\]\()?https?://([A-Za-z0-9./_-]*)$`)
 )
 
 // RobinService 대화 클라이언트 열거형 상수
@@ -1026,6 +1027,10 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 		out.Text = spanTagRe.ReplaceAllString(displayText, "")
 	}
 
+	if out.CompletenessState == CompletenessPartial {
+		out.Text = trimPartialActionCard(out.Text)
+		displayText = trimPartialActionCard(displayText)
+	}
 	cleanedText, cards := extractActionCards(out.Text)
 	out.Text = cleanedText
 	if len(cards) == 0 && displayText != "" {
@@ -1038,8 +1043,27 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 	return out
 }
 
+const actionCardURLPath = "googleusercontent.com/action_card_content/"
+
+// trimPartialActionCard는 받는 중인 글 끝에 걸린 카드 주소를 가린다. 주소가 덜 왔을 수 있어, 그대로 두면
+// 주소 조각이 화면에 비치고 잘린 번호로 엉뚱한 카드가 생긴다. 다음 조각이나 마지막 글에서 온전히 처리된다.
+func trimPartialActionCard(raw string) string {
+	loc := trailingURLRe.FindStringSubmatchIndex(raw)
+	if loc == nil {
+		return raw
+	}
+	rest := raw[loc[2]:]
+	if !strings.HasPrefix(actionCardURLPath, rest) && !strings.HasPrefix(rest, actionCardURLPath) {
+		return raw
+	}
+	if overlapsAnyRange(loc[0], loc[1], markdownCodeRanges(raw)) {
+		return raw
+	}
+	return strings.TrimRight(raw[:loc[0]], " \t\r\n")
+}
+
 func extractActionCards(raw string) (string, []ActionCard) {
-	if !strings.Contains(raw, "googleusercontent.com/action_card_content/") {
+	if !strings.Contains(raw, actionCardURLPath) {
 		return raw, nil
 	}
 	codeRanges := markdownCodeRanges(raw)
