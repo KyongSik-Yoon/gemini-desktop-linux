@@ -42,11 +42,7 @@ func (s *Server) handleGetAgentMonothread(w http.ResponseWriter, r *http.Request
 	if parentConvID == "" {
 		parentConvID = convID
 	}
-	for i := range res.Turns {
-		if len(res.Turns[i].Subagents) > 0 {
-			s.store.RecordSubagents(parentConvID, res.Turns[i].Subagents)
-		}
-	}
+	s.attachSubagents(parentConvID, res.Turns)
 	if s.remoteCtrl != nil && res.ConversationID != "" {
 		for i := range res.Turns {
 			if len(res.Turns[i].ToolActivities) > 0 {

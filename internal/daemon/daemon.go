@@ -68,6 +68,7 @@ type Daemon struct {
 	localAgentMu   sync.Mutex
 	localAgents    map[*localAgentRun]struct{} // 지금 도는 도우미
 	stoppedParents map[string]time.Time        // 부모 대화 → 마지막으로 멈춘 때
+	agentCards     localAgentCards             // Serve가 시작할 때 한 번 정한다
 
 	cfgMu          sync.RWMutex
 	serveCtxMu     sync.RWMutex
@@ -359,6 +360,8 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		apiSrv.SetRemoteController(d)
 		d.setSubagentRecorder(apiSrv.RecordSubagent)
 		d.setSubagentChecker(apiSrv.IsSubagentConversation)
+		d.agentCards = apiSrv
+		d.resumeLocalAgents(apiSrv.UnfinishedSubagents())
 		go func() {
 			if err := apiSrv.Serve(ctx); err != nil && ctx.Err() == nil {
 				fmt.Printf("[daemon] 로컬 IPC 서버 경고: %v\n", err)

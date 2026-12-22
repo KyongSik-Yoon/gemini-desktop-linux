@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -303,6 +304,18 @@ func (st *WorkspaceStore) RecordSubagents(parentConvID string, subs []proto.Suba
 	if changed {
 		_ = st.saveFileLocked("subagents.json", st.subagentParents)
 	}
+}
+
+// ForgetSubagent는 이 대화를 다시 대화 목록에 보이게 한다.
+func (st *WorkspaceStore) ForgetSubagent(convID string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, ok := st.subagentParents[convID]; !ok {
+		return
+	}
+	delete(st.subagentParents, convID)
+	st.subagentOrder = slices.DeleteFunc(st.subagentOrder, func(id string) bool { return id == convID })
+	_ = st.saveFileLocked("subagents.json", st.subagentParents)
 }
 
 func (st *WorkspaceStore) IsSubagentConversation(convID string) bool {

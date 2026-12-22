@@ -1294,6 +1294,18 @@ func EncodeProcessQueryFrames(metadata []byte, p ChatQueryParams) (frame1, frame
 	return f1.Bytes(), f2.Bytes(), f3.Bytes()
 }
 
+// SubagentActivity.State 값. 로컬 도우미 카드에 쓴다.
+const (
+	SubagentRunning int32 = 1
+	SubagentEnded   int32 = 2
+)
+
+// SubagentActivity.Outcome 값. 비어 있으면 잘 끝났거나 아직 도는 중이다.
+const (
+	SubagentStopped = "stopped"
+	SubagentFailed  = "failed"
+)
+
 type SubagentActivity struct {
 	ConversationID string               `json:"conversation_id,omitempty"`
 	Title          string               `json:"title,omitempty"`
@@ -1302,6 +1314,8 @@ type SubagentActivity struct {
 	ThoughtSummary string               `json:"thought_summary,omitempty"`
 	Completed      bool                 `json:"completed,omitempty"`
 	State          int32                `json:"state,omitempty"`
+	Outcome        string               `json:"outcome,omitempty"`
+	Local          bool                 `json:"local,omitempty"` // 이 PC의 데몬이 맡긴 도우미. 답을 멈추면 함께 멈춘다.
 	ToolActivities []RemoteToolActivity `json:"tool_activities,omitempty"`
 }
 
@@ -1569,6 +1583,12 @@ func MergeSubagentActivities(dst, incoming []SubagentActivity) []SubagentActivit
 		}
 		if s.State != 0 {
 			dst[idx].State = s.State
+		}
+		if s.Outcome != "" {
+			dst[idx].Outcome = s.Outcome
+		}
+		if s.Local {
+			dst[idx].Local = true
 		}
 		if s.Completed {
 			dst[idx].Completed = true

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/localapi"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
 	"github.com/sam/gemini-remote-linux/internal/tools"
@@ -45,6 +46,25 @@ type localAgentRun struct {
 	err       error
 	stopping  bool // 멈추라는 말을 들었다
 	stopped   bool // 서버가 멈췄다고 답했다
+}
+
+// localAgentCards는 도우미의 진행 상황을 부모 대화의 카드로 보여 주는 곳이다.
+type localAgentCards interface {
+	OpenSubagentCard(parentConvID, childConvID, title string, restart bool)
+	UpdateSubagentCard(act proto.SubagentActivity)
+	IsTemporaryConversation(convID string) bool
+}
+
+func (d *Daemon) openAgentCard(parent, child, title string, restart bool) {
+	if d.agentCards != nil {
+		d.agentCards.OpenSubagentCard(parent, child, title, restart)
+	}
+}
+
+func (d *Daemon) updateAgentCard(act proto.SubagentActivity) {
+	if d.agentCards != nil && act.ConversationID != "" {
+		d.agentCards.UpdateSubagentCard(act)
+	}
 }
 
 func (d *Daemon) setSubagentRecorder(fn func(parentConvID, childConvID, title string)) {
@@ -133,11 +153,24 @@ func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequ
 	if convID := strings.TrimSpace(req.ConversationID); convID != "" && !d.isKnownSubagent(convID) {
 		return tools.LocalAgentResult{}, fmt.Errorf("conversation_id %q is not a known delegated subagent session", convID)
 	}
+	if d.agentCards != nil && d.agentCards.IsTemporaryConversation(req.ParentSessionID) {
+		// 도우미 대화는 계정에 저장된다. 남기지 않으려고 연 임시 대화의 내용이 거기로 새면 안 된다.
+		return tools.LocalAgentResult{}, fmt.Errorf("local workers are not available in a temporary chat because their chats would be saved to the account; do this work yourself with the local tools")
+	}
 	run, err := d.startLocalAgent(req)
 	if err != nil {
 		return tools.LocalAgentResult{}, err
 	}
 	return d.waitLocalAgent(ctx, run)
+}
+
+// resumeLocalAgents는 데몬이 꺼질 때 끝나지 않았던 도우미를 다시 따라간다.
+func (d *Daemon) resumeLocalAgents(unfinished []localapi.UnfinishedSubagent) {
+	d.localAgentMu.Lock()
+	defer d.localAgentMu.Unlock()
+	for _, u := range unfinished {
+		d.launchLocalAgentLocked(u.Parent, u.Child, "", "")
+	}
 }
 
 // startLocalAgent는 일을 시작하고 바로 돌아온다. 결과만 찾으러 왔고 이미 따라가는 중이면 그 일을 함께 기다린다.
@@ -153,15 +186,23 @@ func (d *Daemon) startLocalAgent(req tools.LocalAgentRequest) (*localAgentRun, e
 			continue
 		}
 		if prompt == "" {
+			d.openAgentCard(req.ParentSessionID, convID, req.Title, false)
 			return run, nil
 		}
 		// 한 대화에서 두 일이 함께 돌면 어느 쪽 답인지 알 수 없고, 멈춰도 하나가 남는다.
 		return nil, fmt.Errorf("this worker is still busy with its previous task; call delegate_task with conversation_id %q and no prompt to collect that result first", convID)
 	}
+	if convID != "" {
+		d.openAgentCard(req.ParentSessionID, convID, req.Title, prompt != "")
+	}
+	return d.launchLocalAgentLocked(req.ParentSessionID, convID, req.Title, prompt), nil
+}
+
+func (d *Daemon) launchLocalAgentLocked(parent, convID, title, prompt string) *localAgentRun {
 	ctx, cancel := context.WithTimeout(d.getServeCtx(), maxLocalAgentRun)
 	run := &localAgentRun{
-		parent: req.ParentSessionID,
-		title:  req.Title,
+		parent: parent,
+		title:  title,
 		cancel: cancel,
 		done:   make(chan struct{}),
 		child:  convID,
@@ -174,9 +215,12 @@ func (d *Daemon) startLocalAgent(req tools.LocalAgentRequest) (*localAgentRun, e
 	go func() {
 		defer cancel()
 		res, err := d.followLocalAgent(ctx, run, convID, prompt)
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err() // 우리가 끊어서 난 오류다. 도우미가 실패한 것이 아니다.
+		}
 		d.finishLocalAgent(run, res, err)
 	}()
-	return run, nil
+	return run
 }
 
 // waitLocalAgent는 ctx가 끝날 때까지만 기다린다. 그때까지 안 끝난 일은 계속 돌고, 부모는 나중에 결과를 찾아간다.
@@ -207,7 +251,11 @@ func (d *Daemon) waitLocalAgent(ctx context.Context, run *localAgentRun) (tools.
 }
 
 func (d *Daemon) finishLocalAgent(run *localAgentRun, res tools.LocalAgentResult, err error) {
+	defer close(run.done)
+	// 명단에서 빼는 것과 카드를 끝내는 것은 한 번에 해야 한다. 그 사이에 같은 도우미에게 새 일을 시키면
+	// 새 일의 카드에 지난 일의 결과가 적힌다.
 	d.localAgentMu.Lock()
+	defer d.localAgentMu.Unlock()
 	delete(d.localAgents, run)
 	switch {
 	case run.stopped:
@@ -216,13 +264,27 @@ func (d *Daemon) finishLocalAgent(run *localAgentRun, res tools.LocalAgentResult
 		err = fmt.Errorf("the worker did not finish within %v", maxLocalAgentRun)
 	}
 	run.result, run.err = res, err
-	d.localAgentMu.Unlock()
-	close(run.done)
+	if errors.Is(err, context.Canceled) {
+		return // 데몬이 꺼지는 중이다. 카드는 그대로 두고, 다시 켜지면 이어서 따라간다.
+	}
+	act := proto.SubagentActivity{ConversationID: run.child, State: proto.SubagentEnded, Completed: true}
+	switch {
+	case errors.Is(err, errLocalAgentStopped):
+		act.Outcome = proto.SubagentStopped
+	case err != nil:
+		act.Outcome, act.StatusText = proto.SubagentFailed, err.Error()
+	default:
+		act.StatusText, act.Summary = res.StatusText, res.Text
+	}
+	d.updateAgentCard(act)
+	// 부모 답이 먼저 끝났으면 앱이 대화를 다시 읽어야 카드가 바뀐다. 앱은 잇달아 오는 알림을 0.8초 동안
+	// 건너뛰므로, 그보다 늦게 알려야 건너뛴 알림의 소식도 먼저 시작한 다시 읽기에 담긴다.
+	time.AfterFunc(time.Second, func() { d.notifyConversationUpdated(run.parent) })
 }
 
-// noteLocalAgent는 서버가 알려 준 대화 번호, 요청 번호, 지금까지의 답을 적는다. 빈 값은 건너뛴다.
-func (d *Daemon) noteLocalAgent(run *localAgentRun, child, requestID, text, status string) {
-	child = strings.TrimSpace(child)
+// noteLocalAgent는 서버가 알려 준 대화 번호, 요청 번호, 지금까지의 답과 도구를 적는다. 빈 값은 건너뛴다.
+func (d *Daemon) noteLocalAgent(run *localAgentRun, child, requestID, text, status string, acts []proto.RemoteToolActivity) {
+	child, status = strings.TrimSpace(child), strings.TrimSpace(status)
 	d.localAgentMu.Lock()
 	created := run.child == "" && child != ""
 	wasReachable := run.child != "" && run.requestID != ""
@@ -236,15 +298,20 @@ func (d *Daemon) noteLocalAgent(run *localAgentRun, child, requestID, text, stat
 	if text != "" {
 		run.result.Text = text
 	}
-	if status = strings.TrimSpace(status); status != "" {
+	if status != "" {
 		run.result.StatusText = status
 	}
+	child = run.child
 	stopping := run.stopping
 	abortNow := stopping && !wasReachable && run.child != "" && run.requestID != ""
 	d.localAgentMu.Unlock()
 
 	if created {
 		d.attachLocalAgent(run, child, !stopping)
+		d.openAgentCard(run.parent, child, run.title, false)
+	}
+	if status != "" || len(acts) > 0 {
+		d.updateAgentCard(proto.SubagentActivity{ConversationID: child, StatusText: status, ToolActivities: acts})
 	}
 	if abortNow { // 번호를 몰라서 못 멈추고 있던 일이다
 		go func() {
@@ -298,7 +365,7 @@ func (d *Daemon) followLocalAgent(ctx context.Context, run *localAgentRun, convI
 		if chunk.CompletenessState != 0 {
 			lastState = chunk.CompletenessState
 		}
-		d.noteLocalAgent(run, chunk.ConversationID, chunk.RequestID, chunk.Text, chunk.StatusText)
+		d.noteLocalAgent(run, chunk.ConversationID, chunk.RequestID, chunk.Text, chunk.StatusText, chunk.ToolActivities)
 	}
 	final, err := d.doStreamQuery(ctx, params, func(chunk proto.ChatStreamChunk) error {
 		accepted = true
@@ -353,7 +420,7 @@ func (d *Daemon) recoverLocalAgentTurn(ctx context.Context, run *localAgentRun, 
 			}
 		} else if turns != nil && len(turns.Turns) > 0 && (parentReqID == "" || turns.Turns[0].RequestID != parentReqID) {
 			turn := turns.Turns[0]
-			d.noteLocalAgent(run, "", turn.RequestID, turn.ModelText, turn.StatusText)
+			d.noteLocalAgent(run, "", turn.RequestID, turn.ModelText, turn.StatusText, turn.ToolActivities)
 			if turn.Aborted {
 				return tools.LocalAgentResult{}, errLocalAgentStopped
 			}

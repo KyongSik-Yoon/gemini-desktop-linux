@@ -27,6 +27,7 @@ type Server struct {
 	sockPath   string
 	httpSrv    *http.Server
 	store      *WorkspaceStore
+	cards      *subagentCards
 	remoteCtrl RemoteController
 
 	avatarMu    sync.Mutex
@@ -64,6 +65,7 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 		store:    newWorkspaceStore(),
 		imgCache: newImageCache(64<<20, 128, 10*time.Minute),
 	}
+	s.cards = newSubagentCards(s.store, s.latestTurnID)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/profile", s.handleGetProfile)
@@ -901,11 +903,7 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
-	for i := range res.Turns {
-		if len(res.Turns[i].Subagents) > 0 {
-			s.store.RecordSubagents(convID, res.Turns[i].Subagents)
-		}
-	}
+	s.attachSubagents(convID, res.Turns)
 	if s.remoteCtrl != nil {
 		for i := range res.Turns {
 			// 아직 실행 중인 턴의 대기 중 호출을 오탐하지 않도록 완료된 턴만 주석 처리한다.
@@ -1136,6 +1134,9 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
+	if children := s.cards.removeParent(convID); len(children) > 0 {
+		go s.deleteLocalSubagents(r.Context(), convID, children)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1170,7 +1171,7 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// startSSE는 이벤트 스트림을 열고 이벤트 하나를 보내는 함수를 돌려준다.
+// startSSE는 이벤트 스트림을 열고 이벤트 하나를 보내는 함수를 돌려준다. 그 함수는 여러 고루틴에서 불러도 된다.
 func startSSE(w http.ResponseWriter) (func(event string, payload any) error, bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -1182,11 +1183,14 @@ func startSSE(w http.ResponseWriter) (func(event string, payload any) error, boo
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	var mu sync.Mutex
 	return func(event string, payload any) error {
 		b, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
 			return err
 		}
@@ -1253,6 +1257,12 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	cards := s.cards.openStream(r.Context(), params.Temporary, func(parent string, subs []proto.SubagentActivity) error {
+		return writeSSE("chunk", proto.ChatStreamChunk{Type: "subagents", ConversationID: parent, Subagents: subs})
+	})
+	defer cards.close()
+	cards.note(params.ConversationID, "")
+
 	var prevSentText, prevSentThoughts string
 	final, err := s.robinCli.StreamQuery(r.Context(), params, func(chunk proto.ChatStreamChunk) error {
 		if proactiveLocal && !proactiveStarted && strings.TrimSpace(chunk.ConversationID) != "" {
@@ -1266,6 +1276,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			}
 			s.store.RecordSubagents(parentID, chunk.Subagents)
 		}
+		cards.note(chunk.ConversationID, chunk.RequestID)
 		wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
 		return writeSSE("chunk", wire)
 	})
@@ -1343,6 +1354,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 		s.remoteCtrl.AnnotateToolActivities(targetConvID, final.ToolActivities)
 	}
+	cards.note(final.ConversationID, final.RequestID)
+	final.Subagents = append(final.Subagents, cards.close()...)
 	if werr := writeSSE("done", final); werr != nil {
 		fmt.Printf("[localapi] chat/stream done SSE 전송 실패 (conv=%s, err=%v)\n", final.ConversationID, werr)
 	}
