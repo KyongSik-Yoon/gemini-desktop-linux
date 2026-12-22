@@ -5469,6 +5469,9 @@ impl App {
         self.mention_query = None;
         self.chat_scrolled_up = false;
         self.refreshing_conversation = false;
+        // 앞선 턴의 밀린 알림이다. 남겨 두면 이번 전송이 실패했을 때 화면의 질문을 서버 기록으로 덮는다.
+        self.pending_conv_refresh = false;
+        self.pending_conv_refresh_timer_seq = None;
         self.preserve_scroll_on_turns_load = false;
         self.is_streaming = true;
         self.streaming_conv_id.clear();
@@ -8130,6 +8133,34 @@ mod url_safety_tests {
             StreamEvent::Done(Box::new(dummy_chunk("", ""))),
         ));
         assert_eq!(app.conv_load_seq, seq_before_done + 1);
+    }
+
+    #[test]
+    fn failed_send_is_not_wiped_by_a_refresh_left_over_from_a_stopped_turn() {
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_stop".into());
+        app.is_streaming = true;
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_stop".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        let _ = app.update(Message::AbortStream);
+
+        app.composer = iced::widget::text_editor::Content::with_text("summarize this file");
+        let _ = app.update(Message::SendPrompt);
+        assert!(app.is_streaming);
+        let seq = app.conv_load_seq;
+        let _ = app.update(Message::StreamReceived(
+            app.stream_seq,
+            StreamEvent::Error("attachment is over 20MB".into()),
+        ));
+        assert!(!app.refreshing_conversation, "서버에 없는 질문이라 다시 읽으면 화면에서 사라진다");
+        assert_eq!(app.conv_load_seq, seq);
+        assert!(app.messages.iter().any(|m| m.raw_text == "summarize this file"));
     }
 
     #[test]
