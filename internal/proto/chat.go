@@ -475,9 +475,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 						if st.HasRemyState {
 							t.AwaitingInput = st.AwaitingInput
 						}
-						if st.Thinking != "" && !slices.Contains(remyThoughts, st.Thinking) {
-							remyThoughts = append(remyThoughts, st.Thinking)
-						}
+						remyThoughts = AppendNewSteps(remyThoughts, st.Thinking)
 						if len(st.Subagents) > 0 {
 							t.Subagents = MergeSubagentActivities(t.Subagents, st.Subagents)
 						}
@@ -1457,6 +1455,8 @@ type ChatStreamChunk struct {
 	Delta             string               `json:"delta,omitempty"`
 	Thoughts          string               `json:"thoughts,omitempty"`
 	ThoughtsDelta     string               `json:"thoughts_delta,omitempty"`
+	// ThoughtSteps가 있으면 Thoughts는 이 이벤트가 알린 단계뿐이다. 비어 있으면 Thoughts는 처음부터의 전체 글이다.
+	ThoughtSteps      []string             `json:"-"`
 	StatusText        string               `json:"status_text,omitempty"`
 	ToolActivities    []RemoteToolActivity `json:"tool_activities,omitempty"`
 	Subagents         []SubagentActivity   `json:"subagents,omitempty"`
@@ -1542,7 +1542,6 @@ func decodeContinuationIdentifiers(data []byte) (convID, reqID string) {
 
 func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 	chunk := ChatStreamChunk{Type: "data"}
-	var remyThinking string
 	fields, _ := ParseFields(data)
 	logUnknownFieldsIfDebug("ClientGenerateResponse", fields, knownClientGenerateRespFields)
 	for _, f := range fields {
@@ -1592,9 +1591,7 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 					chunk.HasRemyState = true
 					chunk.AwaitingInput = st.AwaitingInput
 				}
-				if st.Thinking != "" {
-					remyThinking = st.Thinking
-				}
+				chunk.ThoughtSteps = AppendNewSteps(chunk.ThoughtSteps, st.Thinking)
 				if len(st.Subagents) > 0 {
 					chunk.Subagents = MergeSubagentActivities(chunk.Subagents, st.Subagents)
 				}
@@ -1620,8 +1617,10 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			}
 		}
 	}
-	if chunk.Thoughts == "" && remyThinking != "" {
-		chunk.Thoughts = remyThinking
+	if chunk.Thoughts == "" {
+		chunk.Thoughts = strings.Join(chunk.ThoughtSteps, "\n\n")
+	} else {
+		chunk.ThoughtSteps = nil
 	}
 	return chunk
 }
@@ -1876,11 +1875,21 @@ func decodeSubagentActivity(data []byte) (SubagentActivity, bool) {
 	return sub, true
 }
 
+// AppendNewSteps는 태스크가 한 단계씩 알리는 생각을 순서대로 모은다. 서버가 같은 단계를 다시 보내면 건너뛴다.
+func AppendNewSteps(steps, incoming []string) []string {
+	for _, step := range incoming {
+		if !slices.Contains(steps, step) {
+			steps = append(steps, step)
+		}
+	}
+	return steps
+}
+
 // statusUpdate는 StatusUpdateResponse 한 건에서 꺼낸 진행 상태다.
 type statusUpdate struct {
 	Text       string
 	GoalTitle  string
-	Thinking   string
+	Thinking   []string
 	Activities []RemoteToolActivity
 	Subagents  []SubagentActivity
 	// AwaitingInput은 HasRemyState가 참일 때만 뜻이 있다. 상태를 싣지 않은 이벤트는 앞선 상태를 바꾸지 않는다.
@@ -1963,8 +1972,8 @@ func decodeStatusUpdateResponseDetail(data []byte) statusUpdate {
 				case 4: // model_thought_summary
 					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
 						step := cleanToolStatusText(string(rf.Bytes), "")
-						if step != "" && !slices.Contains(remyThoughts, step) {
-							remyThoughts = append(remyThoughts, step)
+						if step != "" {
+							remyThoughts = AppendNewSteps(remyThoughts, []string{step})
 						}
 					}
 				case 5: // 태스크 상태. 1번 값 2는 사용자의 답을 기다리며 멈췄다는 뜻이다
@@ -2005,15 +2014,15 @@ func decodeStatusUpdateResponseDetail(data []byte) statusUpdate {
 			}
 		}
 	}
-	out.Thinking = strings.Join(remyThoughts, "\n\n")
+	out.Thinking = remyThoughts
 	if statusText == "" {
 		switch {
 		case remySummary != "":
 			statusText = remySummary
 		case remyTitle != "":
 			statusText = remyTitle
-		case out.Thinking != "":
-			statusText = out.Thinking
+		case len(remyThoughts) > 0:
+			statusText = remyThoughts[len(remyThoughts)-1]
 		}
 	}
 	if len(activities) > 0 && strings.Contains(statusText, "{tool_") {

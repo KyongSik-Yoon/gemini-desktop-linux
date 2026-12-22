@@ -1,6 +1,7 @@
 package robin
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -572,31 +573,133 @@ func TestCallsArrivingWhileClosingAreAnsweredOnTheNextStream(t *testing.T) {
 	}
 }
 
-func TestMergeStreamThoughtsHandlesSubstringAndInterleavedSteps(t *testing.T) {
-	next, delta := mergeStreamThoughts("Checking files and git status", "Checking files")
-	want := "Checking files and git status\n\nChecking files"
-	if next != want || delta != "\n\nChecking files" {
-		t.Fatalf("substring step was swallowed: next=%q delta=%q", next, delta)
+// streamChunks는 ProcessQuery 응답 프레임을 흉내 내 StreamQuery를 돌리고, 화면으로 나간 이벤트와 마지막 결과를 돌려준다.
+func streamChunks(t *testing.T, events ...[]byte) ([]proto.ChatStreamChunk, *proto.ChatStreamChunk) {
+	t.Helper()
+	var body bytes.Buffer
+	for _, ev := range events {
+		stream := proto.NewBuilder()
+		stream.AppendMessage(1, ev)
+		frame := proto.NewBuilder()
+		frame.AppendMessage(1003, stream.Bytes())
+		body.Write(FrameGRPC(frame.Bytes()))
 	}
-
-	dupNext, dupDelta := mergeStreamThoughts(next, "Checking files")
-	if dupNext != next || dupDelta != "" {
-		t.Fatalf("exact duplicate step was not ignored: next=%q delta=%q", dupNext, dupDelta)
+	cli := &Client{
+		cfg:     &config.Config{DeviceID: "DEV-1", Locale: "en-US"},
+		authMgr: newTestAuthManager(t),
+		h2Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Trailer:    http.Header{"Grpc-Status": {"0"}},
+				Body:       io.NopCloser(&body),
+			}, nil
+		})},
 	}
-
-	interleaved, _ := mergeStreamThoughts("Thinking A", "Locating repo")
-	updated, updatedDelta := mergeStreamThoughts(interleaved, "Thinking A and B")
-	wantUpdated := "Thinking A and B\n\nLocating repo"
-	if updated != wantUpdated || updatedDelta != "" {
-		t.Fatalf("interleaved cumulative thought mismatch: next=%q delta=%q", updated, updatedDelta)
+	var got []proto.ChatStreamChunk
+	final, err := cli.StreamQuery(context.Background(), proto.ChatQueryParams{Text: "hi"}, func(ch proto.ChatStreamChunk) error {
+		got = append(got, ch)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	return got, final
+}
 
-	sharedHeading, sharedDelta := mergeStreamThoughts(
-		"**Plan**\n\nI will read the file",
-		"**Plan**\n\nReading a.txt now",
-	)
-	wantShared := "**Plan**\n\nI will read the file\n\nReading a.txt now"
-	if sharedHeading != wantShared || sharedDelta != "\n\nReading a.txt now" {
-		t.Fatalf("shared heading reordered steps: next=%q delta=%q want=%q", sharedHeading, sharedDelta, wantShared)
+// answerEvent는 글과 모델의 생각을, taskEvent는 태스크의 생각 한 단계와 상태를 싣는다.
+func answerEvent(text, thoughts string, state int32) []byte {
+	mr := proto.NewBuilder()
+	for i, s := range []string{text, thoughts} {
+		if s == "" {
+			continue
+		}
+		dt := proto.NewBuilder()
+		dt.AppendString(1, s)
+		if i == 0 {
+			mr.AppendMessage(2, dt.Bytes())
+		} else {
+			th := proto.NewBuilder()
+			th.AppendMessage(1, dt.Bytes())
+			mr.AppendMessage(12, th.Bytes())
+		}
+	}
+	mr.AppendInt32(19, state)
+	ev := proto.NewBuilder()
+	ev.AppendMessage(1, mr.Bytes())
+	return ev.Bytes()
+}
+
+func taskEvent(step string, state int32) []byte {
+	remy := proto.NewBuilder()
+	if step != "" {
+		remy.AppendString(4, step)
+	}
+	if state != 0 {
+		st := proto.NewBuilder()
+		st.AppendInt32(1, state)
+		remy.AppendMessage(5, st.Bytes())
+	}
+	status := proto.NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+	ev := proto.NewBuilder()
+	ev.AppendMessage(6, status.Bytes())
+	return ev.Bytes()
+}
+
+func TestStreamThoughtsKeepEveryStepInOrder(t *testing.T) {
+	cases := []struct {
+		name   string
+		events [][]byte
+		want   string
+	}{
+		{"a later step that starts like the first one is a new step",
+			[][]byte{taskEvent("Reading a file", 4), taskEvent("Checking it", 4), taskEvent("Reading a file again", 4)},
+			"Reading a file\n\nChecking it\n\nReading a file again"},
+		{"a step that starts like the only one before it is a new step",
+			[][]byte{taskEvent("Reading a file", 4), taskEvent("Reading a file again", 4)},
+			"Reading a file\n\nReading a file again"},
+		{"a step that is part of an earlier one is kept, a repeated one is not",
+			[][]byte{taskEvent("Checking files and git status", 4), taskEvent("Checking files", 4), taskEvent("Checking files", 4)},
+			"Checking files and git status\n\nChecking files"},
+		{"steps that share a heading keep their order",
+			[][]byte{taskEvent("**Plan**\n\nI will read the file", 4), taskEvent("**Plan**\n\nReading a.txt now", 4)},
+			"**Plan** I will read the file\n\n**Plan** Reading a.txt now"},
+		{"model thoughts are resent from the start and may be reworded",
+			[][]byte{answerEvent("", "Thinking A", 1), answerEvent("", "Thinking A and B", 1), answerEvent("", "Thinking C", 1)},
+			"Thinking C"},
+		{"model thoughts grow while task steps arrive",
+			[][]byte{answerEvent("", "Thinking A", 1), taskEvent("Locating repo", 4), answerEvent("", "Thinking A and B", 1)},
+			"Thinking A and B\n\nLocating repo"},
+	}
+	for _, tc := range cases {
+		chunks, final := streamChunks(t, tc.events...)
+		if final.Thoughts != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, final.Thoughts, tc.want)
+		}
+		shown := "" // 작업 도구처럼 늘어난 부분을 이어 붙이는 쪽도 같은 글이 되어야 한다
+		for _, ch := range chunks {
+			if ch.ThoughtsDelta != "" {
+				shown += ch.ThoughtsDelta
+			} else if ch.Thoughts != "" {
+				shown = ch.Thoughts
+			}
+		}
+		if shown != tc.want {
+			t.Errorf("%s: pieces add up to %q, want %q", tc.name, shown, tc.want)
+		}
+	}
+}
+
+func TestStreamKeepsOnlyCardsOfTheLatestText(t *testing.T) {
+	const url = "http://googleusercontent.com/action_card_content/"
+	// 닫는 따옴표가 아직 안 온 인용은 카드처럼 보인다.
+	_, final := streamChunks(t, answerEvent("Use `"+url+"1 as is", "", 1), answerEvent("Use `"+url+"1 as is`.", "", 2))
+	if len(final.ActionCards) != 0 || final.Text != "Use `"+url+"1 as is`." {
+		t.Fatalf("a quoted URL became a card: %+v %q", final.ActionCards, final.Text)
+	}
+	_, final = streamChunks(t, answerEvent("Done\n\n"+url+"42", "", 2), taskEvent("", 1))
+	if len(final.ActionCards) != 1 || final.ActionCards[0].ID != "42" {
+		t.Fatalf("a later event without text dropped the card: %+v", final.ActionCards)
 	}
 }
