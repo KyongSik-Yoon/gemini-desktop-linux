@@ -452,3 +452,23 @@ func TestExecuteRemoteToolsProactiveRetriesUntilSessionReady(t *testing.T) {
 		t.Fatalf("예상 연결 시도 횟수 불일치: got=%d want=4", got)
 	}
 }
+
+func TestMergeStreamThoughtsHandlesSubstringAndInterleavedSteps(t *testing.T) {
+	next, delta := mergeStreamThoughts("Checking files and git status", "Checking files")
+	want := "Checking files and git status\n\nChecking files"
+	if next != want || delta != "\n\nChecking files" {
+		t.Fatalf("substring step was swallowed: next=%q delta=%q", next, delta)
+	}
+
+	dupNext, dupDelta := mergeStreamThoughts(next, "Checking files")
+	if dupNext != next || dupDelta != "" {
+		t.Fatalf("exact duplicate step was not ignored: next=%q delta=%q", dupNext, dupDelta)
+	}
+
+	interleaved, _ := mergeStreamThoughts("Thinking A", "Locating repo")
+	updated, updatedDelta := mergeStreamThoughts(interleaved, "Thinking A and B")
+	wantUpdated := "Thinking A and B\n\nLocating repo"
+	if updated != wantUpdated || updatedDelta != "" {
+		t.Fatalf("interleaved cumulative thought mismatch: next=%q delta=%q", updated, updatedDelta)
+	}
+}

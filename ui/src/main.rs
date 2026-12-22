@@ -5131,6 +5131,11 @@ impl App {
                     StreamEvent::Error(err) => {
                         self.flush_dirty_stream_markdown();
                         self.finish_stream_timer();
+                        if let Some(last) = self.messages.last_mut()
+                            && last.role == Role::Model
+                        {
+                            last.awaiting_input = false;
+                        }
                         self.is_streaming = false;
                         self.stream_abort_handle = None;
                         self.stream_had_attachments = false;
@@ -5156,6 +5161,7 @@ impl App {
                     && last.role == Role::Model
                 {
                     last.aborted = true;
+                    last.awaiting_input = false;
                 }
                 if let Some(conv_id) = self.active_conv_id.clone()
                     && !self.streaming_req_id.is_empty()
@@ -8684,7 +8690,7 @@ mod url_safety_tests {
             "Thinking line 1\nThinking line 2\nThinking line 3\nThinking line 4".into(),
             "Gemini".into(),
         );
-        answer.thoughts_expanded = true;
+        answer.thoughts_expanded = Some(true);
         answer.tool_activities = serde_json::from_value(serde_json::json!([
             {"id": "t1", "name": "run_command", "action": "run", "summary": "cargo test", "tool_name": "run_command"}
         ]))
@@ -8781,6 +8787,8 @@ mod url_safety_tests {
                     artifacts: Vec::new(),
                     follow_up: None,
                     elicitations: None,
+                    action_cards: Vec::new(),
+                    awaiting_input: false,
                     is_scheduled_run: false,
                     scheduled_title: String::new(),
                     aborted: false,

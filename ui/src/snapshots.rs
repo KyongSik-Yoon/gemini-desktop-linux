@@ -213,6 +213,10 @@ fn 채팅_화면_스냅샷() {
         sample_chat(&mut app);
         shoot(&app, &format!("chat-{tag}"));
 
+        let mut ac_app = sample_app(mode);
+        sample_action_card_chat(&mut ac_app, true);
+        shoot(&ac_app, &format!("chat-action-card-{tag}"));
+
         app.error_banner = Some("스트리밍 오류: 연결이 끊어졌습니다".into());
         app.toast = Some(("클립보드에 복사했습니다".into(), 3));
         shoot(&app, &format!("chat-banner-toast-{tag}"));
@@ -698,4 +702,125 @@ fn 좁은_창에서도_보내기_버튼이_눌리지_않는다() {
         assert_eq!((send.width, send.height), (34.0, 34.0), "창 폭 {width}");
         assert!(send.x + send.width <= width, "창 폭 {width}: 화면 밖으로 나감");
     }
+}
+
+fn sample_action_card_chat(app: &mut App, awaiting: bool) {
+    app.locale = Locale::En;
+    app.active_conv_id = Some("c_action_card".into());
+    app.active_title = "Action Card Check".into();
+    app.messages.push(ChatMessage::user(
+        "Run the cleanup script".into(),
+        Vec::new(),
+    ));
+    let mut answer = ChatMessage::model(
+        "I prepared the requested local actions.".into(),
+        "Inspecting workspace files\n\nPreparing tool call for approval".into(),
+        "Gemini 3 Pro".into(),
+    );
+    answer.thoughts_expanded = Some(true);
+    answer.worked_secs = Some(5);
+    answer.tool_activities = de(json!([
+        {"id": "t1", "name": "run_command", "action": "Run", "summary": "cargo test --quiet", "tool_name": "run_command"},
+        {"id": "t2", "name": "write_to_file", "action": "Write", "summary": "README.md", "tool_name": "write_to_file"}
+    ]));
+    answer.action_cards = de(json!([{"id": "card_123"}]));
+    answer.awaiting_input = awaiting;
+    app.messages.push(answer);
+}
+
+#[test]
+fn action_card_click_and_state_guards() {
+    let settings = || iced_test::core::Settings {
+        default_font: font_regular(),
+        ..Default::default()
+    };
+
+    let mut app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut app, true);
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        sim.click("Worked for 5s").expect("click Worked for 5s");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::ToggleMessageThoughts(1))));
+        for m in msgs {
+            let _ = app.update(m);
+        }
+        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
+    }
+
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        sim.click("Approve & continue")
+            .expect("click Approve & continue");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::ApproveActionCard(1))));
+        for m in msgs {
+            let _ = app.update(m);
+        }
+        assert!(!app.messages[1].awaiting_input);
+        assert!(app.is_streaming);
+    }
+
+    let mut cancel_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut cancel_app, true);
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            cancel_app.view(window::Id::unique()),
+        );
+        sim.click("Cancel").expect("click Cancel");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::CancelActionCard(1))));
+        for m in msgs {
+            let _ = cancel_app.update(m);
+        }
+        assert!(!cancel_app.messages[1].awaiting_input);
+        assert!(cancel_app.is_streaming);
+    }
+
+    let mut resolved = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut resolved, false);
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            resolved.view(window::Id::unique()),
+        );
+        assert!(sim.click("Approve & continue").is_err());
+        assert!(sim.click("Cancel").is_err());
+    }
+
+    let mut err_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut err_app, true);
+    err_app.is_streaming = true;
+    err_app.stream_seq = 9;
+    let _ = err_app.update(crate::Message::StreamReceived(
+        9,
+        crate::ipc::StreamEvent::Error("network reset".into()),
+    ));
+    assert!(!err_app.is_streaming);
+    assert!(!err_app.messages[1].awaiting_input);
+
+    let mut abort_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut abort_app, true);
+    abort_app.is_streaming = true;
+    let _ = abort_app.update(crate::Message::AbortStream);
+    assert!(!abort_app.is_streaming);
+    assert!(abort_app.messages[1].aborted);
+    assert!(!abort_app.messages[1].awaiting_input);
 }

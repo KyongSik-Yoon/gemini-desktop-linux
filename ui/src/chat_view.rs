@@ -2261,7 +2261,7 @@ impl App {
                             );
                         }
 
-                        if !is_streaming_here && is_last {
+                        if active_awaiting_input && !is_streaming_here {
                             let approve_btn = button(
                                 row![
                                     Icon::Check.view(14.0, accent),

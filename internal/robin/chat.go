@@ -699,18 +699,7 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 						final.Text = ch.Text
 					}
 					if ch.Thoughts != "" {
-						switch {
-						case strings.HasPrefix(ch.Thoughts, prevThoughts):
-							ch.ThoughtsDelta = ch.Thoughts[len(prevThoughts):]
-						case prevThoughts != "" && strings.Contains(prevThoughts, ch.Thoughts):
-							ch.Thoughts = prevThoughts
-							ch.ThoughtsDelta = ""
-						case prevThoughts != "":
-							ch.ThoughtsDelta = "\n\n" + ch.Thoughts
-							ch.Thoughts = prevThoughts + ch.ThoughtsDelta
-						default:
-							ch.ThoughtsDelta = ch.Thoughts
-						}
+						ch.Thoughts, ch.ThoughtsDelta = mergeStreamThoughts(prevThoughts, ch.Thoughts)
 						prevThoughts = ch.Thoughts
 						final.Thoughts = ch.Thoughts
 					}
@@ -773,6 +762,66 @@ func mergeToolActivities(dst, incoming []proto.RemoteToolActivity) []proto.Remot
 		}
 	}
 	return dst
+}
+
+func mergeStreamThoughts(prev, incoming string) (string, string) {
+	if incoming == "" {
+		return prev, ""
+	}
+	if prev == "" {
+		return incoming, incoming
+	}
+	if strings.HasPrefix(incoming, prev) {
+		return incoming, incoming[len(prev):]
+	}
+
+	prevParts := splitThoughtSteps(prev)
+	incomingParts := splitThoughtSteps(incoming)
+	if len(incomingParts) == 0 {
+		return prev, ""
+	}
+
+	if len(incomingParts) == 1 && containsExactString(prevParts, incomingParts[0]) {
+		return prev, ""
+	}
+
+	if len(prevParts) > 0 && strings.HasPrefix(incoming, prevParts[0]) && incoming != prevParts[0] {
+		prevParts[0] = incoming
+		return strings.Join(prevParts, "\n\n"), ""
+	}
+
+	var added []string
+	for _, step := range incomingParts {
+		if !containsExactString(prevParts, step) && !containsExactString(added, step) {
+			added = append(added, step)
+		}
+	}
+	if len(added) == 0 {
+		return prev, ""
+	}
+	delta := "\n\n" + strings.Join(added, "\n\n")
+	return prev + delta, delta
+}
+
+func splitThoughtSteps(raw string) []string {
+	parts := strings.Split(raw, "\n\n")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func containsExactString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeTurnArtifacts(dst, incoming []proto.TurnArtifact) []proto.TurnArtifact {

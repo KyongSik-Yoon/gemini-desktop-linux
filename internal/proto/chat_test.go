@@ -904,3 +904,32 @@ func TestDecodeClientGenerateResponseRemyStateAndThinking(t *testing.T) {
 		t.Fatalf("unexpected paused remy flags: has=%v awaiting=%v", chunks[0].HasRemyState, chunks[0].AwaitingInput)
 	}
 }
+
+func TestExtractActionCardsHandlesPunctuationAndParentheses(t *testing.T) {
+	httpPrefix := "http://" + "googleusercontent.com/action_card_content/"
+	httpsPrefix := "https://" + "googleusercontent.com/action_card_content/"
+
+	cleaned, cards := extractActionCards("See " + httpPrefix + "12345.")
+	if cleaned != "See ." {
+		t.Fatalf("expected trailing period preserved, got %q", cleaned)
+	}
+	if len(cards) != 1 || cards[0].ID != "12345" || cards[0].URL != httpPrefix+"12345" {
+		t.Fatalf("unexpected cards for trailing period: %+v", cards)
+	}
+
+	cleanedParen, cardsParen := extractActionCards("Check (" + httpsPrefix + "card.v1)")
+	if cleanedParen != "Check ()" {
+		t.Fatalf("expected balanced parentheses preserved, got %q", cleanedParen)
+	}
+	if len(cardsParen) != 1 || cardsParen[0].ID != "card.v1" {
+		t.Fatalf("unexpected cards for parenthesized url: %+v", cardsParen)
+	}
+
+	cleanedLink, cardsLink := extractActionCards("Run [Approval](" + httpsPrefix + "card_2) now")
+	if cleanedLink != "Run  now" {
+		t.Fatalf("expected markdown link removed cleanly, got %q", cleanedLink)
+	}
+	if len(cardsLink) != 1 || cardsLink[0].ID != "card_2" {
+		t.Fatalf("unexpected cards for markdown link: %+v", cardsLink)
+	}
+}

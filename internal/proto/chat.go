@@ -17,7 +17,7 @@ var (
 	elicitationItemRe       = regexp.MustCompile(`(?s)<Elicitation\b([^>]*?)/>`)
 	xmlAttrRe               = regexp.MustCompile(`([A-Za-z0-9_:-]+)\s*=\s*"([^"]*)"`)
 	incompleteInteractiveRe = regexp.MustCompile(`(?m)(?:^|\n)[ \t]*<ElicitationsGroup(?:\s+[^>]*)?>\s*(?:<[\s\S]*)?$|(?s)<(?:FollowUp|ElicitationsGroup|Elicitation)\b[^<>]*$`)
-	actionCardPlaceholderRe = regexp.MustCompile(`(?:\!?\[[^\]]*\]\()?(https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_.-]+))\)?`)
+	actionCardPlaceholderRe = regexp.MustCompile(`(?:\!?\[[^\]]*\]\((https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*))\)|(https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)))`)
 	excessiveNewlinesRe     = regexp.MustCompile(`\n{3,}`)
 )
 
@@ -1029,14 +1029,18 @@ func extractActionCards(raw string) (string, []ActionCard) {
 	seen := make(map[string]struct{})
 	var cards []ActionCard
 	cleaned, _ := replaceOutsideCodeWithRanges(raw, codeRanges, actionCardPlaceholderRe, func(_ string, sub []string) string {
-		if len(sub) >= 3 {
-			cardURL := strings.TrimSpace(sub[1])
-			cardID := strings.TrimSpace(sub[2])
-			if cardID != "" {
-				if _, ok := seen[cardID]; !ok {
-					seen[cardID] = struct{}{}
-					cards = append(cards, ActionCard{ID: cardID, URL: cardURL})
-				}
+		var cardURL, cardID string
+		if len(sub) >= 3 && sub[2] != "" {
+			cardURL = strings.TrimSpace(sub[1])
+			cardID = strings.TrimSpace(sub[2])
+		} else if len(sub) >= 5 && sub[4] != "" {
+			cardURL = strings.TrimSpace(sub[3])
+			cardID = strings.TrimSpace(sub[4])
+		}
+		if cardID != "" {
+			if _, ok := seen[cardID]; !ok {
+				seen[cardID] = struct{}{}
+				cards = append(cards, ActionCard{ID: cardID, URL: cardURL})
 			}
 		}
 		return ""
