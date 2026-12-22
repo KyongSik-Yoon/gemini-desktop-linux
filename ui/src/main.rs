@@ -375,6 +375,13 @@ fn merge_subagents(dst: &mut Vec<SubagentActivity>, incoming: &[SubagentActivity
             }
         });
         if let Some(cur) = existing {
+            if cur.completed && item.state == SubagentActivity::RUNNING {
+                // 끝났던 도우미가 새 일을 시작했다. 지난 일의 결과를 새 일의 결과로 보이게 두지 않는다.
+                cur.completed = false;
+                cur.outcome.clear();
+                cur.summary.clear();
+                cur.status_text.clear();
+            }
             if !item.conversation_id.is_empty() {
                 cur.conversation_id = item.conversation_id.clone();
             }
@@ -391,6 +398,10 @@ fn merge_subagents(dst: &mut Vec<SubagentActivity>, incoming: &[SubagentActivity
                 cur.thought_summary = item.thought_summary.clone();
             }
             cur.completed = cur.completed || item.completed;
+            if !item.outcome.is_empty() {
+                cur.outcome = item.outcome.clone();
+            }
+            cur.local = cur.local || item.local;
             if item.state != 0 {
                 cur.state = item.state;
             }
@@ -414,15 +425,38 @@ fn merge_subagents(dst: &mut Vec<SubagentActivity>, incoming: &[SubagentActivity
 }
 
 /// 대화 턴 재조회(`TurnsLoaded`) 전후로 보존할 모델 메시지별 접기/펴기 UI 상태.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MessageExpandState {
     tools_expanded: Option<bool>,
     thoughts_expanded: bool,
+    /// 펼친 도우미 카드의 대화 번호. 다시 읽으면 카드 순서가 바뀔 수 있어 자리로 기억하지 않는다.
+    subagents: Vec<String>,
 }
 
 impl MessageExpandState {
-    fn has_override(self) -> bool {
-        self.tools_expanded.is_some() || self.thoughts_expanded
+    fn of(m: &ChatMessage) -> Self {
+        Self {
+            tools_expanded: m.tools_expanded,
+            thoughts_expanded: m.thoughts_expanded,
+            subagents: m
+                .expanded_subagents
+                .iter()
+                .filter_map(|&i| m.subagents.get(i))
+                .map(|sub| sub.conversation_id.clone())
+                .collect(),
+        }
+    }
+
+    fn has_override(&self) -> bool {
+        self.tools_expanded.is_some() || self.thoughts_expanded || !self.subagents.is_empty()
+    }
+
+    fn apply_to(&self, m: &mut ChatMessage) {
+        m.tools_expanded = self.tools_expanded;
+        m.thoughts_expanded = self.thoughts_expanded;
+        m.expanded_subagents = (0..m.subagents.len())
+            .filter(|&i| self.subagents.contains(&m.subagents[i].conversation_id))
+            .collect();
     }
 }
 
@@ -438,24 +472,23 @@ impl ExpandedStateSnapshot {
     fn capture(messages: &[ChatMessage]) -> Self {
         let has_any_override = messages.iter().any(|m| {
             m.role == Role::Model
-                && (m.tools_expanded.is_some() || m.thoughts_expanded)
+                && (m.tools_expanded.is_some()
+                    || m.thoughts_expanded
+                    || !m.expanded_subagents.is_empty())
         });
         if !has_any_override {
             return Self::default();
         }
         let mut snap = Self::default();
         for m in messages.iter().filter(|m| m.role == Role::Model) {
-            let state = MessageExpandState {
-                tools_expanded: m.tools_expanded,
-                thoughts_expanded: m.thoughts_expanded,
-            };
+            let state = MessageExpandState::of(m);
             let has_id = !m.response_id.is_empty() || !m.request_id.is_empty();
             if state.has_override() {
                 if !m.response_id.is_empty() {
-                    snap.by_response_id.insert(m.response_id.clone(), state);
+                    snap.by_response_id.insert(m.response_id.clone(), state.clone());
                 }
                 if !m.request_id.is_empty() {
-                    snap.by_request_id.insert(m.request_id.clone(), state);
+                    snap.by_request_id.insert(m.request_id.clone(), state.clone());
                 }
             }
             snap.by_model_ordinal.push((has_id, state));
@@ -468,25 +501,25 @@ impl ExpandedStateSnapshot {
         response_id: &str,
         request_id: &str,
         model_ordinal: usize,
-    ) -> Option<MessageExpandState> {
+    ) -> Option<&MessageExpandState> {
         if self.by_model_ordinal.is_empty() {
             return None;
         }
         if !response_id.is_empty()
             && let Some(st) = self.by_response_id.get(response_id)
         {
-            return Some(*st);
+            return Some(st);
         }
         if !request_id.is_empty()
             && let Some(st) = self.by_request_id.get(request_id)
         {
-            return Some(*st);
+            return Some(st);
         }
         let new_has_id = !response_id.is_empty() || !request_id.is_empty();
         self.by_model_ordinal
             .get(model_ordinal)
             .and_then(|(old_has_id, st)| {
-                (st.has_override() && (!new_has_id || !*old_has_id)).then_some(*st)
+                (st.has_override() && (!new_has_id || !*old_has_id)).then_some(st)
             })
     }
 }
@@ -3590,8 +3623,7 @@ impl App {
                             &m.request_id,
                             model_ordinal,
                         ) {
-                            m.tools_expanded = prev.tools_expanded;
-                            m.thoughts_expanded = prev.thoughts_expanded;
+                            prev.apply_to(&mut m);
                         }
                         model_ordinal += 1;
                         self.messages.push(m);
@@ -5210,6 +5242,9 @@ impl App {
                     && last.role == Role::Model
                 {
                     last.aborted = true;
+                    for sub in &mut last.subagents {
+                        sub.stop_with_parent();
+                    }
                 }
                 if let Some(conv_id) = self.active_conv_id.clone()
                     && !self.streaming_req_id.is_empty()
@@ -8724,5 +8759,87 @@ mod url_safety_tests {
 
         let _ = app.update(Message::ToggleSubagentCard(0, 5));
         assert!(!app.messages[0].expanded_subagents.contains(&5));
+    }
+
+    fn subagent(value: serde_json::Value) -> crate::ipc::SubagentActivity {
+        serde_json::from_value(value).expect("도우미 카드")
+    }
+
+    #[test]
+    fn 끝난_도우미에게_새_일을_시키면_카드가_다시_돈다() {
+        use crate::ipc::SubagentLook;
+        use crate::merge_subagents;
+        use serde_json::json;
+
+        let mut cards = Vec::new();
+        merge_subagents(&mut cards, &[subagent(json!({"conversation_id": "h", "title": "정리", "state": 1}))]);
+        assert_eq!(cards[0].look(), SubagentLook::Running);
+        merge_subagents(&mut cards, &[subagent(json!({
+            "conversation_id": "h", "state": 2, "completed": true, "outcome": "failed", "status_text": "거절됨"
+        }))]);
+        assert_eq!(cards[0].look(), SubagentLook::Failed);
+
+        merge_subagents(&mut cards, &[subagent(json!({"conversation_id": "h", "state": 1}))]);
+        assert_eq!(cards[0].look(), SubagentLook::Running);
+        assert!(cards[0].status_text.is_empty(), "지난 일의 오류가 남으면 안 됨");
+        merge_subagents(&mut cards, &[subagent(json!({
+            "conversation_id": "h", "state": 2, "completed": true, "summary": "끝"
+        }))]);
+        assert_eq!(cards[0].look(), SubagentLook::Done);
+        assert_eq!((cards.len(), cards[0].title.as_str(), cards[0].summary.as_str()), (1, "정리", "끝"));
+
+        // 끝난 뒤에 늦게 온 소식은 카드를 다시 돌리지 않는다.
+        merge_subagents(&mut cards, &[subagent(json!({"conversation_id": "h", "status_text": "읽는 중"}))]);
+        assert_eq!(cards[0].look(), SubagentLook::Done);
+    }
+
+    #[test]
+    fn 답을_멈추면_이_pc에서_돌던_도우미만_멈춘_모습이_된다() {
+        use crate::ipc::SubagentLook::{Done, Failed, Running, Stopped};
+        use serde_json::json;
+
+        let (mut app, _) = App::new(true);
+        let running = json!({"conversation_id": "r", "state": 1, "local": true, "status_text": "읽는 중"});
+        let mut old = ChatMessage::model(String::new(), String::new(), String::new());
+        old.subagents.push(subagent(running.clone()));
+        let mut last = ChatMessage::model(String::new(), String::new(), String::new());
+        last.subagents = vec![
+            subagent(json!({"conversation_id": "d", "local": true, "completed": true, "summary": "끝"})),
+            subagent(running),
+            subagent(json!({"conversation_id": "f", "local": true, "completed": true, "outcome": "failed"})),
+            subagent(json!({"conversation_id": "cloud"})),
+        ];
+        app.messages = vec![old, last];
+        app.is_streaming = true;
+        let _ = app.update(Message::AbortStream);
+        let looks: Vec<_> = app.messages[1].subagents.iter().map(|s| s.look()).collect();
+        assert_eq!(looks, [Done, Stopped, Failed, Running]);
+        assert!(!app.messages[0].subagents[0].completed, "지난 답의 도우미는 건드리지 않는다");
+    }
+
+    #[test]
+    fn 대화를_다시_읽어도_펼친_도우미_카드는_펼쳐져_있다() {
+        use serde_json::json;
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c".into());
+        let load = |app: &mut App, subagents: serde_json::Value| {
+            let turns = serde_json::from_value(json!({"turns": [
+                {"request_id": "r1", "user_text": "하나", "model_text": "네", "timestamp_unix": 1},
+                {"request_id": "r2", "user_text": "둘", "model_text": "", "timestamp_unix": 2, "subagents": subagents},
+            ]}))
+            .expect("턴 목록");
+            let seq = app.conv_load_seq;
+            let _ = app.update(Message::TurnsLoaded(seq, "c".into(), Ok(turns)));
+        };
+        load(&mut app, json!([{"conversation_id": "a"}, {"conversation_id": "b"}]));
+        assert_eq!(app.messages.len(), 4);
+        let _ = app.update(Message::ToggleSubagentCard(3, 1));
+        load(&mut app, json!([{"conversation_id": "b"}, {"conversation_id": "new"}, {"conversation_id": "a"}]));
+        assert_eq!(app.messages[3].expanded_subagents, [0].into(), "순서가 바뀌어도 같은 카드가 펼쳐져야 한다");
+        assert!(app.messages[1].expanded_subagents.is_empty());
+        let _ = app.update(Message::ToggleSubagentCard(3, 0));
+        load(&mut app, json!([{"conversation_id": "b"}]));
+        assert!(app.messages[3].expanded_subagents.is_empty(), "접은 카드는 접혀 있어야 한다");
     }
 }

@@ -1,6 +1,7 @@
 use crate::glow::WelcomeGlow;
-use crate::i18n::t;
+use crate::i18n::{Locale, t};
 use crate::icons::{Icon, sparkle_color};
+use crate::ipc::{SubagentActivity, SubagentLook};
 use crate::markdown_view;
 use crate::selectable_text::{SelectableArea, selectable_text};
 use crate::theme::{AppTheme, font_medium, font_regular, font_semibold, mix};
@@ -50,6 +51,59 @@ pub(crate) fn format_error_banner_text(err: &str) -> Cow<'_, str> {
         Cow::Owned(format!("{trimmed}…"))
     } else {
         Cow::Owned(trimmed.to_string())
+    }
+}
+
+/// 도우미 묶음 전체의 모습. 하나라도 돌고 있으면 도는 중이다.
+fn subagents_look(subagents: &[SubagentActivity]) -> SubagentLook {
+    let any = |look| subagents.iter().any(|sub| sub.look() == look);
+    [
+        SubagentLook::Running,
+        SubagentLook::Failed,
+        SubagentLook::Stopped,
+    ]
+    .into_iter()
+    .find(|&look| any(look))
+    .unwrap_or(SubagentLook::Done)
+}
+
+fn subagent_status_icon(look: SubagentLook, pal: &AppTheme) -> Element<'static, Message> {
+    let accent = pal.accent;
+    match look {
+        // 다른 아이콘과 폭이 같아야 끝나는 순간 제목이 옆으로 밀리지 않는다.
+        SubagentLook::Running => container(
+            container(space::horizontal())
+                .width(Length::Fixed(8.0))
+                .height(Length::Fixed(8.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(accent)),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+        )
+        .center_x(Length::Fixed(12.0))
+        .into(),
+        SubagentLook::Done => Icon::Check.view(12.0, pal.success).into(),
+        SubagentLook::Stopped => Icon::Stop.view(12.0, pal.text_muted).into(),
+        SubagentLook::Failed => Icon::Close.view(12.0, pal.danger).into(),
+    }
+}
+
+/// 카드 제목 아래 한 줄. 멈추거나 실패한 카드에 하던 일이 그대로 적혀 있으면 아직 도는 것처럼 보인다.
+fn subagent_subtitle(sub: &SubagentActivity, look: SubagentLook, loc: Locale) -> Cow<'_, str> {
+    let status = sub.status_text.as_str();
+    match look {
+        SubagentLook::Stopped => t(loc, "중지됨").into(),
+        SubagentLook::Failed if !status.is_empty() => {
+            format!("{}: {status}", t(loc, "실패")).into()
+        }
+        SubagentLook::Failed => t(loc, "실패").into(),
+        SubagentLook::Done if !sub.summary.is_empty() => sub.summary.as_str().into(),
+        SubagentLook::Running if status.is_empty() => t(loc, "작업 중").into(),
+        SubagentLook::Running | SubagentLook::Done => status.into(),
     }
 }
 
@@ -2034,32 +2088,15 @@ impl App {
                 if !msg.subagents.is_empty() {
                     let bg_composer = pal.bg_composer;
                     let sub_count = msg.subagents.len();
-                    let any_running = is_streaming_here && msg.subagents.iter().any(|s| !s.completed);
                     let header_label = match loc {
                         crate::i18n::Locale::Ko => format!("서브에이전트 {sub_count}개"),
                         crate::i18n::Locale::En => format!("Subagents ({sub_count})"),
                         crate::i18n::Locale::Ja => format!("サブエージェント {sub_count}件"),
                         crate::i18n::Locale::Zh => format!("子智能体 ({sub_count})"),
                     };
-                    let header_status_icon: Element<'_, Message> = if any_running {
-                        container(space::horizontal())
-                            .width(Length::Fixed(8.0))
-                            .height(Length::Fixed(8.0))
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(accent)),
-                                border: Border {
-                                    radius: 4.0.into(),
-                                    ..Border::default()
-                                },
-                                ..container::Style::default()
-                            })
-                            .into()
-                    } else {
-                        Icon::Check.view(12.0, success).into()
-                    };
                     let mut sub_section = column![
                         row![
-                            header_status_icon,
+                            subagent_status_icon(subagents_look(&msg.subagents), pal),
                             text(header_label)
                                 .size(12.0)
                                 .font(font_medium())
@@ -2078,31 +2115,8 @@ impl App {
                         } else {
                             t(loc, "서브에이전트")
                         };
-                        let subtitle = if sub.completed && !sub.summary.is_empty() {
-                            sub.summary.as_str()
-                        } else if !sub.status_text.is_empty() {
-                            sub.status_text.as_str()
-                        } else if !sub.completed {
-                            t(loc, "작업 중")
-                        } else {
-                            ""
-                        };
-                        let card_status_icon: Element<'_, Message> = if sub.completed {
-                            Icon::Check.view(12.0, success).into()
-                        } else {
-                            container(space::horizontal())
-                                .width(Length::Fixed(8.0))
-                                .height(Length::Fixed(8.0))
-                                .style(move |_| container::Style {
-                                    background: Some(Background::Color(accent)),
-                                    border: Border {
-                                        radius: 4.0.into(),
-                                        ..Border::default()
-                                    },
-                                    ..container::Style::default()
-                                })
-                                .into()
-                        };
+                        let look = sub.look();
+                        let subtitle = subagent_subtitle(sub, look, loc);
                         let chevron = if expanded {
                             Icon::ChevronUp.view(14.0, text_muted)
                         } else {
@@ -2118,13 +2132,13 @@ impl App {
                         .width(Fill);
                         if !subtitle.is_empty() {
                             title_col = title_col.push(
-                                text(truncate_single_line(subtitle, 72))
+                                text(truncate_single_line(&subtitle, 72))
                                     .size(12.0)
                                     .color(text_secondary),
                             );
                         }
                         let card_header = button(
-                            row![card_status_icon, title_col, chevron]
+                            row![subagent_status_icon(look, pal), title_col, chevron]
                                 .spacing(8)
                                 .align_y(Alignment::Center)
                                 .width(Fill),
@@ -2715,4 +2729,26 @@ fn is_passive_web_search_status(status: &str) -> bool {
     s.eq_ignore_ascii_case("searching the web")
         || s.eq_ignore_ascii_case("google search")
         || s == "웹 검색 중"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 도우미_카드는_어떻게_끝났는지_알려_준다() {
+        use serde_json::json;
+        let card = |v: serde_json::Value| -> SubagentActivity { serde_json::from_value(v).unwrap() };
+        let running = card(json!({"conversation_id": "1"}));
+        let done = card(json!({"conversation_id": "2", "completed": true, "summary": "끝", "status_text": "읽는 중"}));
+        let stopped = card(json!({"conversation_id": "3", "completed": true, "outcome": "stopped", "status_text": "읽는 중"}));
+        let failed = card(json!({"conversation_id": "4", "completed": true, "outcome": "failed", "status_text": "거절됨"}));
+        let line = |sub: &SubagentActivity| subagent_subtitle(sub, sub.look(), Locale::Ko).into_owned();
+        assert_eq!([&running, &done, &stopped, &failed].map(line), ["작업 중", "끝", "중지됨", "실패: 거절됨"]);
+
+        assert_eq!(subagents_look(std::slice::from_ref(&done)), SubagentLook::Done);
+        assert_eq!(subagents_look(&[done.clone(), stopped.clone()]), SubagentLook::Stopped);
+        assert_eq!(subagents_look(&[stopped.clone(), failed.clone(), done.clone()]), SubagentLook::Failed);
+        assert_eq!(subagents_look(&[failed, stopped, running, done]), SubagentLook::Running);
+    }
 }

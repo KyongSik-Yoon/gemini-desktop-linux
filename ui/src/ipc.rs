@@ -927,8 +927,47 @@ pub struct SubagentActivity {
     pub completed: bool,
     #[serde(default)]
     pub state: i32,
+    /// "stopped"나 "failed". 잘 끝났거나 아직 도는 중이면 비어 있다.
+    #[serde(default)]
+    pub outcome: String,
+    /// 이 PC의 데몬이 맡긴 도우미. 구글 쪽에서 도는 도우미는 답을 멈춰도 계속 돈다.
+    #[serde(default)]
+    pub local: bool,
     #[serde(default)]
     pub tool_activities: Vec<RemoteToolActivity>,
+}
+
+/// 도우미 카드를 어떤 모습으로 보여 줄지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentLook {
+    Running,
+    Done,
+    Stopped,
+    Failed,
+}
+
+impl SubagentActivity {
+    /// 도우미가 새 일을 시작했을 때 데몬이 보내는 `state`.
+    pub const RUNNING: i32 = 1;
+    const STOPPED: &'static str = "stopped";
+    const FAILED: &'static str = "failed";
+
+    pub fn look(&self) -> SubagentLook {
+        match self.outcome.as_str() {
+            _ if !self.completed => SubagentLook::Running,
+            Self::STOPPED => SubagentLook::Stopped,
+            Self::FAILED => SubagentLook::Failed,
+            _ => SubagentLook::Done,
+        }
+    }
+
+    /// 답을 멈출 때 함께 멈추는 도우미를 멈춘 모습으로 바꾼다.
+    pub fn stop_with_parent(&mut self) {
+        if self.local && !self.completed {
+            self.completed = true;
+            self.outcome = Self::STOPPED.into();
+        }
+    }
 }
 
 #[allow(dead_code)]

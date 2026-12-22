@@ -1353,6 +1353,7 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
         ),
         "중지" => ("Stop", "停止", "停止"),
         "실패" => ("Failed", "失敗", "失败"),
+        "중지됨" => ("Stopped", "停止しました", "已停止"),
 
         // 컴퓨터 사용
         "컴퓨터 사용" => (
