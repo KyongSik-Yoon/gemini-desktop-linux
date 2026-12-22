@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 	"github.com/sam/gemini-remote-linux/internal/robin"
 )
 
-func newTestCards(t *testing.T, latestTurn func(ctx context.Context, parent string) string) *subagentCards {
+func newTestCards(t *testing.T, latestTurn func(ctx context.Context, parent string) (string, bool)) *subagentCards {
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	c := newSubagentCards(newWorkspaceStore(), latestTurn)
@@ -141,7 +142,7 @@ func TestSubagentCardsReachTheLiveAnswerAndThePastChat(t *testing.T) {
 }
 
 func TestSubagentCardsAcrossTurns(t *testing.T) {
-	c := newTestCards(t, func(context.Context, string) string { return "" })
+	c := newTestCards(t, func(context.Context, string) (string, bool) { return "", false })
 	noSend := func(string, []proto.SubagentActivity) error { return nil }
 
 	first := c.openStream(t.Context(), false, noSend)
@@ -192,14 +193,14 @@ func TestSubagentCardsAcrossTurns(t *testing.T) {
 func TestSubagentCardsForChatsStartedElsewhere(t *testing.T) {
 	var mu sync.Mutex
 	turn, asked := "", 0
-	c := newTestCards(t, func(_ context.Context, parent string) string {
+	c := newTestCards(t, func(_ context.Context, parent string) (string, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		asked++
 		if parent != "c_phone" {
-			return "r_other"
+			return "r_other", true
 		}
-		return turn
+		return turn, true
 	})
 	setTurn := func(id string) { mu.Lock(); turn = id; mu.Unlock() }
 
@@ -223,7 +224,7 @@ func TestSubagentCardsForChatsStartedElsewhere(t *testing.T) {
 }
 
 func TestSubagentCardsSurviveARestart(t *testing.T) {
-	c := newTestCards(t, func(context.Context, string) string { return "r_1" })
+	c := newTestCards(t, func(context.Context, string) (string, bool) { return "r_1", true })
 	for i := range maxSubagentCards - 1 { // 오래전에 끝난 카드로 거의 채워 둔다
 		c.list = append(c.list, &subagentCard{Parent: "c_old", Turn: "r_old", Activity: proto.SubagentActivity{ConversationID: fmt.Sprintf("c_old%d", i), Completed: true}})
 	}
@@ -462,14 +463,14 @@ func TestDeletingAParentWithOnlySharedCardsStopsWorkersAndKeepsSharedChild(t *te
 func TestSubagentCardsDoNotBindRestartedChildToCompletedTurn(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
-	c := newTestCards(t, func(context.Context, string) string {
+	c := newTestCards(t, func(context.Context, string) (string, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls++
 		if calls <= 3 {
-			return "r_1"
+			return "r_1", calls == 1
 		}
-		return "r_2"
+		return "r_2", true
 	})
 	c.open("c_phone", "c_h", "메일 찾기", false)
 	waitFor(t, "첫 턴 카드", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
@@ -493,11 +494,11 @@ func TestSubagentCardsDoNotBindRestartedChildToCompletedTurn(t *testing.T) {
 func TestSubagentCardsKeepCompletedCardWhenChildNeverFindsNewTurn(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
-	c := newTestCards(t, func(context.Context, string) string {
+	c := newTestCards(t, func(context.Context, string) (string, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls++
-		return "r_1"
+		return "r_1", calls == 1
 	})
 	c.open("c_phone", "c_h", "메일 찾기", false)
 	waitFor(t, "첫 턴 카드", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
@@ -535,14 +536,14 @@ func TestSubagentCardsKeepCompletedCardWhenChildNeverFindsNewTurn(t *testing.T) 
 func TestSubagentCardsBindDifferentChildAfterCompletedTurn(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
-	c := newTestCards(t, func(context.Context, string) string {
+	c := newTestCards(t, func(context.Context, string) (string, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls++
-		if calls == 1 || calls == 2 {
-			return "r_1"
+		if calls <= 2 {
+			return "r_1", calls == 1
 		}
-		return "r_2"
+		return "r_2", true
 	})
 	c.open("c_phone", "c_a", "일", false)
 	waitFor(t, "첫 도우미", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
@@ -560,5 +561,35 @@ func TestSubagentCardsBindDifferentChildAfterCompletedTurn(t *testing.T) {
 	mu.Unlock()
 	if inCalls != 3 {
 		t.Fatalf("완료된 턴을 건너뛰어야 함: %d", inCalls)
+	}
+}
+
+func TestSubagentCardsSameChildTwiceInOneTurnStartedElsewhere(t *testing.T) {
+	c := newTestCards(t, func(context.Context, string) (string, bool) { return "r_1", true })
+	c.open("c_phone", "c_h", "숫자 읽기", false)
+	waitFor(t, "첫 일의 카드", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
+	c.update(proto.SubagentActivity{ConversationID: "c_h", State: proto.SubagentEnded, Completed: true, Summary: "첫 답"})
+
+	c.open("c_phone", "c_h", "", true)
+	waitFor(t, "둘째 일의 카드", func() bool {
+		got := c.cardsOf("c_phone", "r_1")
+		return len(got) == 1 && !got[0].Completed
+	})
+	if got := c.cardsOf("c_phone", "r_1")[0]; got.Title != "숫자 읽기" || got.Summary != "" || got.State != proto.SubagentRunning {
+		t.Fatalf("도는 동안 첫 답이 남아 있으면 안 됨: %+v", got)
+	}
+	c.update(proto.SubagentActivity{ConversationID: "c_h", State: proto.SubagentEnded, Completed: true, Summary: "둘째 답"})
+	if got := c.cardsOf("c_phone", "r_1"); len(got) != 1 || !got[0].Completed || got[0].Summary != "둘째 답" {
+		t.Fatalf("카드 하나에 둘째 답이 보여야 함: %+v", got)
+	}
+}
+
+func TestSubagentCardsUseAnEndedTurnOnlyAtTheLastTry(t *testing.T) {
+	var asked atomic.Int32
+	c := newTestCards(t, func(context.Context, string) (string, bool) { asked.Add(1); return "r_1", false })
+	c.open("c_phone", "c_h", "금방 끝난 답", false)
+	waitFor(t, "끝난 턴에 붙이기", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
+	if n := asked.Load(); n != cardTurnLookups {
+		t.Fatalf("새 턴이 늦게 보일 수 있으니 끝까지 물어본 뒤에 붙여야 함: %d번", n)
 	}
 }

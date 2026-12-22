@@ -65,7 +65,7 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 		store:    newWorkspaceStore(),
 		imgCache: newImageCache(64<<20, 128, 10*time.Minute),
 	}
-	s.cards = newSubagentCards(s.store, s.latestTurnID)
+	s.cards = newSubagentCards(s.store, s.latestTurn)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/profile", s.handleGetProfile)

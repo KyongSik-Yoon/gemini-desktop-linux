@@ -32,7 +32,7 @@ const (
 // 부모 답과 지난 대화에 끼워 넣어야 카드가 보인다.
 type subagentCards struct {
 	store       *WorkspaceStore
-	latestTurn  func(ctx context.Context, parent string) string
+	latestTurn  func(ctx context.Context, parent string) (turn string, running bool)
 	lookupDelay time.Duration
 
 	mu        sync.Mutex
@@ -50,7 +50,7 @@ type subagentCard struct {
 	unsent bool
 }
 
-func newSubagentCards(store *WorkspaceStore, latestTurn func(ctx context.Context, parent string) string) *subagentCards {
+func newSubagentCards(store *WorkspaceStore, latestTurn func(ctx context.Context, parent string) (turn string, running bool)) *subagentCards {
 	c := &subagentCards{
 		store:       store,
 		latestTurn:  latestTurn,
@@ -107,26 +107,13 @@ func (c *subagentCards) open(parent, child, title string, restart bool) {
 		if stream != nil {
 			card.Turn = stream.turn
 		} else {
-			sameChildCompleted := map[string]struct{}{}
-			parentCompleted := map[string]struct{}{}
-			parentIncomplete := map[string]struct{}{}
+			ended := map[string]bool{} // 이 도우미의 지난 일이 끝난 턴
 			for _, old := range c.list {
-				if old.Parent != parent || old.Turn == "" {
-					continue
+				if old.Parent == parent && old.Activity.ConversationID == child && old.Activity.Completed {
+					ended[old.Turn] = true
 				}
-				if old.Activity.ConversationID == child && old.Activity.Completed {
-					sameChildCompleted[old.Turn] = struct{}{}
-				}
-				if !old.Activity.Completed {
-					parentIncomplete[old.Turn] = struct{}{}
-					continue
-				}
-				parentCompleted[old.Turn] = struct{}{}
 			}
-			for turn := range parentIncomplete {
-				delete(parentCompleted, turn)
-			}
-			go c.findTurn(card, sameChildCompleted, parentCompleted)
+			go c.findTurn(card, ended)
 		}
 		c.list = append(c.list, card)
 		if over := len(c.list) - maxSubagentCards; over > 0 {
@@ -178,25 +165,20 @@ func (c *subagentCards) update(act proto.SubagentActivity) {
 }
 
 // findTurn은 휴대폰처럼 이 앱이 아닌 곳에서 시작한 답의 카드가 어느 턴의 것인지 서버에 물어 적는다.
-func (c *subagentCards) findTurn(card *subagentCard, sameChildCompleted, parentCompleted map[string]struct{}) {
+// 도우미를 부른 턴은 아직 돌고 있으므로, 끝난 턴이 나오면 새 턴이 아직 목록에 없는 것으로 보고 다시 묻는다.
+// 끝까지 끝난 턴만 나오면 그 턴에 붙이되, ended에 있는 턴의 카드는 지난 일의 결과이므로 건드리지 않는다.
+func (c *subagentCards) findTurn(card *subagentCard, ended map[string]bool) {
 	for try := range cardTurnLookups {
 		if try > 0 {
 			time.Sleep(c.lookupDelay)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		turn := c.latestTurn(ctx, card.Parent)
+		turn, running := c.latestTurn(ctx, card.Parent)
 		cancel()
-		if turn == "" {
-			continue
+		if turn != "" && (running || (try == cardTurnLookups-1 && !ended[turn])) {
+			c.setTurn(card, turn)
+			return
 		}
-		if _, ok := sameChildCompleted[turn]; ok {
-			continue
-		}
-		if _, ok := parentCompleted[turn]; ok && try < cardTurnLookups-1 {
-			continue
-		}
-		c.setTurn(card, turn)
-		return
 	}
 }
 
@@ -208,8 +190,9 @@ func (c *subagentCards) setTurn(card *subagentCard, turn string) {
 	}
 	card.Turn = turn
 	for i, old := range c.list {
-		if old != card && old.Parent == card.Parent && old.Turn == turn && old.Activity.ConversationID == card.Activity.ConversationID && !old.Activity.Completed {
+		if old != card && old.Parent == card.Parent && old.Turn == turn && old.Activity.ConversationID == card.Activity.ConversationID {
 			// 같은 턴에 같은 도우미를 다시 부른 것이었다. 새 소식을 담은 카드 하나만 남긴다.
+			old.Activity.StatusText, old.Activity.Summary = "", ""
 			merged := proto.MergeSubagentActivities([]proto.SubagentActivity{old.Activity}, []proto.SubagentActivity{card.Activity})[0]
 			merged.Completed, merged.Outcome = card.Activity.Completed, card.Activity.Outcome
 			card.Activity = merged
@@ -412,15 +395,15 @@ func (s *Server) UnfinishedSubagents() []UnfinishedSubagent {
 	return out
 }
 
-func (s *Server) latestTurnID(ctx context.Context, convID string) string {
+func (s *Server) latestTurn(ctx context.Context, convID string) (turn string, running bool) {
 	if s.robinCli == nil {
-		return ""
+		return "", false
 	}
 	res, err := s.robinCli.ListConversationTurns(ctx, convID, 1, "")
 	if err != nil || res == nil || len(res.Turns) == 0 {
-		return ""
+		return "", false
 	}
-	return res.Turns[0].RequestID
+	return res.Turns[0].RequestID, res.Turns[0].CompletenessState == proto.CompletenessPartial
 }
 
 // attachSubagents는 지난 대화에 로컬 도우미 카드를 붙이고, 서버가 만든 도우미 대화를 목록에서 숨기도록 적는다.
