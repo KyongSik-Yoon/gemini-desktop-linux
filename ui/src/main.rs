@@ -8390,6 +8390,81 @@ mod url_safety_tests {
         );
     }
 
+    /// 한 점을 눌렀다 뗐을 때 나오는 메시지. 시뮬레이터는 메시지를 모으기만 하고 앱에 적용하지 않는다.
+    fn click_messages(app: &App, at: iced::Point) -> Vec<Message> {
+        let settings = iced_test::core::Settings {
+            default_font: crate::theme::font_regular(),
+            ..iced_test::core::Settings::default()
+        };
+        let mut sim = iced_test::Simulator::with_size(
+            settings,
+            iced::Size::new(app.window_width, app.window_height),
+            app.view(iced::window::Id::unique()),
+        );
+        sim.point_at(at);
+        sim.simulate([
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+        ]);
+        sim.into_messages().collect()
+    }
+
+    #[test]
+    fn canvas_closes_only_from_outside_the_card_or_its_close_button() {
+        use super::TurnArtifact;
+
+        let (mut app, _) = App::new(true);
+        app.daemon_connected = true;
+        app.daemon_connecting = false;
+        app.window_width = 1230.0;
+        app.window_height = 900.0;
+        app.active_conv_id = Some("c_canvas_blank".into());
+        app.messages.push(ChatMessage::user("Show me the files".into(), Vec::new()));
+        let mut answer = ChatMessage::model("Here they are.".into(), String::new(), "Gemini".into());
+        let artifact = |id: &str, title: &str, language: &str, content: &str| TurnArtifact {
+            id: id.into(),
+            title: title.into(),
+            language: language.into(),
+            content: content.into(),
+            url: String::new(),
+        };
+        answer.set_artifacts(vec![
+            artifact("a", "fib.rs", "rust", "fn alpha() {\n    let beta = 1;\n    beta + 1;\n}"),
+            artifact("b", "notes.md", "markdown", "# Title\n\nFirst paragraph.\n\nSecond paragraph."),
+        ]);
+        app.messages.push(answer);
+
+        let closes = |app: &App, x: f32, y: f32| {
+            click_messages(app, iced::Point::new(x, y))
+                .iter()
+                .any(|m| matches!(m, Message::CloseCanvasPreview))
+        };
+        // 카드는 가로 175..1055, 세로 130..770 에 놓인다.
+        for art_idx in [0, 1] {
+            let _ = app.update(Message::OpenCanvasPreview(1, art_idx));
+            for (x, y, place) in [
+                (183.0, 450.0, "카드 테두리 안쪽 여백"),
+                (199.0, 235.0, "글자 왼쪽 여백"),
+                (260.0, 235.0, "글자 근처"),
+                (900.0, 235.0, "글자 오른쪽 빈 곳"),
+                (600.0, 730.0, "글자 아래 빈 곳"),
+                (500.0, 163.0, "제목 줄의 빈 곳"),
+            ] {
+                assert!(!closes(&app, x, y), "{place}({x}, {y})를 눌렀는데 캔버스가 닫힘: {art_idx}");
+            }
+            assert!(closes(&app, 60.0, 450.0), "카드 바깥을 누르면 닫혀야 함: {art_idx}");
+            assert!(closes(&app, 1025.0, 163.0), "X 단추를 누르면 닫혀야 함: {art_idx}");
+        }
+
+        let _ = app.update(Message::OpenCanvasPreview(1, 0));
+        let copied =
+            drag_and_copy(&app, iced::Point::new(199.0, 235.0), iced::Point::new(520.0, 262.0));
+        assert!(
+            copied.iter().any(|s| s.contains("let beta = 1;")),
+            "글자 왼쪽 여백에서 끌어도 글이 골라져야 함: {copied:?}"
+        );
+    }
+
     #[test]
     fn chat_selection_clears_when_layout_changes() {
         use super::{ConversationTurn, ListTurnsResponse};

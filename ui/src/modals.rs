@@ -548,7 +548,8 @@ impl App {
                 ..container::Style::default()
             });
 
-        let centered = container(modal_card)
+        // 카드의 빈 곳을 누르거나 거기서 끌기 시작해도 뒤 배경이 눌려 닫히지 않게 한다.
+        let centered = container(iced::widget::opaque(modal_card))
             .padding(24)
             .center_x(Fill)
             .center_y(Fill)
