@@ -455,14 +455,14 @@ impl App {
                     failed_images: &self.failed_image_keys,
                     inflight_images: &self.inflight_image_keys,
                     loading_phase: self.loading_phase,
-                    text_selection: &self.text_selection,
+                    text_selection: &self.canvas_selection,
                 },
             );
             let scroll_fg = self.palette.text_primary;
             container(
                 scrollable(SelectableArea::new(
                     container(rendered).padding([18, 22]).width(Fill),
-                    self.text_selection.clone(),
+                    self.canvas_selection.clone(),
                     Message::CopyText,
                 ))
                     .width(Fill)
@@ -495,14 +495,14 @@ impl App {
             container(
                 scrollable(SelectableArea::new(
                     container(
-                        selectable_text(&art.content, self.text_selection.clone(), sel_color)
+                        selectable_text(&art.content, self.canvas_selection.clone(), sel_color)
                             .size(12.5)
                             .font(iced::Font::MONOSPACE)
                             .line_height(text::LineHeight::Relative(1.52))
                             .color(text_code),
                     )
                     .padding([14, 16]),
-                    self.text_selection.clone(),
+                    self.canvas_selection.clone(),
                     Message::CopyText,
                 ))
                 .width(Fill)

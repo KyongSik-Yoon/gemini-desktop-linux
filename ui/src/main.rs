@@ -596,6 +596,7 @@ pub(crate) struct App {
     pub(crate) messages: Vec<ChatMessage>,
     pub(crate) message_feedback: HashMap<usize, bool>,
     pub(crate) text_selection: selectable_text::SelectionContext,
+    pub(crate) canvas_selection: selectable_text::SelectionContext,
 
     // 인라인 이름 변경
     pub(crate) renaming_conv_id: Option<String>,
@@ -1087,6 +1088,7 @@ impl App {
             messages: Vec::new(),
             message_feedback: HashMap::new(),
             text_selection: selectable_text::SelectionContext::new(),
+            canvas_selection: selectable_text::SelectionContext::new(),
             renaming_conv_id: None,
             rename_draft: String::new(),
             composer: text_editor::Content::new(),
@@ -1310,7 +1312,7 @@ impl App {
         self.pending_scroll_request_id = None;
         self.messages.clear();
         self.message_feedback.clear();
-        self.text_selection.clear();
+        self.clear_selections();
         self.renaming_conv_id = None;
         self.header_conv_menu_open = false;
         self.canvas_preview = None;
@@ -1321,6 +1323,11 @@ impl App {
         self.preserve_scroll_on_turns_load = false;
         self.error_banner = None;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
+    }
+
+    fn clear_selections(&self) {
+        self.text_selection.clear();
+        self.canvas_selection.clear();
     }
 
     /// 빈 새 채팅을 설정한 시작 모드로 맞춘다. 설정이 꺼져 있으면 지금 모드를 그대로 둔다.
@@ -1984,6 +1991,7 @@ impl App {
                     self.window_width = size.width;
                     self.window_height = size.height;
                     self.sidebar_width = clamp_sidebar_width(self.sidebar_width, self.window_width);
+                    self.clear_selections();
                     Task::none()
                 }
                 Event::Window(window::Event::FileHovered(_)) => {
@@ -2044,6 +2052,7 @@ impl App {
                             return Task::none();
                         }
                         if self.canvas_preview.is_some() {
+                            self.canvas_selection.clear();
                             self.canvas_preview = None;
                             return Task::none();
                         }
@@ -2675,6 +2684,7 @@ impl App {
             }
             Message::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
+                self.text_selection.clear();
                 if !self.sidebar_open {
                     self.sidebar_resizing = false;
                     self.sidebar_resize_hovered = false;
@@ -2701,6 +2711,7 @@ impl App {
                     return Task::none();
                 }
                 self.sidebar_width = next;
+                self.text_selection.clear();
                 Task::perform(
                     ipc::save_preferences(serde_json::json!({ "sidebar_width": next.round() as i32 })),
                     Message::PreferencesSaved,
@@ -2712,6 +2723,7 @@ impl App {
                         let next = clamp_sidebar_width(position.x, self.window_width);
                         if (self.sidebar_width - next).abs() >= 1.0 {
                             self.sidebar_width = next;
+                            self.text_selection.clear();
                         }
                     }
                     Task::none()
@@ -2750,7 +2762,7 @@ impl App {
                 if sec == ActiveSection::Notebooks {
                     self.notebook_editor_open = false;
                 }
-                self.text_selection.clear();
+                self.clear_selections();
                 self.active_section = sec.clone();
                 match sec {
                     ActiveSection::Library | ActiveSection::Images => {
@@ -2863,6 +2875,7 @@ impl App {
             }
             Message::OpenSearchModal => {
                 self.search_modal_open = true;
+                self.canvas_selection.clear();
                 self.canvas_preview = None;
                 self.model_menu_open = false;
                 self.thinking_submenu_open = false;
@@ -2934,6 +2947,7 @@ impl App {
                 self.settings_lang_sub = false;
                 self.header_conv_menu_open = false;
                 self.search_modal_open = false;
+                self.canvas_selection.clear();
                 self.canvas_preview = None;
                 self.model_menu_open = false;
                 self.thinking_submenu_open = false;
@@ -3459,6 +3473,7 @@ impl App {
                 let prev_expand_states = ExpandedStateSnapshot::capture(&self.messages);
                 self.messages.clear();
                 self.message_feedback.clear();
+                self.text_selection.clear();
                 let mut scroll_task = if preserve_scroll && self.chat_scrolled_up {
                     Task::none()
                 } else {
@@ -4556,6 +4571,7 @@ impl App {
             Message::ToggleMessageThoughts(idx) => {
                 if let Some(msg) = self.messages.get_mut(idx) {
                     msg.thoughts_expanded = !msg.thoughts_expanded;
+                    self.text_selection.clear();
                 }
                 Task::none()
             }
@@ -4567,6 +4583,7 @@ impl App {
                 if let Some(msg) = self.messages.get_mut(idx) {
                     let currently_expanded = msg.tools_expanded.unwrap_or(live_tool_running);
                     msg.tools_expanded = Some(!currently_expanded);
+                    self.text_selection.clear();
                 }
                 Task::none()
             }
@@ -4581,7 +4598,7 @@ impl App {
                     } else {
                         None
                     };
-                    self.text_selection.clear();
+                    self.clear_selections();
                     self.canvas_preview = Some(CanvasPreviewState {
                         msg_idx,
                         art_idx,
@@ -4595,16 +4612,17 @@ impl App {
             Message::ToggleCanvasRaw => {
                 if let Some(preview) = &mut self.canvas_preview {
                     preview.show_raw = !preview.show_raw;
+                    self.canvas_selection.clear();
                 }
                 Task::none()
             }
             Message::CloseCanvasPreview => {
-                self.text_selection.clear();
+                self.clear_selections();
                 self.canvas_preview = None;
                 Task::none()
             }
             Message::ShowCanvasInChat => {
-                self.text_selection.clear();
+                self.clear_selections();
                 let target_idx = self.canvas_preview.as_ref().map(|p| p.msg_idx);
                 self.canvas_preview = None;
                 self.active_section = ActiveSection::Chat;
@@ -4623,6 +4641,7 @@ impl App {
             Message::OpenDebugInfo(idx) => {
                 if idx < self.messages.len() {
                     self.debug_info_msg_idx = Some(idx);
+                    self.canvas_selection.clear();
                     self.canvas_preview = None;
                     self.settings_modal_open = false;
                     self.search_modal_open = false;
@@ -8237,5 +8256,264 @@ mod url_safety_tests {
             next_page_token: String::new(),
         })));
         assert_eq!(app.error_banner.as_deref(), Some("스트리밍 오류: 연결 끊김"));
+    }
+
+    fn ctrl_c_event() -> iced::Event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Character("c".into()),
+            modified_key: iced::keyboard::Key::Character("c".into()),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyC),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    fn drag_and_copy(app: &App, start: iced::Point, end: iced::Point) -> Vec<String> {
+        let settings = iced_test::core::Settings {
+            default_font: crate::theme::font_regular(),
+            ..iced_test::core::Settings::default()
+        };
+        let mut sim = iced_test::Simulator::with_size(
+            settings,
+            iced::Size::new(app.window_width, app.window_height),
+            app.view(iced::window::Id::unique()),
+        );
+        sim.point_at(start);
+        sim.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+            iced::mouse::Button::Left,
+        ))]);
+        sim.point_at(end);
+        sim.simulate([
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: end }),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            ctrl_c_event(),
+        ]);
+        sim.into_messages()
+            .filter_map(|m| match m {
+                Message::CopyText(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn press_ctrl_c(app: &App) -> Vec<String> {
+        let settings = iced_test::core::Settings {
+            default_font: crate::theme::font_regular(),
+            ..iced_test::core::Settings::default()
+        };
+        let mut sim = iced_test::Simulator::with_size(
+            settings,
+            iced::Size::new(app.window_width, app.window_height),
+            app.view(iced::window::Id::unique()),
+        );
+        sim.simulate([ctrl_c_event()]);
+        sim.into_messages()
+            .filter_map(|m| match m {
+                Message::CopyText(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn canvas_selection_works_with_chat_behind_raw_and_markdown() {
+        use super::TurnArtifact;
+
+        let (mut app, _) = App::new(true);
+        app.daemon_connected = true;
+        app.daemon_connecting = false;
+        app.window_width = 1230.0;
+        app.window_height = 900.0;
+        app.active_conv_id = Some("c_canvas_bg".into());
+        app.messages.push(ChatMessage::user(
+            "Background chat message that remains mounted under the canvas modal.".into(),
+            Vec::new(),
+        ));
+        let mut model_msg = ChatMessage::model(
+            "Background model reply with enough lines to stay behind the modal.\n\nSecond line."
+                .into(),
+            String::new(),
+            "Gemini".into(),
+        );
+        model_msg.set_artifacts(vec![
+            TurnArtifact {
+                id: "art_code".into(),
+                title: "fib.rs".into(),
+                language: "rust".into(),
+                content: "pub fn canvas_alpha(n: u32) -> u64 {\n    let beta = n as u64;\n    beta + 1\n}"
+                    .into(),
+                url: String::new(),
+            },
+            TurnArtifact {
+                id: "art_md".into(),
+                title: "notes.md".into(),
+                language: "markdown".into(),
+                content: "# Canvas Title\n\nFirst paragraph with selectable canvas text.\n\nSecond paragraph line."
+                    .into(),
+                url: String::new(),
+            },
+        ]);
+        app.messages.push(model_msg);
+
+        let _ = app.update(Message::OpenCanvasPreview(1, 0));
+        let copied_raw = drag_and_copy(
+            &app,
+            iced::Point::new(220.0, 235.0),
+            iced::Point::new(520.0, 290.0),
+        );
+        assert!(
+            copied_raw.iter().any(|s| s.contains("let beta = n as u64")),
+            "expected raw canvas drag copy to succeed with chat behind, got: {copied_raw:?}"
+        );
+
+        let _ = app.update(Message::OpenCanvasPreview(1, 1));
+        let copied_md = drag_and_copy(
+            &app,
+            iced::Point::new(225.0, 235.0),
+            iced::Point::new(560.0, 310.0),
+        );
+        assert!(
+            copied_md
+                .iter()
+                .any(|s| s.contains("Canvas") || s.contains("First paragraph")),
+            "expected markdown canvas drag copy to succeed with chat behind, got: {copied_md:?}"
+        );
+        assert!(app.canvas_selection.has_selection());
+        let _ = app.update(Message::ToggleCanvasRaw);
+        assert!(
+            !app.canvas_selection.has_selection(),
+            "toggling canvas raw mode must clear canvas selection"
+        );
+    }
+
+    #[test]
+    fn chat_selection_clears_when_layout_changes() {
+        use super::{ConversationTurn, ListTurnsResponse};
+
+        let (mut app, _) = App::new(true);
+        app.daemon_connected = true;
+        app.daemon_connecting = false;
+        app.window_width = 1230.0;
+        app.window_height = 900.0;
+        app.active_conv_id = Some("c_layout".into());
+        app.messages.push(ChatMessage::user("Show fibonacci".into(), Vec::new()));
+        let mut answer = ChatMessage::model(
+            "```rust\n/// fib comment\npub fn fib(n: u32) -> u64 {\n    let mut a = 0;\n    a + n as u64\n}\n```"
+                .into(),
+            "Thinking line 1\nThinking line 2\nThinking line 3\nThinking line 4".into(),
+            "Gemini".into(),
+        );
+        answer.thoughts_expanded = true;
+        answer.tool_activities = serde_json::from_value(serde_json::json!([
+            {"id": "t1", "name": "run_command", "action": "run", "summary": "cargo test", "tool_name": "run_command"}
+        ]))
+        .unwrap();
+        app.messages.push(answer);
+
+        let copied = drag_and_copy(
+            &app,
+            iced::Point::new(360.0, 100.0),
+            iced::Point::new(1050.0, 650.0),
+        );
+        assert!(
+            !copied.is_empty(),
+            "expected initial chat drag selection to copy text (has_selection={})",
+            app.text_selection.has_selection()
+        );
+        assert!(app.text_selection.has_selection());
+
+        let _ = app.update(Message::ToggleMessageThoughts(1));
+        assert!(
+            !app.text_selection.has_selection(),
+            "toggling thoughts must clear chat selection"
+        );
+        assert!(
+            press_ctrl_c(&app).is_empty(),
+            "Ctrl+C after collapsing thoughts must not copy shifted text"
+        );
+
+        let _ = drag_and_copy(
+            &app,
+            iced::Point::new(320.0, 260.0),
+            iced::Point::new(900.0, 620.0),
+        );
+        assert!(app.text_selection.has_selection());
+        let _ = app.update(Message::ToggleMessageTools(1));
+        assert!(
+            !app.text_selection.has_selection(),
+            "toggling tool cards must clear chat selection"
+        );
+
+        let _ = drag_and_copy(
+            &app,
+            iced::Point::new(320.0, 260.0),
+            iced::Point::new(900.0, 620.0),
+        );
+        assert!(app.text_selection.has_selection());
+        let _ = app.update(Message::RuntimeEvent(iced::Event::Window(
+            iced::window::Event::Resized(iced::Size::new(1000.0, 800.0)),
+        )));
+        assert!(
+            !app.text_selection.has_selection(),
+            "resizing window must clear chat selection"
+        );
+
+        let _ = drag_and_copy(
+            &app,
+            iced::Point::new(320.0, 260.0),
+            iced::Point::new(900.0, 620.0),
+        );
+        assert!(app.text_selection.has_selection());
+        let _ = app.update(Message::ToggleSidebar);
+        assert!(
+            !app.text_selection.has_selection(),
+            "toggling sidebar must clear chat selection"
+        );
+
+        let _ = drag_and_copy(
+            &app,
+            iced::Point::new(320.0, 260.0),
+            iced::Point::new(900.0, 620.0),
+        );
+        assert!(app.text_selection.has_selection());
+        let seq = app.conv_load_seq;
+        let _ = app.update(Message::TurnsLoaded(
+            seq,
+            "c_layout".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![ConversationTurn {
+                    conversation_id: "c_layout".into(),
+                    request_id: "r1".into(),
+                    response_id: "resp1".into(),
+                    user_text: "Show fibonacci".into(),
+                    model_text: "Reloaded response".into(),
+                    thoughts: String::new(),
+                    model_attribution: "Gemini".into(),
+                    model_display_name: String::new(),
+                    memory_saved: false,
+                    segment_breaks: Vec::new(),
+                    collapsed_browsers: Vec::new(),
+                    status_text: String::new(),
+                    user_attachments: Vec::new(),
+                    tool_activities: Vec::new(),
+                    generated_images: Vec::new(),
+                    artifacts: Vec::new(),
+                    follow_up: None,
+                    elicitations: None,
+                    is_scheduled_run: false,
+                    scheduled_title: String::new(),
+                    aborted: false,
+                    timestamp_unix: 1,
+                }],
+            }),
+        ));
+        assert!(
+            !app.text_selection.has_selection(),
+            "reloading turns must clear chat selection"
+        );
     }
 }
