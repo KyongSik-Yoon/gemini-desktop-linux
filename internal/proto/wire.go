@@ -647,8 +647,11 @@ func EncodeUnregisterDeviceRequest(reqMeta []byte, deviceID string) []byte {
 	if len(reqMeta) > 0 {
 		b.AppendMessage(1, reqMeta)
 	}
-	b.AppendInt32(4, 9) // target_surface = GEMINI_MACOS (9)
-	b.AppendString(5, deviceID)
+	b.AppendInt32(2, 9) // target_surface = GEMINI_MACOS (9)
+	// device_id는 문자열이 아니라 메시지다. 데스크톱 기기 UUID는 그 안의 2번 칸에 들어간다.
+	id := NewBuilder()
+	id.AppendString(2, deviceID)
+	b.AppendMessage(3, id.Bytes())
 	return b.Bytes()
 }
 

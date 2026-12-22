@@ -268,6 +268,9 @@ func (d *Daemon) cancelAllSessions() {
 
 // SetRemoteEnabled는 이 PC의 원격 제어 수신 활성화 상태를 전환하고 서버에 즉시 반영한다.
 func (d *Daemon) SetRemoteEnabled(ctx context.Context, enabled bool) error {
+	d.registerMu.Lock()
+	defer d.registerMu.Unlock()
+
 	d.cfgMu.RLock()
 	prevEnabled := d.cfg.IsRemoteEnabled()
 	d.cfgMu.RUnlock()

@@ -51,6 +51,8 @@ type Daemon struct {
 
 	initialRegistering  atomic.Bool
 	periodicRegInFlight atomic.Bool
+	// registerMu는 스스로 도는 등록과 SetRemoteEnabled를 겹치지 않게 세운다.
+	registerMu sync.Mutex
 
 	// showQuickBar는 작은 창을 띄운다. Serve 전(시험)에는 nil이라 아무것도 띄우지 않는다.
 	showQuickBar func()
@@ -134,9 +136,9 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 	executor.SetOnFoldersChanged(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if _, err := robinCli.RegisterDevice(ctx); err != nil {
+		if _, enabled, err := d.registerIfEnabled(ctx); err != nil {
 			fmt.Printf("[daemon] 폴더 변경 후 RegisterDevice 경고: %v\n", err)
-		} else {
+		} else if enabled {
 			d.markSynced()
 			fmt.Printf("[daemon] 연결 폴더 변경사항 서버 등록 완료 (%d개)\n", len(cfg.CloneConnectedFolders()))
 		}
@@ -179,6 +181,22 @@ func (d *Daemon) doRegisterDevice(ctx context.Context) (*proto.RegisterDeviceRes
 		return d.registerDeviceFn(ctx)
 	}
 	return d.robinCli.RegisterDevice(ctx)
+}
+
+// registerIfEnabled는 원격 제어가 켜져 있을 때만 등록하고, 켜져 있었는지를 함께 돌려준다.
+// 끄는 중이면 끝나기를 기다렸다가 확인하므로, 방금 목록에서 뺀 기기를 되살리지 않는다.
+func (d *Daemon) registerIfEnabled(ctx context.Context) (*proto.RegisterDeviceResult, bool, error) {
+	d.registerMu.Lock()
+	defer d.registerMu.Unlock()
+
+	d.cfgMu.RLock()
+	enabled := d.cfg.IsRemoteEnabled()
+	d.cfgMu.RUnlock()
+	if !enabled {
+		return nil, false, nil
+	}
+	res, err := d.doRegisterDevice(ctx)
+	return res, true, err
 }
 
 func (d *Daemon) doUnregisterDevice(ctx context.Context) error {
@@ -227,14 +245,10 @@ func (d *Daemon) registerWithBackoff(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		d.cfgMu.RLock()
-		enabled := d.cfg.IsRemoteEnabled()
-		d.cfgMu.RUnlock()
+		res, enabled, err := d.registerIfEnabled(ctx)
 		if !enabled {
 			return
 		}
-
-		res, err := d.doRegisterDevice(ctx)
 		if err == nil {
 			d.markSynced()
 			surface := int32(0)
@@ -291,18 +305,16 @@ func (d *Daemon) runPeriodicRegisterOnce(ctx context.Context) {
 	if d.initialRegistering.Load() {
 		return
 	}
-	d.cfgMu.RLock()
-	enabled := d.cfg.IsRemoteEnabled()
-	d.cfgMu.RUnlock()
-	if !enabled {
-		return
-	}
 	if !d.periodicRegInFlight.CompareAndSwap(false, true) {
 		return
 	}
 	defer d.periodicRegInFlight.Store(false)
 
-	if _, err := d.doRegisterDevice(ctx); err != nil {
+	_, enabled, err := d.registerIfEnabled(ctx)
+	if !enabled {
+		return
+	}
+	if err != nil {
 		if ctx.Err() == nil {
 			fmt.Printf("[daemon] 주기적 RegisterDevice 경고: %v\n", err)
 		}
