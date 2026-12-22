@@ -2,6 +2,7 @@ use crate::glow::WelcomeGlow;
 use crate::i18n::t;
 use crate::icons::{Icon, sparkle_color};
 use crate::markdown_view;
+use crate::selectable_text::{SelectableArea, selectable_text};
 use crate::theme::{AppTheme, font_medium, font_regular, font_semibold, mix};
 use crate::{
     ActiveSection, App, CHAT_SCROLL_ID, CONTENT_MAX_WIDTH, ChatMessage, ChatViewport, ComposerMode,
@@ -757,20 +758,24 @@ impl App {
         let bg_hover = pal.bg_hover;
         let is_dark = pal.is_dark;
         let chat_scroll = scrollable(
-            container(
-                column(items)
-                    .spacing(22)
-                    .padding(Padding {
-                        top: 10.0,
-                        right: 28.0,
-                        bottom: 12.0,
-                        left: 24.0,
-                    })
-                    .max_width(CONTENT_MAX_WIDTH)
-                    .width(Fill),
-            )
-            .center_x(Fill)
-            .width(Fill),
+            SelectableArea::new(
+                container(
+                    column(items)
+                        .spacing(22)
+                        .padding(Padding {
+                            top: 10.0,
+                            right: 28.0,
+                            bottom: 12.0,
+                            left: 24.0,
+                        })
+                        .max_width(CONTENT_MAX_WIDTH)
+                        .width(Fill),
+                )
+                .center_x(Fill)
+                .width(Fill),
+                self.text_selection.clone(),
+                Message::CopyText,
+            ),
         )
         .id(CHAT_SCROLL_ID)
         .on_scroll(|vp| {
@@ -1522,8 +1527,14 @@ impl App {
                 }
 
                 if !msg.raw_text.is_empty() {
+                    let sel_color = Color::from_rgba(
+                        pal.accent.r,
+                        pal.accent.g,
+                        pal.accent.b,
+                        if pal.is_dark { 0.34 } else { 0.24 },
+                    );
                     let bubble = container(
-                        text(&msg.raw_text)
+                        selectable_text(&msg.raw_text, self.text_selection.clone(), sel_color)
                             .size(15)
                             .line_height(text::LineHeight::Relative(1.58))
                             .color(text_primary)
@@ -2021,8 +2032,14 @@ impl App {
                 }
 
                 if msg.thoughts_expanded && !msg.thoughts.is_empty() {
+                    let sel_color = Color::from_rgba(
+                        pal.accent.r,
+                        pal.accent.g,
+                        pal.accent.b,
+                        if pal.is_dark { 0.34 } else { 0.24 },
+                    );
                     let thought_box = container(
-                        text(&msg.thoughts)
+                        selectable_text(&msg.thoughts, self.text_selection.clone(), sel_color)
                             .size(13)
                             .line_height(text::LineHeight::Relative(1.58))
                             .color(text_secondary)
@@ -2081,15 +2098,22 @@ impl App {
                                 failed_images: &self.failed_image_keys,
                                 inflight_images: &self.inflight_image_keys,
                                 loading_phase: self.loading_phase,
+                                text_selection: &self.text_selection,
                             },
                         );
                         content = content.push(md_view);
                     }
 
                     if let Some(fu) = &msg.follow_up {
+                        let sel_color = Color::from_rgba(
+                            pal.accent.r,
+                            pal.accent.g,
+                            pal.accent.b,
+                            if pal.is_dark { 0.34 } else { 0.24 },
+                        );
                         content = content.push(
                             container(
-                                text(&fu.label)
+                                selectable_text(&fu.label, self.text_selection.clone(), sel_color)
                                     .size(15.0)
                                     .line_height(text::LineHeight::Relative(1.62))
                                     .color(text_primary)

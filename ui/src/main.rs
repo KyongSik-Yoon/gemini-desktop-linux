@@ -13,6 +13,7 @@ mod modals;
 mod pages;
 mod popovers;
 mod quick;
+mod selectable_text;
 mod sidebar;
 #[cfg(test)]
 mod snapshots;
@@ -594,6 +595,7 @@ pub(crate) struct App {
     pending_scroll_request_id: Option<String>,
     pub(crate) messages: Vec<ChatMessage>,
     pub(crate) message_feedback: HashMap<usize, bool>,
+    pub(crate) text_selection: selectable_text::SelectionContext,
 
     // 인라인 이름 변경
     pub(crate) renaming_conv_id: Option<String>,
@@ -1084,6 +1086,7 @@ impl App {
             pending_scroll_request_id: None,
             messages: Vec::new(),
             message_feedback: HashMap::new(),
+            text_selection: selectable_text::SelectionContext::new(),
             renaming_conv_id: None,
             rename_draft: String::new(),
             composer: text_editor::Content::new(),
@@ -1307,6 +1310,7 @@ impl App {
         self.pending_scroll_request_id = None;
         self.messages.clear();
         self.message_feedback.clear();
+        self.text_selection.clear();
         self.renaming_conv_id = None;
         self.header_conv_menu_open = false;
         self.canvas_preview = None;
@@ -2746,6 +2750,7 @@ impl App {
                 if sec == ActiveSection::Notebooks {
                     self.notebook_editor_open = false;
                 }
+                self.text_selection.clear();
                 self.active_section = sec.clone();
                 match sec {
                     ActiveSection::Library | ActiveSection::Images => {
@@ -4576,6 +4581,7 @@ impl App {
                     } else {
                         None
                     };
+                    self.text_selection.clear();
                     self.canvas_preview = Some(CanvasPreviewState {
                         msg_idx,
                         art_idx,
@@ -4593,10 +4599,12 @@ impl App {
                 Task::none()
             }
             Message::CloseCanvasPreview => {
+                self.text_selection.clear();
                 self.canvas_preview = None;
                 Task::none()
             }
             Message::ShowCanvasInChat => {
+                self.text_selection.clear();
                 let target_idx = self.canvas_preview.as_ref().map(|p| p.msg_idx);
                 self.canvas_preview = None;
                 self.active_section = ActiveSection::Chat;

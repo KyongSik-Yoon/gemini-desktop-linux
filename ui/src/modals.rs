@@ -2,6 +2,7 @@ use crate::i18n::{LanguagePref, Locale, pick, t};
 use crate::icons::Icon;
 use crate::ipc::{ConversationSummary, RegisteredDevice};
 use crate::markdown_view;
+use crate::selectable_text::{SelectableArea, selectable_text};
 use crate::theme::{AppTheme, ThemeMode, font_medium, font_regular, font_semibold};
 use crate::{
     App, CanvasPreviewState, Message, SEARCH_INPUT_ID, chunk_elements, format_reset_time,
@@ -454,11 +455,16 @@ impl App {
                     failed_images: &self.failed_image_keys,
                     inflight_images: &self.inflight_image_keys,
                     loading_phase: self.loading_phase,
+                    text_selection: &self.text_selection,
                 },
             );
             let scroll_fg = self.palette.text_primary;
             container(
-                scrollable(container(rendered).padding([18, 22]).width(Fill))
+                scrollable(SelectableArea::new(
+                    container(rendered).padding([18, 22]).width(Fill),
+                    self.text_selection.clone(),
+                    Message::CopyText,
+                ))
                     .width(Fill)
                     .height(Fill)
                     .direction(scrollable::Direction::Vertical(
@@ -480,17 +486,25 @@ impl App {
             .into()
         } else {
             let text_code = self.palette.text_code;
+            let sel_color = Color::from_rgba(
+                accent.r,
+                accent.g,
+                accent.b,
+                if pal.is_dark { 0.34 } else { 0.24 },
+            );
             container(
-                scrollable(
+                scrollable(SelectableArea::new(
                     container(
-                        text(&art.content)
+                        selectable_text(&art.content, self.text_selection.clone(), sel_color)
                             .size(12.5)
                             .font(iced::Font::MONOSPACE)
                             .line_height(text::LineHeight::Relative(1.52))
                             .color(text_code),
                     )
                     .padding([14, 16]),
-                )
+                    self.text_selection.clone(),
+                    Message::CopyText,
+                ))
                 .width(Fill)
                 .height(Fill)
                 .direction(scrollable::Direction::Both {
