@@ -241,14 +241,8 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "자동 모드" => ("Auto", "自動", "自动"),
         "원격 PC 선택" => ("Select remote PC", "リモート PC を選択", "选择远程电脑"),
         "사고 과정 숨기기" => ("Hide thinking", "思考プロセスを隠す", "隐藏思考过程"),
-        "생각하는 중..." => ("Thinking...", "思考中...", "正在思考..."),
         "사고 과정 표시" => ("Show thinking", "思考プロセスを表示", "显示思考过程"),
         "원격 도구 실행" => ("Remote tool execution", "リモートツール実行", "远程工具执行"),
-        "원격 PC 실행 결과를 정리하는 중..." => (
-            "Summarizing remote PC results...",
-            "リモート PC の実行結果をまとめています...",
-            "正在整理远程电脑的执行结果...",
-        ),
         "첨부한 음성 녹음을 듣고 답변해 주세요." => (
             "Please listen to the attached audio recording and respond.",
             "添付した音声録音を聞いて回答してください。",

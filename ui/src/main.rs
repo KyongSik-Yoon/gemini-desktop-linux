@@ -1559,8 +1559,11 @@ impl App {
             subs.push(time::every(STREAM_REPARSE_INTERVAL).map(|_| Message::StreamReparseDue));
         }
 
-        // 녹음 중이거나 토스트 표시 중일 때만 1초 타이머를 구동해 유휴 리드로우를 0으로 줄인다.
-        if self.voice_recorder.is_some() || self.toast.is_some() {
+        // 녹음 중이거나 토스트·작업 시간을 표시하는 중일 때만 1초 타이머를 구동해 유휴 리드로우를 0으로 줄인다.
+        if self.voice_recorder.is_some()
+            || self.toast.is_some()
+            || (self.is_work_clock_visible() && !self.is_loading_visible())
+        {
             subs.push(time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
 
@@ -1618,28 +1621,27 @@ impl App {
             .any(|it| self.inflight_image_keys.contains(&it.id))
     }
 
-    fn is_streaming_waiting_indicator_visible(&self) -> bool {
-        if !self.is_streaming {
-            return false;
-        }
-        let Some(last) = self.messages.last() else {
-            return false;
-        };
-        if last.role != Role::Model {
-            return false;
-        }
-        let has_body = !last.raw_text.is_empty()
-            || !last.generated_images.is_empty()
-            || !last.artifacts.is_empty()
-            || last.follow_up.is_some()
-            || last.elicitations.is_some()
-            || !last.action_cards.is_empty()
-            || last.awaiting_input;
-        let has_thinking_timeline = !last.thoughts.trim().is_empty()
-            || !last.status_text.is_empty()
-            || last.raw_text.is_empty();
-        let live_tool_running = !self.remote_status.current_tool.is_empty();
-        !has_body || ((has_thinking_timeline || live_tool_running) && !last.awaiting_input)
+    /// 받고 있는 답. 사용자의 답을 기다리며 멈춘 답은 일하는 중이 아니므로 뺀다.
+    fn working_answer(&self) -> Option<&ChatMessage> {
+        self.messages
+            .last()
+            .filter(|m| self.is_streaming && m.role == Role::Model && !m.awaiting_input)
+    }
+
+    /// 받고 있는 답에 움직이는 그림(스피너)이 있는지. 글이 나오기 시작하면 멈춘다.
+    pub(crate) fn is_streaming_waiting_indicator_visible(&self) -> bool {
+        self.working_answer().is_some_and(|m| m.raw_text.is_empty())
+    }
+
+    /// 받고 있는 답에 "N초 동안 작업 중"이 보이는지. 1초에 한 번만 다시 그리면 된다.
+    fn is_work_clock_visible(&self) -> bool {
+        self.main_window.is_some()
+            && matches!(self.active_section, ActiveSection::Chat)
+            && self.working_answer().is_some_and(|m| {
+                m.raw_text.is_empty()
+                    || !m.thoughts.trim().is_empty()
+                    || !m.status_text.trim().is_empty()
+            })
     }
 
     /// 현재 활성 메인 섹션에서 상단 2px 진행선을 띄울 수준의 로딩이 진행 중인지 판별한다.
@@ -9201,16 +9203,27 @@ mod url_safety_tests {
             "Gemini".into(),
         ));
         assert!(
-            app.is_loading_visible(),
+            app.is_work_clock_visible(),
             "Working for Ns must keep ticking when thoughts timeline is visible alongside text"
         );
-
-        app.messages[0].thoughts.clear();
         app.remote_status.current_tool = "run_command".into();
+        assert!(app.is_work_clock_visible(), "a running tool must not stop the clock");
         assert!(
-            app.is_loading_visible(),
-            "live tool running must keep ticking even after text arrives"
+            !app.is_loading_visible(),
+            "once text streams, one redraw a second is enough"
         );
+
+        app.messages[0].awaiting_input = true;
+        assert!(!app.is_work_clock_visible(), "nothing moves while Gemini waits for the user");
+        app.messages[0].awaiting_input = false;
+        app.is_streaming = false;
+        assert!(!app.is_work_clock_visible(), "a finished answer needs no timer");
+
+        app.is_streaming = true;
+        app.messages[0].raw_text.clear();
+        assert!(app.is_loading_visible(), "the spinner moves until text arrives");
+        app.main_window = None;
+        assert!(!app.is_work_clock_visible() && !app.is_loading_visible());
     }
 
     #[test]

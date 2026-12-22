@@ -1709,6 +1709,8 @@ impl App {
                 let thinking_live = is_streaming_here && msg.raw_text.is_empty();
                 let show_thinking_timeline = !thoughts_text.is_empty() || thinking_live;
                 let show_thoughts = msg.thoughts_expanded.unwrap_or(false);
+                // 움직이는 그림은 프레임마다 화면을 다시 만든다. 글이 흐르는 동안에는 그리지 않는다.
+                let animate = is_last && self.is_streaming_waiting_indicator_visible();
                 if show_thinking_timeline {
                     let elapsed_secs = if is_streaming_here {
                         self.stream_started_at
@@ -1741,17 +1743,45 @@ impl App {
                     } else {
                         Icon::ChevronDown.view(12.0, text_muted)
                     };
-                    let toggle = button(
-                        row![
-                            text(header_label)
+                    let running_tool = live_tool_running.then(|| {
+                        let tool_name =
+                            truncate_single_line(self.remote_status.current_tool.trim(), 52);
+                        match loc {
+                            crate::i18n::Locale::Ko => format!("{tool_name} 실행 중"),
+                            crate::i18n::Locale::En => format!("Running {tool_name}"),
+                            crate::i18n::Locale::Ja => format!("{tool_name} を実行中"),
+                            crate::i18n::Locale::Zh => format!("正在运行 {tool_name}"),
+                        }
+                    });
+                    let mut toggle_row = row![].spacing(6).align_y(Alignment::Center);
+                    if animate && !show_thoughts {
+                        toggle_row = toggle_row
+                            .push(crate::loading::spinner(pal, self.loading_phase, 4.0));
+                    }
+                    toggle_row = toggle_row.push(
+                        text(header_label).size(12.5).font(font_medium()).color(text_muted),
+                    );
+                    // 접어 두어도 지금 무엇을 하는지는 보여 준다.
+                    if is_streaming_here && !show_thoughts {
+                        let now: std::borrow::Cow<'_, str> = match &running_tool {
+                            Some(label) => label.as_str().into(),
+                            None => thoughts_text
+                                .rsplit("\n\n")
+                                .map(str::trim)
+                                .find(|s| !s.is_empty())
+                                .map_or_else(
+                                    || t(loc, "생각하는 중").into(),
+                                    |step| truncate_single_line(step, 52).into(),
+                                ),
+                        };
+                        toggle_row = toggle_row.push(
+                            text(format!("· {now}"))
                                 .size(12.5)
-                                .font(font_medium())
-                                .color(text_muted),
-                            chevron_icon,
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    )
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::None),
+                        );
+                    }
+                    let toggle = button(toggle_row.push(chevron_icon))
                     .on_press(Message::ToggleMessageThoughts(idx))
                     .padding([2, 2])
                     .style(move |_, status| ghost_btn_style(status, bg_hover, text_muted, 6.0));
@@ -1795,7 +1825,7 @@ impl App {
                         let last_step_idx = steps.len().saturating_sub(1);
                         for (step_idx, step) in steps.iter().enumerate() {
                             let is_active_step =
-                                thinking_live && !live_tool_running && step_idx == last_step_idx;
+                                animate && !live_tool_running && step_idx == last_step_idx;
                             let step_icon: Element<'_, Message> = if is_active_step {
                                 container(crate::loading::spinner(pal, self.loading_phase, 4.0))
                                     .padding(Padding {
@@ -1833,27 +1863,24 @@ impl App {
                             );
                         }
 
-                        if thinking_live && live_tool_running {
-                            let tool_name =
-                                truncate_single_line(self.remote_status.current_tool.trim(), 52);
-                            let running_label = match loc {
-                                crate::i18n::Locale::Ko => format!("{tool_name} 실행 중"),
-                                crate::i18n::Locale::En => format!("Running {tool_name}"),
-                                crate::i18n::Locale::Ja => format!("{tool_name} を実行中"),
-                                crate::i18n::Locale::Zh => format!("正在运行 {tool_name}"),
+                        if let Some(running_label) = running_tool {
+                            let icon: Element<'_, Message> = if animate {
+                                crate::loading::spinner(pal, self.loading_phase, 4.0)
+                            } else {
+                                Icon::Sparkle.view(14.0, text_muted).into()
                             };
                             steps_col = steps_col.push(
                                 row![
-                                    crate::loading::spinner(pal, self.loading_phase, 4.0),
+                                    icon,
                                     text(running_label)
                                         .size(13.0)
-                                        .color(live_color)
+                                        .color(if animate { live_color } else { text_primary })
                                         .wrapping(text::Wrapping::WordOrGlyph),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                             );
-                        } else if thinking_live && steps.is_empty() {
+                        } else if animate && steps.is_empty() {
                             steps_col = steps_col.push(
                                 row![
                                     crate::loading::spinner(pal, self.loading_phase, 4.0),
@@ -2372,20 +2399,7 @@ impl App {
                     || msg.elicitations.is_some()
                     || has_action_card;
 
-                if !has_body && is_streaming_here && !show_thinking_timeline {
-                    let waiting_msg = if live_tool_running || !visible_tools.is_empty() {
-                        t(loc, "원격 PC 실행 결과를 정리하는 중...")
-                    } else {
-                        t(loc, "생각하는 중...")
-                    };
-                    content = content.push(crate::loading::inline(
-                        pal,
-                        self.loading_phase,
-                        waiting_msg,
-                        14.0,
-                        text_secondary,
-                    ));
-                } else if has_body {
+                if has_body {
                     if !msg.raw_text.is_empty()
                         || !msg.generated_images.is_empty()
                         || !msg.artifacts.is_empty()

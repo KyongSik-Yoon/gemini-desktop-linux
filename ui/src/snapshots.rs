@@ -217,6 +217,14 @@ fn 채팅_화면_스냅샷() {
         sample_action_card_chat(&mut ac_app, true);
         shoot(&ac_app, &format!("chat-action-card-{tag}"));
 
+        for (name, expanded) in [("folded", false), ("open", true)] {
+            let mut app = sample_app(mode);
+            sample_working_chat(&mut app, expanded);
+            shoot(&app, &format!("chat-working-{name}-{tag}"));
+            app.messages[1].raw_text = "I will run the listing first.".into();
+            app.messages[1].markdown = crate::markdown_view::ParsedMarkdown::parse(&app.messages[1].raw_text);
+            shoot(&app, &format!("chat-working-text-{name}-{tag}"));
+        }
         app.error_banner = Some("스트리밍 오류: 연결이 끊어졌습니다".into());
         app.toast = Some(("클립보드에 복사했습니다".into(), 3));
         shoot(&app, &format!("chat-banner-toast-{tag}"));
@@ -844,4 +852,52 @@ fn action_card_click_and_state_guards() {
     assert!(!abort_app.is_streaming);
     assert!(abort_app.messages[1].aborted);
     assert!(!abort_app.messages[1].awaiting_input);
+}
+
+/// 도구를 돌리며 일하는 중인 답. 도우미 카드도 함께 있다.
+fn sample_working_chat(app: &mut App, expanded: bool) {
+    app.locale = Locale::En;
+    app.active_conv_id = Some("c_working".into());
+    app.messages.push(ChatMessage::user("Read the two files and add them up".into(), Vec::new()));
+    let mut answer = ChatMessage::model(
+        String::new(),
+        "Preparing your computer for terminal commands\n\nReading your scratchpad file".into(),
+        "Gemini 3 Pro".into(),
+    );
+    answer.thoughts_expanded = expanded.then_some(true);
+    answer.status_text = "Reading your scratchpad file".into();
+    answer.tool_activities = de(json!([
+        {"id": "t1", "name": "Running command", "summary": "Listing the folder", "tool_name": "run_command"}
+    ]));
+    answer.subagents = de(json!([
+        {"conversation_id": "s1", "title": "Read r.txt", "state": 1, "local": true, "status_text": "Reading requested file contents"}
+    ]));
+    app.messages.push(answer);
+    app.is_streaming = true;
+    app.stream_started_at = Some(std::time::Instant::now());
+}
+
+#[test]
+fn folded_timeline_still_says_what_gemini_is_doing() {
+    let finds = |app: &App, label: &str| {
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        Simulator::with_size(settings, Size::new(WINDOW.0, WINDOW.1), app.view(window::Id::unique()))
+            .find(label)
+            .is_ok()
+    };
+    let mut app = sample_app(ThemeMode::Dark);
+    sample_working_chat(&mut app, false);
+    assert!(finds(&app, "Working for 0s") && finds(&app, "· Reading your scratchpad file"));
+    assert!(finds(&app, "Read r.txt"), "the worker card stays next to the timeline");
+
+    app.remote_status.current_tool = "run_command".into();
+    assert!(finds(&app, "· Running run_command"));
+
+    app.remote_status.current_tool.clear();
+    app.messages[1].thoughts.clear();
+    app.messages[1].status_text.clear();
+    assert!(finds(&app, "· Thinking"));
+
+    app.is_streaming = false;
+    assert!(!finds(&app, "· Thinking"));
 }
