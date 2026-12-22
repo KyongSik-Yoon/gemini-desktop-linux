@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -432,7 +434,7 @@ func (e *Executor) Declarations() []proto.FunctionDecl {
 					"query":            {Type: proto.TypeString, Description: "Search pattern"},
 					"path":             {Type: proto.TypeString, Description: "File or directory path"},
 					"is_regex":         {Type: proto.TypeBoolean, Description: "Whether query is a regex"},
-					"case_insensitive": {Type: proto.TypeBoolean, Description: "Case-insensitive search"},
+					"case_insensitive": {Type: proto.TypeBoolean, Description: "Case-insensitive search (default true)"},
 				},
 			},
 		},
@@ -608,7 +610,10 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 		return r, nil, "", err
 	case "view_file":
 		return e.toolViewFile(ctx, args)
-	case "write_file", "write_to_file", "create_file":
+	case "write_to_file":
+		r, err := e.toolWriteToFile(args)
+		return r, nil, "", err
+	case "write_file", "create_file":
 		r, err := e.toolWriteFile(args)
 		return r, nil, "", err
 	case "replace_file_content":
@@ -672,9 +677,9 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 }
 
 func (e *Executor) defaultWorkDir(args map[string]any) string {
-	wd := strArg(args, "working_directory", "cwd", "directory")
+	wd := strArg(args, "working_directory", "Cwd", "cwd", "directory")
 	if wd != "" {
-		return expandHome(wd)
+		return expandPath(wd)
 	}
 	if first := e.cfg.FirstConnectedFolder(); first != "" {
 		return first
@@ -932,7 +937,7 @@ func resolvePathSafely(rawPath string) (string, error) {
 	if trimmed == "" || strings.IndexByte(trimmed, 0) != -1 {
 		return "", fmt.Errorf("유효하지 않은 경로입니다")
 	}
-	absPath, err := filepath.Abs(expandHome(trimmed))
+	absPath, err := filepath.Abs(expandPath(trimmed))
 	if err != nil {
 		return "", fmt.Errorf("경로 정규화 실패: %w", err)
 	}
@@ -966,7 +971,7 @@ func resolvePathSafely(rawPath string) (string, error) {
 }
 
 func resolvePathBestEffort(p string) string {
-	abs, err := filepath.Abs(expandHome(p))
+	abs, err := filepath.Abs(expandPath(p))
 	if err != nil {
 		return filepath.Clean(p)
 	}
@@ -1039,7 +1044,7 @@ func (e *Executor) validatePathInWorkspace(rawPath string) (string, error) {
 	if trimmed == "" || strings.IndexByte(trimmed, 0) != -1 {
 		return "", fmt.Errorf("유효하지 않은 경로입니다")
 	}
-	rawAbs, err := filepath.Abs(expandHome(trimmed))
+	rawAbs, err := filepath.Abs(expandPath(trimmed))
 	if err != nil {
 		return "", fmt.Errorf("경로 정규화 실패: %w", err)
 	}
@@ -1199,6 +1204,15 @@ func (e *Executor) toolViewFile(ctx context.Context, args map[string]any) (map[s
 }
 
 func (e *Executor) toolWriteFile(args map[string]any) (map[string]any, error) {
+	return e.writeFile(args, true)
+}
+
+// toolWriteToFile은 공식 write_to_file이다. Overwrite가 true가 아니면 이미 있는 파일을 건드리지 않는다.
+func (e *Executor) toolWriteToFile(args map[string]any) (map[string]any, error) {
+	return e.writeFile(args, boolArg(args, "Overwrite", "overwrite"))
+}
+
+func (e *Executor) writeFile(args map[string]any, overwrite bool) (map[string]any, error) {
 	p, err := e.validatePathInWorkspace(strArg(args, "path", "TargetFile", "AbsolutePath"))
 	if err != nil {
 		return nil, err
@@ -1207,7 +1221,22 @@ func (e *Executor) toolWriteFile(args map[string]any) (map[string]any, error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+	flag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if !overwrite {
+		flag = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	}
+	f, err := os.OpenFile(p, flag, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("이미 있는 파일입니다: %s. 덮어쓰려면 Overwrite를 true로 하거나 다른 경로를 쓰세요", p)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_, err = f.WriteString(content)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -1224,64 +1253,6 @@ func existingFilePerm(p string) os.FileMode {
 		}
 	}
 	return 0o644
-}
-
-func (e *Executor) toolReplaceFileContent(args map[string]any) (map[string]any, error) {
-	p, err := e.validatePathInWorkspace(strArg(args, "path", "TargetFile"))
-	if err != nil {
-		return nil, err
-	}
-	oldStr := strArg(args, "old_str", "TargetContent")
-	newStr := strArg(args, "new_str", "ReplacementContent")
-	if oldStr == "" {
-		return nil, fmt.Errorf("old_str가 비어 있어 치환할 수 없습니다")
-	}
-	data, err := readRegularFileLimited(p, maxReadFileBytes)
-	if err != nil {
-		return nil, err
-	}
-	text := string(data)
-	if !strings.Contains(text, oldStr) {
-		return nil, fmt.Errorf("파일에서 old_str를 찾을 수 없습니다: %s", p)
-	}
-	updated := strings.Replace(text, oldStr, newStr, 1)
-	if err := os.WriteFile(p, []byte(updated), existingFilePerm(p)); err != nil {
-		return nil, err
-	}
-	return map[string]any{"success": true, "path": p}, nil
-}
-
-func (e *Executor) toolMultiReplaceFileContent(args map[string]any) (map[string]any, error) {
-	p, err := e.validatePathInWorkspace(strArg(args, "path", "TargetFile"))
-	if err != nil {
-		return nil, err
-	}
-	chunks, _ := args["replacement_chunks"].([]any)
-	if len(chunks) == 0 {
-		chunks, _ = args["ReplacementChunks"].([]any)
-	}
-	data, err := readRegularFileLimited(p, maxReadFileBytes)
-	if err != nil {
-		return nil, err
-	}
-	text := string(data)
-	applied := 0
-	for _, c := range chunks {
-		cm, ok := c.(map[string]any)
-		if !ok {
-			continue
-		}
-		oldStr := strArg(cm, "old_str", "TargetContent")
-		newStr := strArg(cm, "new_str", "ReplacementContent")
-		if oldStr != "" && strings.Contains(text, oldStr) {
-			text = strings.Replace(text, oldStr, newStr, 1)
-			applied++
-		}
-	}
-	if err := os.WriteFile(p, []byte(text), existingFilePerm(p)); err != nil {
-		return nil, err
-	}
-	return map[string]any{"success": true, "path": p, "applied_edits": applied}, nil
 }
 
 func (e *Executor) toolListDirectory(args map[string]any) (map[string]any, error) {
@@ -1476,7 +1447,7 @@ func (e *Executor) toolConnectFolders(args map[string]any) (map[string]any, erro
 	if raw, ok := args["paths"].([]any); ok {
 		for _, item := range raw {
 			if s, ok := item.(string); ok {
-				paths = append(paths, expandHome(s))
+				paths = append(paths, expandPath(s))
 			}
 		}
 	}
@@ -2212,15 +2183,31 @@ func intArg(args map[string]any, def int, keys ...string) int {
 }
 
 func boolArg(args map[string]any, keys ...string) bool {
+	return boolArgOr(args, false, keys...)
+}
+
+func boolArgOr(args map[string]any, def bool, keys ...string) bool {
 	for _, k := range keys {
 		if v, ok := args[k].(bool); ok {
 			return v
 		}
 	}
-	return false
+	return def
 }
 
-func expandHome(p string) string {
+var pathVarRe = regexp.MustCompile(`\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))`)
+
+// expandPath는 경로 앞의 ~ 와 $HOME 같은 환경 변수를 푼다(공식 도구 설명이 경로에 환경 변수를 허용한다).
+// 없는 변수는 그대로 둔다. Outer$Inner.class 처럼 이름에 $가 든 파일이 있기 때문이다.
+func expandPath(p string) string {
+	if strings.Contains(p, "$") {
+		p = pathVarRe.ReplaceAllStringFunc(p, func(ref string) string {
+			if v := os.Getenv(strings.Trim(ref, "${}")); v != "" {
+				return v
+			}
+			return ref
+		})
+	}
 	if p == "~" {
 		if home, err := os.UserHomeDir(); err == nil {
 			return home

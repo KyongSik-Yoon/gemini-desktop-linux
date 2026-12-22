@@ -10,6 +10,9 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ### Fixes & Polish
 
+- **File Edits From Gemini No Longer Hit the Wrong Place**: When Gemini works on your files, creating a file no longer silently replaces one that already exists, a replacement stays inside the lines Gemini named, and "replace all" replaces every match. Editing several places in one step used to report success without changing anything; it now works, and if any part cannot be applied, the file is left untouched and Gemini is told why.
+- **Commands Run in the Folder Gemini Picks**: Commands from Gemini now start in the working folder it asked for instead of always starting in your first connected folder, and file paths such as `$HOME/notes.txt` are understood. Reading and editing files is still limited to your connected folders.
+- **File Search Ignores Upper and Lower Case**: When Gemini searches inside your files, `hello` now also finds `Hello`, unless it asks for an exact match.
 - **Checked Against Gemini 1.159.5.1849**: Compared with 1.159.4.1815, the new macOS release has the same service paths, feature modes, tool names, and Korean and English interface text, so nothing needed to be ported. ([#19](https://github.com/KyongSik-Yoon/gemini-desktop-linux/issues/19))
 
 ## [v0.9.1] - 2026-12-21

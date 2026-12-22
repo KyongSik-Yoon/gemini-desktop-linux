@@ -209,7 +209,7 @@ func (e *Executor) toolGrepSearchWithLimits(ctx context.Context, args map[string
 		return nil, err
 	}
 	isRegex := boolArg(args, "is_regex", "IsRegex")
-	caseInsensitive := boolArg(args, "case_insensitive", "CaseInsensitive")
+	caseInsensitive := boolArgOr(args, true, "case_insensitive", "CaseInsensitive") // 공식 기본값은 true
 
 	matcher := newGrepMatcher(query, isRegex, caseInsensitive)
 
