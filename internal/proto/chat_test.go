@@ -447,7 +447,7 @@ func TestDecodeRemyToolCallF8NamespaceAndToolName(t *testing.T) {
 	status := NewBuilder()
 	status.AppendMessage(13, remy.Bytes())
 
-	_, _, acts, awaiting := decodeStatusUpdateResponseDetail(status.Bytes())
+	_, _, acts, awaiting, _, _ := decodeStatusUpdateResponseDetail(status.Bytes())
 	if awaiting {
 		t.Fatalf("expected awaiting=false for normal tool status")
 	}
@@ -745,5 +745,162 @@ func TestExtractActionCardsPreservesCodeBlocks(t *testing.T) {
 	}
 	if cleaned != raw {
 		t.Fatalf("expected code-fenced text unchanged: got=%q want=%q", cleaned, raw)
+	}
+}
+
+func decodeTestTurn(t *testing.T, savedResp []byte) ConversationTurn {
+	t.Helper()
+	turn := NewBuilder()
+	turn.AppendMessage(4, savedResp)
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("decode turns failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	return decoded.Turns[0]
+}
+
+func buildRemyStatus(thinking string, state int32, summary string) []byte {
+	remy := NewBuilder()
+	if thinking != "" {
+		remy.AppendString(4, thinking)
+	}
+	if state != 0 {
+		ps := NewBuilder()
+		ps.AppendInt32(1, state)
+		remy.AppendMessage(5, ps.Bytes())
+	}
+	if summary != "" {
+		remy.AppendString(10, summary)
+	}
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+	return status.Bytes()
+}
+
+func TestDecodeCompletedTurnIgnoresSavedResponseField10ForAwaitingInput(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_done")
+	dt := NewBuilder()
+	dt.AppendString(1, "완료된 답변")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, CompletenessComplete)
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendInt32(10, 1)
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	if got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=false for completed turn")
+	}
+	if got.ModelText != "완료된 답변" {
+		t.Fatalf("unexpected ModelText: %q", got.ModelText)
+	}
+}
+
+func TestDecodeTurnRemyStateLaterCompletionClearsAwaitingInput(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_resume")
+	dt := NewBuilder()
+	dt.AppendString(1, "이어서 완료")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, CompletenessComplete)
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("", 2, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("", 1, "완료"))
+	savedResp.AppendInt32(10, 1)
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	if got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=false after remy state completed")
+	}
+}
+
+func TestDecodeTurnRemyPauseStateOverridesSavedResponseField10(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_pause")
+	dt := NewBuilder()
+	dt.AppendString(1, "질문")
+	mr.AppendMessage(2, dt.Bytes())
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("", 2, ""))
+	savedResp.AppendInt32(10, 1)
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	if !got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=true when remy state is awaiting input")
+	}
+}
+
+func TestDecodeTurnCollectsRemyThinkingAndUsesSummaryStatus(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_task")
+	dt := NewBuilder()
+	dt.AppendString(1, "최종 본문")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, CompletenessComplete)
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("Mapping out your research steps\n\n", 4, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("Browsing Gemini documentation online...\n\n", 4, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("Mapping out your research steps\n\n", 4, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("Reading the documentation\n\n", 1, "작업을 마쳤습니다."))
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	wantThoughts := "Mapping out your research steps\n\nBrowsing Gemini documentation online...\n\nReading the documentation"
+	if got.Thoughts != wantThoughts {
+		t.Fatalf("Thoughts mismatch:\ngot  =%q\nwant =%q", got.Thoughts, wantThoughts)
+	}
+	if got.StatusText != "작업을 마쳤습니다." {
+		t.Fatalf("StatusText mismatch: got=%q want=%q", got.StatusText, "작업을 마쳤습니다.")
+	}
+}
+
+func TestDecodeClientGenerateResponseRemyStateAndThinking(t *testing.T) {
+	ids := NewBuilder()
+	ids.AppendString(1, "c_task")
+	ids.AppendString(2, "r_task")
+	cgr := NewBuilder()
+	cgr.AppendMessage(2, ids.Bytes())
+	cgr.AppendMessage(6, buildRemyStatus("Browsing docs\n\n", 4, "요약"))
+	stream := NewBuilder()
+	stream.AppendMessage(1, cgr.Bytes())
+	frame := NewBuilder()
+	frame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+
+	chunks, err := DecodeProcessQueryResponseFrame(frame.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("decode stream frame failed: chunks=%d err=%v", len(chunks), err)
+	}
+	ch := chunks[0]
+	if !ch.HasRemyState || ch.AwaitingInput {
+		t.Fatalf("unexpected remy state flags: has=%v awaiting=%v", ch.HasRemyState, ch.AwaitingInput)
+	}
+	if ch.Thoughts != "Browsing docs" {
+		t.Fatalf("unexpected remy chunk Thoughts: %q", ch.Thoughts)
+	}
+	if ch.StatusText != "요약" {
+		t.Fatalf("unexpected remy chunk StatusText: %q", ch.StatusText)
+	}
+
+	cgrPaused := NewBuilder()
+	cgrPaused.AppendMessage(6, buildRemyStatus("", 2, ""))
+	streamPaused := NewBuilder()
+	streamPaused.AppendMessage(1, cgrPaused.Bytes())
+	framePaused := NewBuilder()
+	framePaused.AppendMessage(extClientGenerateRespStream, streamPaused.Bytes())
+	chunks, err = DecodeProcessQueryResponseFrame(framePaused.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("decode paused frame failed: chunks=%d err=%v", len(chunks), err)
+	}
+	if !chunks[0].HasRemyState || !chunks[0].AwaitingInput {
+		t.Fatalf("unexpected paused remy flags: has=%v awaiting=%v", chunks[0].HasRemyState, chunks[0].AwaitingInput)
 	}
 }

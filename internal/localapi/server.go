@@ -1417,9 +1417,7 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	if len(turn.ActionCards) > 0 {
 		out.ActionCards = turn.ActionCards
 	}
-	if turn.AwaitingInput {
-		out.AwaitingInput = true
-	}
+	out.AwaitingInput = turn.AwaitingInput
 	if turn.FollowUp != nil {
 		out.FollowUp = turn.FollowUp
 	}

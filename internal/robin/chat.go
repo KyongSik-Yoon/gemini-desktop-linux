@@ -676,7 +676,9 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				if len(ch.ActionCards) > 0 {
 					final.ActionCards = mergeActionCards(final.ActionCards, ch.ActionCards)
 				}
-				if ch.AwaitingInput {
+				if ch.HasRemyState {
+					final.AwaitingInput = ch.AwaitingInput
+				} else if ch.AwaitingInput {
 					final.AwaitingInput = true
 				}
 				if ch.FollowUp != nil {
@@ -697,9 +699,16 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 						final.Text = ch.Text
 					}
 					if ch.Thoughts != "" {
-						if strings.HasPrefix(ch.Thoughts, prevThoughts) {
+						switch {
+						case strings.HasPrefix(ch.Thoughts, prevThoughts):
 							ch.ThoughtsDelta = ch.Thoughts[len(prevThoughts):]
-						} else if ch.Thoughts != prevThoughts {
+						case prevThoughts != "" && strings.Contains(prevThoughts, ch.Thoughts):
+							ch.Thoughts = prevThoughts
+							ch.ThoughtsDelta = ""
+						case prevThoughts != "":
+							ch.ThoughtsDelta = "\n\n" + ch.Thoughts
+							ch.Thoughts = prevThoughts + ch.ThoughtsDelta
+						default:
 							ch.ThoughtsDelta = ch.Thoughts
 						}
 						prevThoughts = ch.Thoughts

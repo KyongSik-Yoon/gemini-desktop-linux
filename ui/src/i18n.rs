@@ -1947,6 +1947,12 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Geminiはリクエストされたアクションを実行する前に確認を待っています。",
             "Gemini 在执行请求的操作前已暂停，正在等待您的确认。",
         ),
+        "이 턴에서 작업 확인을 요청했습니다." => (
+            "This turn requested action confirmation.",
+            "このターンでアクション確認がリクエストされました。",
+            "此轮对话请求了操作确认。",
+        ),
+        "생각하는 중" => ("Thinking", "思考中", "思考中"),
         "승인 후 계속" => ("Approve & continue", "承認して続行", "批准并继续"),
         "승인하고 계속 진행해줘" => (
             "Approve and continue.",

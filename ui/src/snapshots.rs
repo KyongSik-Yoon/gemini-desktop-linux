@@ -144,12 +144,17 @@ fn sample_chat(app: &mut App) {
         "요청을 나눠 봅니다. 먼저 반복 구현을 쓰고, 넘침은 checked_add 로 처리합니다.".into(),
         "Gemini 3 Pro".into(),
     );
-    answer.thoughts_expanded = true;
+    answer.thoughts_expanded = Some(true);
+    answer.worked_secs = Some(5);
     answer.tool_activities = de(json!([
         {"id": "t1", "name": "run_command", "action": "실행", "summary": "cargo test --quiet",
          "tool_name": "run_command"},
         {"id": "t2", "name": "read_file", "action": "읽기", "summary": "ui/src/main.rs", "tool_name": "read_file"}
     ]));
+    answer.action_cards = de(json!([
+        {"id": "action_1"}
+    ]));
+    answer.awaiting_input = true;
     answer.follow_up = Some(de(json!({"label": "u128 버전도 보기", "query": "u128 버전도 보여줘"})));
     app.messages.push(answer);
 }

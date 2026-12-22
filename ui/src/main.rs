@@ -220,7 +220,7 @@ pub(crate) struct ChatMessage {
     pub(crate) raw_text: String,
     pub(crate) markdown: markdown_view::ParsedMarkdown,
     pub(crate) thoughts: String,
-    pub(crate) thoughts_expanded: bool,
+    pub(crate) thoughts_expanded: Option<bool>,
     pub(crate) model_name: String,
     pub(crate) model_display_name: String,
     pub(crate) memory_saved: bool,
@@ -243,6 +243,7 @@ pub(crate) struct ChatMessage {
     pub(crate) elicitations: Option<ElicitationsGroup>,
     pub(crate) action_cards: Vec<ActionCard>,
     pub(crate) awaiting_input: bool,
+    pub(crate) worked_secs: Option<u64>,
     pub(crate) is_scheduled_run: bool,
     pub(crate) scheduled_title: String,
     pub(crate) aborted: bool,
@@ -256,7 +257,7 @@ impl ChatMessage {
             raw_text: text,
             markdown: markdown_view::ParsedMarkdown::empty(),
             thoughts: String::new(),
-            thoughts_expanded: false,
+            thoughts_expanded: None,
             model_name: String::new(),
             model_display_name: String::new(),
             memory_saved: false,
@@ -278,6 +279,7 @@ impl ChatMessage {
             elicitations: None,
             action_cards: Vec::new(),
             awaiting_input: false,
+            worked_secs: None,
             is_scheduled_run: false,
             scheduled_title: String::new(),
             aborted: false,
@@ -292,7 +294,7 @@ impl ChatMessage {
             raw_text: text,
             markdown: md,
             thoughts,
-            thoughts_expanded: false,
+            thoughts_expanded: None,
             model_name,
             model_display_name: String::new(),
             memory_saved: false,
@@ -314,6 +316,7 @@ impl ChatMessage {
             elicitations: None,
             action_cards: Vec::new(),
             awaiting_input: false,
+            worked_secs: None,
             is_scheduled_run: false,
             scheduled_title: String::new(),
             aborted: false,
@@ -369,12 +372,12 @@ impl ChatMessage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct MessageExpandState {
     tools_expanded: Option<bool>,
-    thoughts_expanded: bool,
+    thoughts_expanded: Option<bool>,
 }
 
 impl MessageExpandState {
     fn has_override(self) -> bool {
-        self.tools_expanded.is_some() || self.thoughts_expanded
+        self.tools_expanded.is_some() || self.thoughts_expanded.is_some()
     }
 }
 
@@ -389,8 +392,7 @@ struct ExpandedStateSnapshot {
 impl ExpandedStateSnapshot {
     fn capture(messages: &[ChatMessage]) -> Self {
         let has_any_override = messages.iter().any(|m| {
-            m.role == Role::Model
-                && (m.tools_expanded.is_some() || m.thoughts_expanded)
+            m.role == Role::Model && (m.tools_expanded.is_some() || m.thoughts_expanded.is_some())
         });
         if !has_any_override {
             return Self::default();
@@ -637,6 +639,7 @@ pub(crate) struct App {
     stream_seq: u64,
     pub(crate) is_streaming: bool,
     pub(crate) streaming_req_id: String,
+    pub(crate) stream_started_at: Option<Instant>,
     stream_abort_handle: Option<task::Handle>,
     last_stream_reparse: Option<Instant>,
     last_stream_scroll: Option<Instant>,
@@ -1124,6 +1127,7 @@ impl App {
             stream_seq: 0,
             is_streaming: false,
             streaming_req_id: String::new(),
+            stream_started_at: None,
             stream_abort_handle: None,
             last_stream_reparse: None,
             last_stream_scroll: None,
@@ -1539,7 +1543,7 @@ impl App {
             || last.elicitations.is_some()
             || !last.action_cards.is_empty()
             || last.awaiting_input;
-        !has_body || (!last.thoughts.is_empty() && !last.thoughts_expanded && last.raw_text.is_empty())
+        !has_body || (last.raw_text.is_empty() && !last.awaiting_input)
     }
 
     /// 현재 활성 메인 섹션에서 상단 2px 진행선을 띄울 수준의 로딩이 진행 중인지 판별한다.
@@ -4584,7 +4588,8 @@ impl App {
             }
             Message::ToggleMessageThoughts(idx) => {
                 if let Some(msg) = self.messages.get_mut(idx) {
-                    msg.thoughts_expanded = !msg.thoughts_expanded;
+                    let cur = msg.thoughts_expanded.unwrap_or(true);
+                    msg.thoughts_expanded = Some(!cur);
                     self.text_selection.clear();
                 }
                 Task::none()
@@ -5065,6 +5070,7 @@ impl App {
                     }
                     StreamEvent::Done(ch) => {
                         self.apply_chunk(&ch, true);
+                        self.finish_stream_timer();
                         self.is_streaming = false;
                         self.chat_scrolled_up = false;
                         self.stream_abort_handle = None;
@@ -5124,6 +5130,7 @@ impl App {
                     }
                     StreamEvent::Error(err) => {
                         self.flush_dirty_stream_markdown();
+                        self.finish_stream_timer();
                         self.is_streaming = false;
                         self.stream_abort_handle = None;
                         self.stream_had_attachments = false;
@@ -5335,6 +5342,7 @@ impl App {
         self.refreshing_conversation = false;
         self.preserve_scroll_on_turns_load = false;
         self.is_streaming = true;
+        self.stream_started_at = Some(Instant::now());
         self.streaming_req_id.clear();
         self.last_stream_reparse = None;
         self.last_stream_scroll = None;
@@ -5466,8 +5474,20 @@ impl App {
         if let Some(handle) = self.stream_abort_handle.take() {
             handle.abort();
         }
+        self.finish_stream_timer();
         self.is_streaming = false;
         self.cleanup_stream_temp_files();
+    }
+
+    fn finish_stream_timer(&mut self) {
+        if let Some(started) = self.stream_started_at.take() {
+            let secs = started.elapsed().as_secs();
+            if let Some(last) = self.messages.last_mut()
+                && last.role == Role::Model
+            {
+                last.worked_secs = Some(secs);
+            }
+        }
     }
 
     /// 현재 활성 대화 메시지에 포함된 이미지 캐시 키 집합을 반환한다.
@@ -5706,7 +5726,9 @@ impl App {
                     }
                 }
             }
-            if ch.awaiting_input {
+            if is_done {
+                last.awaiting_input = ch.awaiting_input;
+            } else if ch.awaiting_input {
                 last.awaiting_input = true;
             }
             for act in &ch.tool_activities {
@@ -7576,6 +7598,20 @@ mod url_safety_tests {
         app.apply_chunk(&ch, false);
         assert_eq!(app.messages[1].action_cards.len(), 2);
         assert!(app.messages[1].awaiting_input);
+
+        let done_ch = dummy_chunk("", "completed");
+        app.apply_chunk(&done_ch, true);
+        assert!(!app.messages[1].awaiting_input);
+
+        app.messages[1].awaiting_input = true;
+        let _ = app.update(Message::ApproveActionCard(1));
+        assert!(!app.messages[1].awaiting_input);
+        assert!(app.is_streaming);
+        assert!(app.stream_started_at.is_some());
+        app.cancel_active_stream();
+        assert!(!app.is_streaming);
+        assert!(app.stream_started_at.is_none());
+        assert!(app.messages.last().unwrap().worked_secs.is_some());
     }
 
     #[test]
@@ -8172,15 +8208,17 @@ mod url_safety_tests {
         // 사용자/모델 번갈아 6개 메시지: 모델 인덱스는 1, 3, 5
         assert_eq!(app.messages.len(), 6);
         assert_eq!(app.messages[1].tools_expanded, None);
-        assert!(!app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, None);
 
-        // 2) 사용자가 1번 모델은 도구 펼침 + 사고 과정 펼침, 2번 모델은 도구 펼침, 3번 모델은 도구 펼침
+        // 2) 사용자가 1번 모델은 도구 펼침, 사고 과정은 접었다 다시 펴서 명시적 펼침 상태로 만든다.
         let _ = app.update(Message::ToggleMessageTools(1));
+        let _ = app.update(Message::ToggleMessageThoughts(1));
+        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
         let _ = app.update(Message::ToggleMessageThoughts(1));
         let _ = app.update(Message::ToggleMessageTools(3));
         let _ = app.update(Message::ToggleMessageTools(5));
         assert_eq!(app.messages[1].tools_expanded, Some(true));
-        assert!(app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
         assert_eq!(app.messages[3].tools_expanded, Some(true));
         assert_eq!(app.messages[5].tools_expanded, Some(true));
 
@@ -8197,7 +8235,7 @@ mod url_safety_tests {
             }),
         ));
         assert_eq!(app.messages[1].tools_expanded, Some(true));
-        assert!(app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
         assert_eq!(app.messages[3].tools_expanded, Some(true));
         assert_eq!(app.messages[5].tools_expanded, Some(true));
 
@@ -8228,7 +8266,48 @@ mod url_safety_tests {
             }),
         ));
         assert_eq!(app.messages[1].tools_expanded, None);
-        assert!(!app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, None);
+    }
+
+    #[test]
+    fn 사고과정은_기본으로_보이고_접힘_상태는_대화갱신_후에도_유지된다() {
+        use crate::ipc::{ConversationTurn, ListTurnsResponse};
+
+        let make_turn = |req_id: &str, resp_id: &str| ConversationTurn {
+            request_id: req_id.into(),
+            response_id: resp_id.into(),
+            user_text: format!("질문 {req_id}"),
+            model_text: "본문".into(),
+            thoughts: "생각".into(),
+            timestamp_unix: 100,
+            ..Default::default()
+        };
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_thoughts".into());
+        app.conv_load_seq = 1;
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_thoughts".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![make_turn("r_1", "rc_1")],
+            }),
+        ));
+
+        assert_eq!(app.messages[1].thoughts_expanded, None);
+        assert!(app.messages[1].thoughts_expanded.unwrap_or(true));
+
+        let _ = app.update(Message::ToggleMessageThoughts(1));
+        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
+
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_thoughts".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![make_turn("r_1", "rc_1")],
+            }),
+        ));
+        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
     }
 
     #[test]

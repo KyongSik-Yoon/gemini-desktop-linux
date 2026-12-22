@@ -411,6 +411,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 		return ConversationTurn{}, err
 	}
 	var t ConversationTurn
+	var remyThoughts []string
 	for _, f := range fields {
 		switch f.Num {
 		case 1: // current_turn_identifiers (ResponseIdentifiers)
@@ -450,7 +451,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 					selectedID = string(s.Bytes)
 				case 5:
 					if s.WireType == WireBytes {
-						st, goalTitle, acts, awaiting := decodeStatusUpdateResponseDetail(s.Bytes)
+						st, goalTitle, acts, awaiting, hasRemyState, remyThinking := decodeStatusUpdateResponseDetail(s.Bytes)
 						if st != "" {
 							t.StatusText = st
 						}
@@ -460,13 +461,12 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 						if len(acts) > 0 {
 							t.ToolActivities = append(t.ToolActivities, acts...)
 						}
-						if awaiting {
-							t.AwaitingInput = true
+						if hasRemyState {
+							t.AwaitingInput = awaiting
 						}
-					}
-				case 10:
-					if s.WireType == WireVarint && s.Varint != 0 {
-						t.AwaitingInput = true
+						if remyThinking != "" && !slices.Contains(remyThoughts, remyThinking) {
+							remyThoughts = append(remyThoughts, remyThinking)
+						}
 					}
 				case 11:
 					t.Aborted = s.Varint != 0
@@ -484,6 +484,9 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			t.ResponseID = chosen.ResponseID
 			t.ModelText = chosen.Text
 			t.Thoughts = chosen.Thoughts
+			if t.Thoughts == "" && len(remyThoughts) > 0 {
+				t.Thoughts = strings.Join(remyThoughts, "\n\n")
+			}
 			t.CompletenessState = chosen.CompletenessState
 			t.MemorySaved = chosen.MemorySaved
 			if len(chosen.SegmentBreaks) > 0 {
@@ -1383,6 +1386,7 @@ type ChatStreamChunk struct {
 	Elicitations      *ElicitationsGroup      `json:"elicitations,omitempty"`
 	ActionCards       []ActionCard            `json:"action_cards,omitempty"`
 	AwaitingInput     bool                    `json:"awaiting_input,omitempty"`
+	HasRemyState      bool                    `json:"-"`
 	TargetDeviceName  string                  `json:"target_device_name,omitempty"`
 	Title             string                  `json:"title,omitempty"`
 	ModelAttribution  string                  `json:"model,omitempty"`
@@ -1459,6 +1463,7 @@ func decodeContinuationIdentifiers(data []byte) (convID, reqID string) {
 
 func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 	chunk := ChatStreamChunk{Type: "data"}
+	var remyThinking string
 	fields, _ := ParseFields(data)
 	logUnknownFieldsIfDebug("ClientGenerateResponse", fields, knownClientGenerateRespFields)
 	for _, f := range fields {
@@ -1497,15 +1502,21 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			}
 		case 6:
 			if f.WireType == WireBytes {
-				statusText, activities, awaiting := decodeStatusUpdateResponse(f.Bytes)
+				statusText, _, activities, awaiting, hasRemyState, thinking := decodeStatusUpdateResponseDetail(f.Bytes)
 				if statusText != "" {
 					chunk.StatusText = statusText
 				}
 				if len(activities) > 0 {
 					chunk.ToolActivities = append(chunk.ToolActivities, activities...)
 				}
-				if awaiting {
+				if hasRemyState {
+					chunk.HasRemyState = true
+					chunk.AwaitingInput = awaiting
+				} else if awaiting {
 					chunk.AwaitingInput = true
+				}
+				if thinking != "" {
+					remyThinking = thinking
 				}
 			}
 		case 9: // is_message_tree_completed
@@ -1529,12 +1540,10 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			}
 		}
 	}
+	if chunk.Thoughts == "" && remyThinking != "" {
+		chunk.Thoughts = remyThinking
+	}
 	return chunk
-}
-
-func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity, bool) {
-	statusText, _, activities, awaiting := decodeStatusUpdateResponseDetail(data)
-	return statusText, activities, awaiting
 }
 
 func isPrintableToolIdent(b []byte) bool {
@@ -1632,15 +1641,19 @@ func dedupToolActivities(in []RemoteToolActivity) []RemoteToolActivity {
 	return out
 }
 
-func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteToolActivity, bool) {
+func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteToolActivity, bool, bool, string) {
 	fields, err := ParseFields(data)
 	if err != nil {
-		return "", "", nil, false
+		return "", "", nil, false, false, ""
 	}
 	var statusText string
 	var goalTitle string
 	var activities []RemoteToolActivity
 	var awaitingInput bool
+	var hasRemyState bool
+	var remySummary string
+	var remyTitle string
+	var remyThoughts []string
 	for _, f := range fields {
 		switch f.Num {
 		case 1: // text
@@ -1734,15 +1747,19 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 						activities = append(activities, act)
 					}
 				case 4:
-					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						statusText = cleanToolStatusText(string(rf.Bytes), "")
+					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						step := cleanToolStatusText(string(rf.Bytes), "")
+						if step != "" && !slices.Contains(remyThoughts, step) {
+							remyThoughts = append(remyThoughts, step)
+						}
 					}
 				case 5:
 					if rf.WireType == WireBytes {
 						pfs, _ := ParseFields(rf.Bytes)
 						for _, pf := range pfs {
-							if pf.Num == 1 && pf.WireType == WireVarint && pf.Varint == 2 {
-								awaitingInput = true
+							if pf.Num == 1 && pf.WireType == WireVarint {
+								hasRemyState = true
+								awaitingInput = pf.Varint == 2
 							}
 						}
 					}
@@ -1752,22 +1769,36 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 						if goalTitle == "" {
 							goalTitle = title
 						}
-						if statusText == "" {
-							statusText = title
+						if remyTitle == "" {
+							remyTitle = title
 						}
 					}
 				case 10: // summary
-					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						statusText = cleanToolStatusText(string(rf.Bytes), "")
+					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						summary := cleanToolStatusText(string(rf.Bytes), "")
+						if summary != "" && remySummary == "" {
+							remySummary = summary
+						}
 					}
 				}
 			}
 		}
 	}
+	remyThinking := strings.Join(remyThoughts, "\n\n")
+	if statusText == "" {
+		switch {
+		case remySummary != "":
+			statusText = remySummary
+		case remyTitle != "":
+			statusText = remyTitle
+		case remyThinking != "":
+			statusText = remyThinking
+		}
+	}
 	if len(activities) > 0 && strings.Contains(statusText, "{tool_") {
 		statusText = cleanToolStatusText(statusText, activities[0].Name)
 	}
-	return statusText, goalTitle, dedupToolActivities(activities), awaitingInput
+	return statusText, goalTitle, dedupToolActivities(activities), awaitingInput, hasRemyState, remyThinking
 }
 
 // EncodeAbortGenerationRequest는 진행 중인 생성을 중단하는 요청을 인코딩한다.
