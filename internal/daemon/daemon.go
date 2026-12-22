@@ -74,6 +74,7 @@ type Daemon struct {
 	subscribers          map[chan robin.ToolExecEvent]struct{}
 	observedSessions     map[string]*observedSession
 	observedSessionOrder []string
+	observedSinceUnix    int64 // 이 시각까지 도착한 호출은 기록이 없을 수 있다(데몬을 켜기 전, 밀려난 세션)
 }
 
 type sessionEntry struct {
@@ -125,6 +126,8 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 		activeSessions: make(map[string]*sessionEntry),
 		lastHintProbe:  make(map[string]time.Time),
 		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+
+		observedSinceUnix: time.Now().Unix(),
 	}
 	executor.ComputerUse().SetLiveInfo(d.live.Info)
 	d.chrome = executor.EnableChrome(mcpReg)

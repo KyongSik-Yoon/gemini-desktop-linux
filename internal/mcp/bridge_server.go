@@ -130,8 +130,10 @@ type bridgeJob struct {
 	liveTool              string
 	lastTool              string
 	daemonMCPDetails      []string
+	localSession          bool // 이 PC의 데몬이 도구 호출을 받을 준비를 마친 작업
 	daemonObservedSession bool
 	daemonReceivedCallIDs map[string]struct{}
+	daemonCallsLost       bool // 도착한 호출 가운데 기록하지 못한 것이 있을 수 있음
 	thoughts              strings.Builder
 	streamedText          strings.Builder
 	seenTools             map[string]int
@@ -453,12 +455,14 @@ func (j *bridgeJob) enrichMCPActivitiesLocked() {
 	}
 }
 
+// annotatePolicyBlockedLocked는 이 PC로 보낸 작업에서 PC에 도착하지 않은 client 도구 호출을 표시한다.
+// 도착 기록이 온전하지 않으면 도착한 호출까지 차단으로 보이므로 판단하지 않는다.
 func (j *bridgeJob) annotatePolicyBlockedLocked() {
-	if !j.daemonObservedSession || len(j.activities) == 0 {
+	if !j.localSession || !j.daemonObservedSession || j.daemonCallsLost {
 		return
 	}
 	for i := range j.activities {
-		if !j.activities[i].IsClientTool() || j.activities[i].ID == "" {
+		if !j.activities[i].CanCheckArrival() {
 			continue
 		}
 		if _, received := j.daemonReceivedCallIDs[j.activities[i].ID]; !received {
@@ -476,8 +480,10 @@ func (j *bridgeJob) recordDaemonEventLocked(ev daemonToolEvent) {
 			if j.daemonReceivedCallIDs == nil {
 				j.daemonReceivedCallIDs = make(map[string]struct{})
 			}
-			if len(j.daemonReceivedCallIDs) < 256 {
+			if len(j.daemonReceivedCallIDs) < bridgeMaxActivities {
 				j.daemonReceivedCallIDs[callID] = struct{}{}
+			} else if _, seen := j.daemonReceivedCallIDs[callID]; !seen {
+				j.daemonCallsLost = true
 			}
 		}
 	}
@@ -1630,6 +1636,7 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 		conversationID: queryParams.ConversationID,
 		modelAttr:      queryParams.ModeVariantID,
 		targetDevice:   deviceName,
+		localSession:   queryParams.TargetIsLocalSession,
 		seenTools:      make(map[string]int),
 		done:           make(chan struct{}),
 		cancel:         cancel,
@@ -1729,6 +1736,10 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 						}
 					}
 				}
+				// 작업 도중 데몬이 다시 켜지면 구독이 끊기고, 그 뒤에 도착한 호출은 여기서 볼 수 없다.
+				job.mu.Lock()
+				job.daemonCallsLost = true
+				job.mu.Unlock()
 			}()
 		}
 
