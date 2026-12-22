@@ -107,6 +107,16 @@ fn subagent_subtitle(sub: &SubagentActivity, look: SubagentLook, loc: Locale) ->
     }
 }
 
+fn subagent_body_text(sub: &SubagentActivity, look: SubagentLook) -> &str {
+    if !sub.summary.is_empty() {
+        sub.summary.as_str()
+    } else if look == SubagentLook::Failed {
+        sub.status_text.trim()
+    } else {
+        ""
+    }
+}
+
 impl App {
     pub(crate) fn view_main(&self) -> Element<'_, Message> {
         let loc = self.locale;
@@ -2196,11 +2206,17 @@ impl App {
                                     body = body.push(act_row);
                                 }
                             }
-                            if !sub.summary.is_empty() {
+                            let body_text = subagent_body_text(sub, look);
+                            if !body_text.is_empty() {
+                                let body_color = if look == SubagentLook::Failed && sub.summary.is_empty() {
+                                    pal.danger
+                                } else {
+                                    text_primary
+                                };
                                 body = body.push(
-                                    text(&sub.summary)
+                                    text(body_text)
                                         .size(12.0)
-                                        .color(text_primary)
+                                        .color(body_color)
                                         .wrapping(text::Wrapping::WordOrGlyph),
                                 );
                             }
@@ -2750,5 +2766,35 @@ mod tests {
         assert_eq!(subagents_look(&[done.clone(), stopped.clone()]), SubagentLook::Stopped);
         assert_eq!(subagents_look(&[stopped.clone(), failed.clone(), done.clone()]), SubagentLook::Failed);
         assert_eq!(subagents_look(&[failed, stopped, running, done]), SubagentLook::Running);
+    }
+
+    #[test]
+    fn 도우미_카드_본문은_실패한_도구의_전체_사유를_보여_준다() {
+        use serde_json::json;
+        let card = |v: serde_json::Value| -> SubagentActivity { serde_json::from_value(v).unwrap() };
+        let long = "가".repeat(90);
+        let failed = card(json!({
+            "conversation_id": "1",
+            "completed": true,
+            "outcome": "failed",
+            "status_text": format!("  {long}  ")
+        }));
+        let done = card(json!({
+            "conversation_id": "2",
+            "completed": true,
+            "summary": "끝",
+            "status_text": "읽는 중"
+        }));
+        let stopped = card(json!({
+            "conversation_id": "3",
+            "completed": true,
+            "outcome": "stopped",
+            "status_text": "읽는 중"
+        }));
+        let running = card(json!({"conversation_id": "4", "status_text": "읽는 중"}));
+        assert_eq!(subagent_body_text(&failed, failed.look()), long);
+        assert_eq!(subagent_body_text(&done, done.look()), "끝");
+        assert_eq!(subagent_body_text(&stopped, stopped.look()), "");
+        assert_eq!(subagent_body_text(&running, running.look()), "");
     }
 }
