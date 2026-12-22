@@ -9,6 +9,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 ### Features
 
 - **Native Text Selection in Chat and Canvas**: Drag across chat bubbles, thoughts, markdown responses, code blocks, tables, and canvas previews to select text and copy it with `Ctrl+C`.
+- **Local Subagents**: In an agent task, Gemini can hand parts of the work to helpers that run side by side and use the files and commands on your computer. Each helper gets a card in the chat that shows live what it is doing and how it ended: done, stopped, or failed. Helpers that Gemini runs in the cloud get the same cards, and none of their chats fill up the sidebar. The cards are still there after you reopen the chat or restart your computer. Stop also stops the local helpers, and deleting a chat deletes their chats too. Temporary chats do not use local helpers, because a helper's chat is saved to your account.
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 

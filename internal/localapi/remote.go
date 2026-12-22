@@ -56,6 +56,8 @@ type RemoteController interface {
 	RemoveConnectedFolder(ctx context.Context, dir string) error
 	AnnotateToolActivities(turn ToolTurn, acts []proto.RemoteToolActivity)
 	EnsureProactiveSession(routingKey string) bool
+	// StopLocalAgents는 이 대화가 시킨 로컬 도우미를 모두 멈춘다.
+	StopLocalAgents(ctx context.Context, parentConvID string) error
 	StopConversation(convID string)
 	ResumeConversation(convID string)
 	ComputerUse() *computeruse.Guard
@@ -138,6 +140,7 @@ func (s *Server) handleEnsureRemoteSession(w http.ResponseWriter, r *http.Reques
 	}
 	var req struct {
 		RoutingKey string `json:"routing_key"`
+		Temporary  bool   `json:"temporary"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeDecodeError(w, err)
@@ -147,6 +150,9 @@ func (s *Server) handleEnsureRemoteSession(w http.ResponseWriter, r *http.Reques
 	if rk == "" {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("routing_key가 필요합니다"))
 		return
+	}
+	if req.Temporary {
+		s.cards.markTemporary(rk)
 	}
 	ok := s.remoteCtrl.EnsureProactiveSession(rk)
 	writeJSON(w, http.StatusOK, map[string]any{

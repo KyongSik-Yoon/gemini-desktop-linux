@@ -457,7 +457,7 @@ func TestDecodeRemyToolCallF8NamespaceAndToolName(t *testing.T) {
 	status := NewBuilder()
 	status.AppendMessage(13, remy.Bytes())
 
-	_, _, acts := decodeStatusUpdateResponseDetail(status.Bytes())
+	_, _, acts, _ := decodeStatusUpdateResponseDetail(status.Bytes())
 	if len(acts) != 2 {
 		t.Fatalf("도구 활동 2건 기대, got=%d (%+v)", len(acts), acts)
 	}
@@ -633,6 +633,133 @@ func TestDecodeGRPCStatusDetails(t *testing.T) {
 	}
 }
 
+func TestDecodeSubagentActivitiesAndMerge(t *testing.T) {
+	toolCall1 := NewBuilder()
+	toolCall1.AppendString(1, "Reading file")
+	toolCall1.AppendString(2, "view_file summary")
+	toolCall1.AppendString(3, "view")
+	toolCall1.AppendString(5, "view_file")
+	toolMeta := NewBuilder()
+	toolMeta.AppendString(1, "client")
+	toolMeta.AppendString(2, "view_file")
+	toolCall1.AppendMessage(8, toolMeta.Bytes())
+	toolCall1.AppendString(10, "tc_1")
+
+	sub1State := NewBuilder()
+	sub1State.AppendInt32(2, 1)
+	sub1State.AppendString(3, "Working on research")
+
+	sub1Inner := NewBuilder()
+	sub1Inner.AppendMessage(1, toolCall1.Bytes())
+	sub1Inner.AppendMessage(3, sub1State.Bytes())
+	sub1Inner.AppendString(4, "Analyzing docs")
+
+	sub1 := NewBuilder()
+	sub1.AppendString(1, "Researcher")
+	sub1.AppendString(2, "c_sub_1")
+	sub1.AppendMessage(3, sub1Inner.Bytes())
+
+	sub2Ids := NewBuilder()
+	sub2Ids.AppendString(2, "c_sub_2")
+
+	sub2State := NewBuilder()
+	sub2State.AppendInt32(2, 2)
+	sub2State.AppendString(3, "Finished")
+
+	sub2Inner := NewBuilder()
+	sub2Inner.AppendMessage(3, sub2State.Bytes())
+	sub2Inner.AppendMessage(5, sub2Ids.Bytes())
+	sub2Inner.AppendString(9, "Writer")
+	sub2Inner.AppendString(10, "Draft ready")
+
+	sub2 := NewBuilder()
+	sub2.AppendMessage(3, sub2Inner.Bytes())
+
+	remy := NewBuilder()
+	remy.AppendMessage(11, sub1.Bytes())
+	remy.AppendMessage(11, sub2.Bytes())
+
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_parent")
+	ids.AppendString(2, "r_parent")
+
+	cgr := NewBuilder()
+	cgr.AppendMessage(2, ids.Bytes())
+	cgr.AppendMessage(6, status.Bytes())
+
+	stream := NewBuilder()
+	stream.AppendMessage(1, cgr.Bytes())
+
+	respFrame := NewBuilder()
+	respFrame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+
+	chunks, err := DecodeProcessQueryResponseFrame(respFrame.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("DecodeProcessQueryResponseFrame failed: len=%d err=%v", len(chunks), err)
+	}
+	if len(chunks[0].Subagents) != 2 {
+		t.Fatalf("expected 2 subagents, got=%d (%+v)", len(chunks[0].Subagents), chunks[0].Subagents)
+	}
+	s1 := chunks[0].Subagents[0]
+	if s1.ConversationID != "c_sub_1" || s1.Title != "Researcher" || s1.State != 1 || s1.StatusText != "Working on research" || s1.ThoughtSummary != "Analyzing docs" || s1.Completed {
+		t.Fatalf("unexpected subagent 1: %+v", s1)
+	}
+	if len(s1.ToolActivities) != 1 || s1.ToolActivities[0].ID != "tc_1" || s1.ToolActivities[0].Namespace != "client" {
+		t.Fatalf("unexpected subagent 1 tools: %+v", s1.ToolActivities)
+	}
+	s2 := chunks[0].Subagents[1]
+	if s2.ConversationID != "c_sub_2" || s2.Title != "Writer" || s2.State != 2 || s2.Summary != "Draft ready" || !s2.Completed {
+		t.Fatalf("unexpected subagent 2: %+v", s2)
+	}
+
+	sub1DoneInner := NewBuilder()
+	sub1DoneInner.AppendString(10, "Research complete")
+	sub1DoneInner.AppendInt32(14, 1)
+	sub1Done := NewBuilder()
+	sub1Done.AppendString(1, "Researcher")
+	sub1Done.AppendString(2, "c_sub_1")
+	sub1Done.AppendMessage(3, sub1DoneInner.Bytes())
+
+	remyDone := NewBuilder()
+	remyDone.AppendMessage(11, sub1Done.Bytes())
+	statusDone := NewBuilder()
+	statusDone.AppendMessage(13, remyDone.Bytes())
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(5, status.Bytes())
+	savedResp.AppendMessage(5, statusDone.Bytes())
+
+	turn := NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+
+	turnsResp := NewBuilder()
+	turnsResp.AppendMessage(1, turn.Bytes())
+
+	decoded, err := DecodeListConversationTurnsResponse(turnsResp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("DecodeListConversationTurnsResponse failed: len=%d err=%v", len(decoded.Turns), err)
+	}
+	gotSubs := decoded.Turns[0].Subagents
+	if len(gotSubs) != 2 {
+		t.Fatalf("expected 2 merged subagents in turn, got=%d (%+v)", len(gotSubs), gotSubs)
+	}
+	if gotSubs[0].ConversationID != "c_sub_1" || !gotSubs[0].Completed || gotSubs[0].Summary != "Research complete" || gotSubs[0].ThoughtSummary != "Analyzing docs" || len(gotSubs[0].ToolActivities) != 1 {
+		t.Fatalf("merged subagent 1 mismatch: %+v", gotSubs[0])
+	}
+
+	merged := MergeSubagentActivities(
+		[]SubagentActivity{{ConversationID: "c_a", Title: "Alpha", StatusText: "Running", ToolActivities: []RemoteToolActivity{{ID: "t1", Name: "search"}}}},
+		[]SubagentActivity{{ConversationID: "c_a", Summary: "Done", Completed: true, ToolActivities: []RemoteToolActivity{{ID: "t1", Name: "search"}, {ID: "t2", Name: "read"}}}},
+	)
+	if len(merged) != 1 || merged[0].Title != "Alpha" || merged[0].StatusText != "Running" || merged[0].Summary != "Done" || !merged[0].Completed || len(merged[0].ToolActivities) != 2 {
+		t.Fatalf("MergeSubagentActivities mismatch: %+v", merged)
+	}
+}
+
 // 실서버는 도구 식별값을 한 겹 더 감싸 보낸다: f8 { 1: { 1: namespace, 2: tool_name } }.
 func TestDecodeRemyToolCallWrappedIdentity(t *testing.T) {
 	remy := NewBuilder()
@@ -655,7 +782,7 @@ func TestDecodeRemyToolCallWrappedIdentity(t *testing.T) {
 	status := NewBuilder()
 	status.AppendMessage(13, remy.Bytes())
 
-	_, _, acts := decodeStatusUpdateResponseDetail(status.Bytes())
+	_, _, acts, _ := decodeStatusUpdateResponseDetail(status.Bytes())
 	if len(acts) != 2 {
 		t.Fatalf("도구 활동 2건 기대: %+v", acts)
 	}
