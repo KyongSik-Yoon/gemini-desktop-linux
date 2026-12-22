@@ -1131,3 +1131,19 @@ func TestExtractActionCardsPreservesBlankLinesInsideCodeBlocks(t *testing.T) {
 		t.Fatalf("code block blank lines altered:\ngot:  %q\nwant: %q", cleaned, want)
 	}
 }
+
+func TestDecodeStoppedTurnIsNotAwaitingInput(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_stopped")
+	mr.AppendInt32(19, CompletenessComplete)
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("Asking", 2, ""))
+	if !decodeTestTurn(t, savedResp.Bytes()).AwaitingInput {
+		t.Fatal("a paused turn must wait for the user")
+	}
+	savedResp.AppendInt32(11, 1)
+	if got := decodeTestTurn(t, savedResp.Bytes()); !got.Aborted || got.AwaitingInput {
+		t.Fatalf("a stopped turn must not wait for the user: aborted=%v awaiting=%v", got.Aborted, got.AwaitingInput)
+	}
+}

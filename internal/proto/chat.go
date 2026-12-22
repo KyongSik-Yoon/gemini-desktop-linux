@@ -536,6 +536,10 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 	if len(t.ToolActivities) > 1 {
 		t.ToolActivities = dedupToolActivities(t.ToolActivities)
 	}
+	if t.Aborted {
+		// 사용자가 멈춘 턴도 서버에는 "답을 기다림"으로 남는다. 멈춘 일은 더 기다리지 않는다.
+		t.AwaitingInput = false
+	}
 	return t, nil
 }
 
