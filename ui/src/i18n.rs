@@ -1353,6 +1353,7 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
         ),
         "중지" => ("Stop", "停止", "停止"),
         "실패" => ("Failed", "失敗", "失败"),
+        "중지됨" => ("Stopped", "停止しました", "已停止"),
 
         // 컴퓨터 사용
         "컴퓨터 사용" => (
@@ -1939,6 +1940,16 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Search apps",
             "アプリ名を検索",
             "搜索应用",
+        ),
+        "서브에이전트" => (
+            "Subagents",
+            "サブエージェント",
+            "子智能体",
+        ),
+        "작업 중" => (
+            "Working",
+            "作業中",
+            "进行中",
         ),
 
         _ => return None,

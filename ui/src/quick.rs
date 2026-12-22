@@ -543,7 +543,7 @@ impl Quick {
             run.handle.abort();
             self.seq += 1;
             if !run.fast && !self.talk.request.is_empty() {
-                let abort = ipc::abort_generation(self.talk.conversation.clone(), self.talk.request.clone());
+                let abort = ipc::abort_generation(self.talk.conversation.clone(), self.talk.request.clone(), false);
                 tasks.push(Task::perform(abort, |_| Msg::Focused));
             }
         }
