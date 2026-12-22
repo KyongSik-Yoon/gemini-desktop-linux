@@ -476,10 +476,6 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 							t.AwaitingInput = true
 						}
 					}
-				case 10:
-					if s.Varint != 0 {
-						t.AwaitingInput = true
-					}
 				case 11:
 					t.Aborted = s.Varint != 0
 				case 17:
@@ -1735,37 +1731,114 @@ func decodeStatusUpdateResponseDetail(data []byte) statusUpdateDetail {
 
 var (
 	askNumberedLineRe = regexp.MustCompile(`^\s*\d+[.)]\s+(.+)$`)
-	askBulletLineRe   = regexp.MustCompile(`^\s*[-*]\s+(.+)$`)
+	askBulletLineRe   = regexp.MustCompile(`^\s*(?:[-*•]|[A-Za-z][.)])\s+(.+)$`)
 	askMultiSelectCue = []string{
 		"select all",
 		"multi-select",
 		"multiple",
 		"choose any",
 		"which features",
+		"select one or more",
+		"one or more",
+		"all that apply",
 		"복수 선택",
 		"여러 개",
 		"모두 선택",
 	}
 )
 
-func parseAskQuestionOption(raw string) AskQuestionOption {
-	s := strings.TrimSpace(raw)
-	for _, sep := range []string{" — ", " - "} {
-		if idx := strings.Index(s, sep); idx >= 0 {
-			left := strings.TrimSpace(s[:idx])
-			right := strings.TrimSpace(s[idx+len(sep):])
-			if left != "" && right != "" {
-				return AskQuestionOption{
-					Label:       left,
-					Description: right,
-					Value:       left,
+func stripAskHeadingMarker(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "#") {
+		return s
+	}
+	rest := strings.TrimLeft(s, "#")
+	if rest == s || rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+		return s
+	}
+	return strings.TrimSpace(rest)
+}
+
+func stripAskEmphasisMarkers(s string) string {
+	s = strings.TrimSpace(s)
+	for {
+		changed := false
+		for _, marker := range []string{"**", "__", "*", "_"} {
+			if len(s) > len(marker)*2 && strings.HasPrefix(s, marker) && strings.HasSuffix(s, marker) {
+				inner := strings.TrimSpace(s[len(marker) : len(s)-len(marker)])
+				if inner != "" && !strings.Contains(inner, marker) {
+					s = inner
+					changed = true
+					break
 				}
 			}
 		}
+		if !changed {
+			return s
+		}
 	}
+}
+
+func cleanAskQuestionText(s string) string {
+	s = stripAskHeadingMarker(s)
+	for _, marker := range []string{"**", "__"} {
+		s = strings.ReplaceAll(s, marker, "")
+	}
+	return strings.TrimSpace(stripAskEmphasisMarkers(s))
+}
+
+func matchAskNumberedLine(raw string) (string, bool) {
+	for _, candidate := range []string{stripAskHeadingMarker(raw), cleanAskQuestionText(raw)} {
+		m := askNumberedLineRe.FindStringSubmatch(candidate)
+		if len(m) < 2 {
+			continue
+		}
+		prompt := cleanAskQuestionText(m[1])
+		if prompt != "" {
+			return prompt, true
+		}
+	}
+	return "", false
+}
+
+func parseAskQuestionOption(raw string) AskQuestionOption {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return AskQuestionOption{}
+	}
+	if outer := stripAskEmphasisMarkers(s); outer != "" {
+		s = outer
+	}
+	bestIdx := -1
+	bestLen := 0
+	for _, sep := range []string{" — ", " - "} {
+		if idx := strings.Index(s, sep); idx > 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestLen = len(sep)
+		}
+	}
+	if idx := strings.Index(s, ": "); idx > 0 {
+		left := cleanAskQuestionText(s[:idx])
+		if left != "" && !strings.ContainsAny(left, ".?!") && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestLen = 2
+		}
+	}
+	if bestIdx >= 0 {
+		left := cleanAskQuestionText(s[:bestIdx])
+		right := cleanAskQuestionText(s[bestIdx+bestLen:])
+		if left != "" && right != "" {
+			return AskQuestionOption{
+				Label:       left,
+				Description: right,
+				Value:       left,
+			}
+		}
+	}
+	label := cleanAskQuestionText(s)
 	return AskQuestionOption{
-		Label: s,
-		Value: s,
+		Label: label,
+		Value: label,
 	}
 }
 
@@ -1796,12 +1869,11 @@ func ExtractAskQuestion(activities []RemoteToolActivity, awaitingInput bool, tex
 	var parsed []AskQuestionItem
 
 	for i := 0; i < len(lines); {
-		m := askNumberedLineRe.FindStringSubmatch(lines[i])
-		if len(m) < 2 {
+		prompt, ok := matchAskNumberedLine(lines[i])
+		if !ok {
 			i++
 			continue
 		}
-		prompt := strings.TrimSpace(m[1])
 		j := i + 1
 		var options []AskQuestionOption
 		for j < len(lines) {
@@ -1870,15 +1942,15 @@ func ExtractAskQuestion(activities []RemoteToolActivity, awaitingInput bool, tex
 				i = j
 				continue
 			}
-			if nm := askNumberedLineRe.FindStringSubmatch(lines[i]); len(nm) >= 2 {
+			if _, ok := matchAskNumberedLine(lines[i]); ok {
 				var options []AskQuestionOption
 				j := i
 				for j < len(lines) {
-					m := askNumberedLineRe.FindStringSubmatch(lines[j])
-					if len(m) < 2 {
+					optText, ok := matchAskNumberedLine(lines[j])
+					if !ok {
 						break
 					}
-					opt := parseAskQuestionOption(m[1])
+					opt := parseAskQuestionOption(optText)
 					if opt.Label != "" {
 						options = append(options, opt)
 					}
@@ -1896,7 +1968,7 @@ func ExtractAskQuestion(activities []RemoteToolActivity, awaitingInput bool, tex
 				i = j
 				continue
 			}
-			currentPrompt = trimmed
+			currentPrompt = cleanAskQuestionText(trimmed)
 			i++
 		}
 	}

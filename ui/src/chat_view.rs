@@ -849,35 +849,497 @@ impl App {
             .into()
     }
 
-    fn view_chat_composer_dock(&self) -> Element<'_, Message> {
+    fn view_active_ask_question_dock(&self) -> Option<Element<'_, Message>> {
+        let idx = self.messages.len().checked_sub(1)?;
+        let msg = &self.messages[idx];
+        if self.is_streaming || msg.role != Role::Model {
+            return None;
+        }
+        let loc = self.locale;
         let pal = &self.palette;
-        container(
-            column![
-                self.view_composer(false),
-                text(t(
-                    self.locale,
-                    "Gemini는 실수를 할 수 있으므로 다시 한번 확인하세요.",
-                ))
-                .size(11)
-                .color(pal.text_muted),
+        let bg_composer = pal.bg_composer;
+        let bg_chip = pal.bg_chip;
+        let bg_hover = pal.bg_hover;
+        let border_subtle = pal.border_subtle;
+        let text_primary = pal.text_primary;
+        let text_secondary = pal.text_secondary;
+        let text_muted = pal.text_muted;
+        let accent = pal.accent;
+        let accent_soft = pal.accent_soft;
+        let shadow_alpha = if pal.is_dark { 0.34 } else { 0.065 };
+        let card_bg = bg_composer;
+        let card_border = border_subtle;
+
+        if let Some(prompt) = &msg.ask_question
+            && !prompt.questions.is_empty()
+            && !msg.ask_question_state.submitted
+        {
+            let total_q = prompt.questions.len();
+            let title = prompt
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut card_col = column![].spacing(8).width(Fill);
+            let q_idx = msg
+                .ask_question_state
+                .active_question
+                .min(total_q.saturating_sub(1));
+            let q = &prompt.questions[q_idx];
+            let selected_list = msg
+                .ask_question_state
+                .answers
+                .get(q_idx)
+                .map(|a| a.selected_options.as_slice())
+                .unwrap_or(&[]);
+            let custom_val = msg
+                .ask_question_state
+                .answers
+                .get(q_idx)
+                .map(|a| a.custom_text.as_str())
+                .unwrap_or("");
+            let custom_has_text = !custom_val.trim().is_empty();
+
+            let mut header = row![
+                text(title.unwrap_or_else(|| t(loc, "질문")))
+                    .size(12.5)
+                    .font(font_semibold())
+                    .color(text_secondary)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .spacing(7)
-            .align_x(Alignment::Center)
-            .max_width(CONTENT_MAX_WIDTH)
-            .width(Fill),
-        )
-        .padding(Padding {
-            top: 8.0,
-            right: 24.0,
-            bottom: 12.0,
-            left: 24.0,
-        })
-        .center_x(Fill)
-        .width(Fill)
-        .into()
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill);
+            if total_q > 1 {
+                header = header.push(space::horizontal()).push(
+                    container(
+                        text(format!("{} / {}", q_idx + 1, total_q))
+                            .size(11.5)
+                            .font(font_medium())
+                            .color(text_muted),
+                    )
+                    .padding([2, 8])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg_chip)),
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: 1.0,
+                            color: card_border,
+                        },
+                        ..container::Style::default()
+                    }),
+                );
+            }
+            card_col = card_col.push(header);
+
+            let mut q_col = column![
+                text(&q.prompt)
+                    .size(14.5)
+                    .font(font_semibold())
+                    .color(text_primary)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4)
+            .width(Fill);
+            if q.multi_select {
+                q_col = q_col.push(
+                    text(t(loc, "복수 선택 가능"))
+                        .size(12.0)
+                        .color(text_muted),
+                );
+            }
+
+            let mut options_col = column![].spacing(6).width(Fill);
+            for (opt_idx, opt) in q.options.iter().enumerate() {
+                let is_selected = selected_list.contains(&opt_idx);
+                let badge_content: Element<'_, Message> = if is_selected {
+                    Icon::Check.view(12.0, accent).into()
+                } else {
+                    text((opt_idx + 1).to_string())
+                        .size(11.5)
+                        .font(font_medium())
+                        .color(text_muted)
+                        .into()
+                };
+                let badge = container(badge_content)
+                    .width(Length::Fixed(20.0))
+                    .height(Length::Fixed(20.0))
+                    .center_x(Length::Fixed(20.0))
+                    .center_y(Length::Fixed(20.0))
+                    .style(move |_| container::Style {
+                        background: is_selected
+                            .then_some(Background::Color(accent_soft)),
+                        border: Border {
+                            radius: if q.multi_select { 5.0 } else { 10.0 }
+                                .into(),
+                            width: 1.0,
+                            color: if is_selected { accent } else { card_border },
+                        },
+                        ..container::Style::default()
+                    });
+                let mut opt_text_col = column![
+                    text(&opt.label)
+                        .size(13.5)
+                        .font(font_medium())
+                        .color(if is_selected { accent } else { text_primary })
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(1)
+                .width(Fill);
+                if let Some(desc) = opt.description.as_deref()
+                    && !desc.trim().is_empty()
+                {
+                    opt_text_col = opt_text_col.push(
+                        text(desc)
+                            .size(12.0)
+                            .color(text_secondary)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+                let opt_btn = button(
+                    row![badge, opt_text_col]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .width(Fill),
+                )
+                .padding([8, 10])
+                .width(Fill)
+                .style(move |_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if is_selected {
+                            accent_soft
+                        } else if hovered {
+                            bg_hover
+                        } else {
+                            bg_chip
+                        })),
+                        text_color: text_primary,
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: 1.0,
+                            color: if is_selected { accent } else { card_border },
+                        },
+                        ..button::Style::default()
+                    }
+                })
+                .on_press(Message::AskQuestionSelectOption(idx, q_idx, opt_idx));
+                options_col = options_col.push(opt_btn);
+            }
+
+            if q.allow_custom_text {
+                let custom_badge_content: Element<'_, Message> = if custom_has_text {
+                    Icon::Check.view(12.0, accent).into()
+                } else {
+                    text((q.options.len() + 1).to_string())
+                        .size(11.5)
+                        .font(font_medium())
+                        .color(text_muted)
+                        .into()
+                };
+                let custom_badge = container(custom_badge_content)
+                    .width(Length::Fixed(20.0))
+                    .height(Length::Fixed(20.0))
+                    .center_x(Length::Fixed(20.0))
+                    .center_y(Length::Fixed(20.0))
+                    .style(move |_| container::Style {
+                        background: custom_has_text
+                            .then_some(Background::Color(accent_soft)),
+                        border: Border {
+                            radius: if q.multi_select { 5.0 } else { 10.0 }
+                                .into(),
+                            width: 1.0,
+                            color: if custom_has_text { accent } else { card_border },
+                        },
+                        ..container::Style::default()
+                    });
+                let custom_submit = if q_idx + 1 < total_q {
+                    Message::AskQuestionNext(idx)
+                } else {
+                    Message::AskQuestionSubmit(idx)
+                };
+                let input = text_input(t(loc, "직접 입력..."), custom_val)
+                    .on_input(move |v| {
+                        Message::AskQuestionCustomInput(idx, q_idx, v)
+                    })
+                    .on_submit(custom_submit)
+                    .size(13.0)
+                    .padding([4, 0])
+                    .width(Fill)
+                    .style(move |_, _| text_input::Style {
+                        background: Background::Color(Color::TRANSPARENT),
+                        border: Border {
+                            radius: 0.0.into(),
+                            width: 0.0,
+                            color: Color::TRANSPARENT,
+                        },
+                        icon: text_secondary,
+                        placeholder: text_muted,
+                        value: text_primary,
+                        selection: accent_soft,
+                    });
+                let custom_row = container(
+                    row![custom_badge, input]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .width(Fill),
+                )
+                .padding([6, 10])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if custom_has_text {
+                        accent_soft
+                    } else {
+                        bg_chip
+                    })),
+                    border: Border {
+                        radius: 10.0.into(),
+                        width: 1.0,
+                        color: if custom_has_text { accent } else { card_border },
+                    },
+                    ..container::Style::default()
+                });
+                options_col = options_col.push(custom_row);
+            }
+
+            q_col = q_col.push(options_col);
+            card_col = card_col.push(q_col);
+
+            if total_q > 1 || q.multi_select || q.allow_custom_text {
+                let mut footer = row![]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Fill);
+                if total_q > 1 && q_idx > 0 {
+                    footer = footer.push(
+                        button(
+                            text(t(loc, "이전"))
+                                .size(12.5)
+                                .font(font_medium())
+                                .color(text_secondary),
+                        )
+                        .padding([6, 12])
+                        .style(move |_, status| {
+                            let hovered =
+                                matches!(status, button::Status::Hovered);
+                            button::Style {
+                                background: Some(Background::Color(if hovered {
+                                    bg_hover
+                                } else {
+                                    bg_chip
+                                })),
+                                text_color: text_secondary,
+                                border: Border {
+                                    radius: 14.0.into(),
+                                    width: 1.0,
+                                    color: card_border,
+                                },
+                                ..button::Style::default()
+                            }
+                        })
+                        .on_press(Message::AskQuestionPrev(idx)),
+                    );
+                }
+                footer = footer.push(space::horizontal());
+                if q_idx + 1 < total_q {
+                    footer = footer.push(
+                        button(
+                            text(t(loc, "다음"))
+                                .size(12.5)
+                                .font(font_medium())
+                                .color(accent),
+                        )
+                        .padding([6, 14])
+                        .style(move |_, status| {
+                            let hovered =
+                                matches!(status, button::Status::Hovered);
+                            button::Style {
+                                background: Some(Background::Color(if hovered {
+                                    mix(accent, Color::BLACK, 0.08)
+                                } else {
+                                    accent_soft
+                                })),
+                                text_color: accent,
+                                border: Border {
+                                    radius: 14.0.into(),
+                                    width: 1.0,
+                                    color: accent,
+                                },
+                                ..button::Style::default()
+                            }
+                        })
+                        .on_press(Message::AskQuestionNext(idx)),
+                    );
+                } else {
+                    let accent_fg = pal.accent_fg;
+                    let can_submit = format_ask_question_submission(
+                        prompt,
+                        &msg.ask_question_state,
+                    )
+                    .is_some();
+                    let submit_btn = button(
+                        text(t(loc, "답변 보내기"))
+                            .size(12.5)
+                            .font(font_medium())
+                            .color(if can_submit {
+                                accent_fg
+                            } else {
+                                text_muted
+                            }),
+                    )
+                    .padding([6, 14])
+                    .style(move |_, status| {
+                        let hovered = can_submit
+                            && matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if can_submit {
+                                if hovered {
+                                    mix(accent, Color::BLACK, 0.08)
+                                } else {
+                                    accent
+                                }
+                            } else {
+                                bg_chip
+                            })),
+                            text_color: if can_submit {
+                                accent_fg
+                            } else {
+                                text_muted
+                            },
+                            border: Border {
+                                radius: 14.0.into(),
+                                width: if can_submit { 0.0 } else { 1.0 },
+                                color: card_border,
+                            },
+                            ..button::Style::default()
+                        }
+                    });
+                    let submit_btn = if can_submit {
+                        submit_btn.on_press(Message::AskQuestionSubmit(idx))
+                    } else {
+                        submit_btn
+                    };
+                    footer = footer.push(submit_btn);
+                }
+                card_col = card_col.push(footer);
+            }
+            return Some(
+                container(card_col)
+                    .padding([12, 14])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(card_bg)),
+                        border: Border {
+                            radius: 16.0.into(),
+                            width: 1.0,
+                            color: card_border,
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
+                            offset: Vector::new(0.0, 4.0),
+                            blur_radius: 16.0,
+                        },
+                        ..container::Style::default()
+                    })
+                    .into(),
+            );
+        }
+
+        if msg.awaiting_input
+            && msg.raw_text.trim().is_empty()
+            && msg.ask_question.is_none()
+        {
+            let explanation = msg
+                .tool_activities
+                .iter()
+                .rev()
+                .find(|act| act.name == "ask_question" || act.tool_name == "ask_question")
+                .map(|act| act.explanation.trim())
+                .filter(|s| !s.is_empty());
+            let mut banner_col = column![
+                row![
+                    Icon::Sparkle.view(14.0, accent),
+                    text(t(loc, "Gemini가 답변을 기다리고 있습니다"))
+                        .size(13.5)
+                        .font(font_semibold())
+                        .color(text_primary),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6)
+            .width(Fill);
+            if let Some(exp) = explanation {
+                banner_col = banner_col.push(
+                    text(exp)
+                        .size(13.5)
+                        .line_height(text::LineHeight::Relative(1.5))
+                        .color(text_primary)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
+            banner_col = banner_col.push(
+                text(t(loc, "아래 입력창에 답장해 계속하세요."))
+                    .size(12.5)
+                    .color(text_secondary)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+            return Some(
+                container(banner_col)
+                    .padding([12, 14])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(accent_soft)),
+                        border: Border {
+                            radius: 16.0.into(),
+                            width: 1.0,
+                            color: accent,
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
+                            offset: Vector::new(0.0, 4.0),
+                            blur_radius: 16.0,
+                        },
+                        ..container::Style::default()
+                    })
+                    .into(),
+            );
+        }
+
+        None
     }
 
-    /// 원본과 동일한 라운드 카드 입력창: `Gemini에게 물어보기`, 좌측 `+`·`화면 공유`, 우측 `모델 ⌄`·`마이크/전송`.
+    fn view_chat_composer_dock(&self) -> Element<'_, Message> {
+        let pal = &self.palette;
+        let mut dock = column![]
+            .spacing(8)
+            .align_x(Alignment::Center)
+            .max_width(CONTENT_MAX_WIDTH)
+            .width(Fill);
+        if let Some(card) = self.view_active_ask_question_dock() {
+            dock = dock.push(card);
+        }
+        dock = dock.push(self.view_composer(false));
+        dock = dock.push(
+            text(t(
+                self.locale,
+                "Gemini는 실수를 할 수 있으므로 다시 한번 확인하세요.",
+            ))
+            .size(11)
+            .color(pal.text_muted),
+        );
+        container(dock)
+            .padding(Padding {
+                top: 8.0,
+                right: 24.0,
+                bottom: 12.0,
+                left: 24.0,
+            })
+            .center_x(Fill)
+            .width(Fill)
+            .into()
+    }
+
     pub(crate) fn view_composer(&self, is_welcome: bool) -> Element<'_, Message> {
         let loc = self.locale;
         let pal = &self.palette;
@@ -2058,11 +2520,34 @@ impl App {
                     content = content.push(thought_box);
                 }
 
+                let is_last_message = idx == self.messages.len().saturating_sub(1);
+                let dock_ask_question = is_last_message
+                    && !self.is_streaming
+                    && msg.ask_question.as_ref().is_some_and(|prompt| {
+                        !prompt.questions.is_empty() && !msg.ask_question_state.submitted
+                    });
+                let dock_awaiting_banner = is_last_message
+                    && !self.is_streaming
+                    && msg.awaiting_input
+                    && msg.raw_text.trim().is_empty()
+                    && msg.ask_question.is_none();
+                let only_docked_prompt = (dock_ask_question || dock_awaiting_banner)
+                    && msg.raw_text.is_empty()
+                    && msg.generated_images.is_empty()
+                    && msg.artifacts.is_empty()
+                    && msg.follow_up.is_none()
+                    && msg.elicitations.is_none()
+                    && msg.thoughts.is_empty()
+                    && !has_tools
+                    && msg.collapsed_browsers.is_empty()
+                    && msg.segment_breaks.is_empty()
+                    && !msg.memory_saved
+                    && !msg.aborted
+                    && !msg.is_scheduled_run;
+
                 let has_body = !msg.raw_text.is_empty()
                     || !msg.generated_images.is_empty()
                     || !msg.artifacts.is_empty()
-                    || msg.ask_question.is_some()
-                    || msg.awaiting_input
                     || msg.follow_up.is_some()
                     || msg.elicitations.is_some()
                     || msg.ask_question.is_some()
@@ -2249,308 +2734,129 @@ impl App {
                     if !is_streaming_here
                         && let Some(prompt) = &msg.ask_question
                         && !prompt.questions.is_empty()
+                        && (msg.ask_question_state.submitted
+                            || idx != self.messages.len().saturating_sub(1))
                     {
-                        let interactive = idx == self.messages.len().saturating_sub(1)
-                            && !msg.ask_question_state.submitted
-                            && !self.is_streaming;
-                        let mut card_col = column![].spacing(14).width(Fill);
-                        if let Some(title) = prompt.title.as_deref()
-                            && !title.trim().is_empty()
-                        {
-                            card_col = card_col.push(
+                        let title = prompt
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let card_bg = bg_thought;
+                        let card_border = border_subtle;
+                        let mut card_col = column![].spacing(8).width(Fill);
+                        let mut header = row![].spacing(8).align_y(Alignment::Center).width(Fill);
+                        let mut has_header = false;
+                        if let Some(title) = title {
+                            header = header.push(
                                 text(title)
-                                    .size(15.0)
+                                    .size(12.5)
                                     .font(font_semibold())
-                                    .color(text_primary)
+                                    .color(text_secondary)
                                     .wrapping(text::Wrapping::WordOrGlyph),
                             );
+                            has_header = true;
                         }
-                        let multi_q = prompt.questions.len() > 1;
-                        for (q_idx, q) in prompt.questions.iter().enumerate() {
-                            let mut q_col = column![].spacing(8).width(Fill);
-                            let q_label = if multi_q {
-                                format!("{}. {}", q_idx + 1, q.prompt)
-                            } else {
-                                q.prompt.clone()
-                            };
-                            if !q_label.trim().is_empty() {
-                                q_col = q_col.push(
-                                    text(q_label)
-                                        .size(14.5)
-                                        .font(font_medium())
-                                        .color(text_primary)
-                                        .wrapping(text::Wrapping::WordOrGlyph),
-                                );
-                            }
-                            let selected_list = msg
-                                .ask_question_state
-                                .answers
-                                .get(q_idx)
-                                .map(|a| a.selected_options.as_slice())
-                                .unwrap_or(&[]);
-                            for (opt_idx, opt) in q.options.iter().enumerate() {
-                                let is_selected = selected_list.contains(&opt_idx);
-                                let indicator: Element<'_, Message> = if is_selected {
-                                    container(Icon::Check.view(14.0, accent))
-                                        .width(Length::Fixed(18.0))
-                                        .height(Length::Fixed(18.0))
-                                        .center_x(Length::Fixed(18.0))
-                                        .center_y(Length::Fixed(18.0))
-                                        .style(move |_| container::Style {
-                                            background: Some(Background::Color(accent_soft)),
-                                            border: Border {
-                                                radius: if q.multi_select {
-                                                    4.0.into()
-                                                } else {
-                                                    9.0.into()
-                                                },
-                                                width: 1.0,
-                                                color: accent,
-                                            },
-                                            ..container::Style::default()
-                                        })
-                                        .into()
-                                } else {
-                                    container(space::horizontal())
-                                        .width(Length::Fixed(18.0))
-                                        .height(Length::Fixed(18.0))
-                                        .style(move |_| container::Style {
-                                            border: Border {
-                                                radius: if q.multi_select {
-                                                    4.0.into()
-                                                } else {
-                                                    9.0.into()
-                                                },
-                                                width: 1.0,
-                                                color: border_subtle,
-                                            },
-                                            ..container::Style::default()
-                                        })
-                                        .into()
-                                };
-                                let mut opt_text_col = column![
-                                    text(&opt.label)
-                                        .size(13.5)
-                                        .font(font_medium())
-                                        .color(if is_selected { accent } else { text_primary })
-                                        .wrapping(text::Wrapping::WordOrGlyph),
-                                ]
-                                .spacing(2)
-                                .width(Fill);
-                                if let Some(desc) = opt.description.as_deref()
-                                    && !desc.trim().is_empty()
-                                {
-                                    opt_text_col = opt_text_col.push(
-                                        text(desc)
-                                            .size(12.0)
-                                            .color(text_secondary)
-                                            .wrapping(text::Wrapping::WordOrGlyph),
-                                    );
-                                }
-                                let opt_btn = button(
-                                    row![indicator, opt_text_col]
-                                        .spacing(10)
-                                        .align_y(Alignment::Center)
-                                        .width(Fill),
-                                )
-                                .padding([10, 12])
-                                .width(Fill)
-                                .style(move |_, status| {
-                                    let hovered =
-                                        interactive && matches!(status, button::Status::Hovered);
-                                    button::Style {
-                                        background: Some(Background::Color(if is_selected {
-                                            accent_soft
-                                        } else if hovered {
-                                            bg_hover
-                                        } else {
-                                            bg_chip
-                                        })),
-                                        text_color: text_primary,
-                                        border: Border {
-                                            radius: 12.0.into(),
-                                            width: 1.0,
-                                            color: if is_selected {
-                                                accent
-                                            } else {
-                                                border_subtle
-                                            },
-                                        },
-                                        ..button::Style::default()
-                                    }
-                                });
-                                let opt_btn = if interactive {
-                                    opt_btn.on_press(Message::AskQuestionSelectOption(
-                                        idx, q_idx, opt_idx,
-                                    ))
-                                } else {
-                                    opt_btn
-                                };
-                                q_col = q_col.push(opt_btn);
-                            }
-                            if q.allow_custom_text && interactive {
-                                let custom_val = msg
-                                    .ask_question_state
-                                    .answers
-                                    .get(q_idx)
-                                    .map(|a| a.custom_text.as_str())
-                                    .unwrap_or("");
-                                let input = text_input(t(loc, "직접 입력..."), custom_val)
-                                    .on_input(move |v| {
-                                        Message::AskQuestionCustomInput(idx, q_idx, v)
-                                    })
-                                    .on_submit(Message::AskQuestionSubmit(idx))
-                                    .size(13.5)
-                                    .padding([9, 12])
-                                    .style(move |_, status| {
-                                        let focused =
-                                            matches!(status, text_input::Status::Focused { .. });
-                                        text_input::Style {
-                                            background: Background::Color(bg_thought),
-                                            border: Border {
-                                                radius: 10.0.into(),
-                                                width: 1.0,
-                                                color: if focused {
-                                                    accent
-                                                } else {
-                                                    border_subtle
-                                                },
-                                            },
-                                            icon: text_secondary,
-                                            placeholder: text_muted,
-                                            value: text_primary,
-                                            selection: accent_soft,
-                                        }
-                                    });
-                                q_col = q_col.push(input);
-                            }
-                            card_col = card_col.push(q_col);
-                        }
-                        let show_submit = interactive
-                            && (prompt.questions.len() > 1
-                                || prompt.questions.iter().any(|q| q.multi_select)
-                                || prompt.questions.iter().any(|q| q.allow_custom_text));
-                        if show_submit {
-                            let accent_fg = pal.accent_fg;
-                            let can_submit =
-                                format_ask_question_submission(prompt, &msg.ask_question_state)
-                                    .is_some();
-                            let submit_btn = button(
-                                text(t(loc, "답변 보내기"))
-                                    .size(13.5)
-                                    .font(font_medium())
-                                    .color(if can_submit {
-                                        accent_fg
-                                    } else {
-                                        text_muted
-                                    }),
-                            )
-                            .padding([8, 16])
-                            .style(move |_, status| {
-                                let hovered =
-                                    can_submit && matches!(status, button::Status::Hovered);
-                                button::Style {
-                                    background: Some(Background::Color(if can_submit {
-                                        if hovered {
-                                            mix(accent, Color::BLACK, 0.08)
-                                        } else {
-                                            accent
-                                        }
-                                    } else {
-                                        bg_chip
-                                    })),
-                                    text_color: if can_submit {
-                                        accent_fg
-                                    } else {
-                                        text_muted
-                                    },
-                                    border: Border {
-                                        radius: 18.0.into(),
-                                        width: if can_submit { 0.0 } else { 1.0 },
-                                        color: border_subtle,
-                                    },
-                                    ..button::Style::default()
-                                }
-                            });
-                            let submit_btn = if can_submit {
-                                submit_btn.on_press(Message::AskQuestionSubmit(idx))
-                            } else {
-                                submit_btn
-                            };
-                            card_col = card_col.push(
-                                row![space::horizontal(), submit_btn]
-                                    .width(Fill)
+                        if msg.ask_question_state.submitted {
+                            header = header.push(space::horizontal()).push(
+                                container(
+                                    row![
+                                        Icon::Check.view(12.0, accent),
+                                        text(t(loc, "답변 완료"))
+                                            .size(11.5)
+                                            .font(font_medium())
+                                            .color(text_muted),
+                                    ]
+                                    .spacing(4)
                                     .align_y(Alignment::Center),
-                            );
-                        }
-                        content = content.push(
-                            container(card_col)
-                                .padding([14, 16])
-                                .width(Fill)
+                                )
+                                .padding([2, 8])
                                 .style(move |_| container::Style {
-                                    background: Some(Background::Color(bg_thought)),
+                                    background: Some(Background::Color(bg_chip)),
                                     border: Border {
-                                        radius: 14.0.into(),
+                                        radius: 10.0.into(),
                                         width: 1.0,
-                                        color: border_subtle,
+                                        color: card_border,
                                     },
                                     ..container::Style::default()
                                 }),
-                        );
-                    }
+                            );
+                            has_header = true;
+                        }
+                        if has_header {
+                            card_col = card_col.push(header);
+                        }
 
-                    if !is_streaming_here
-                        && msg.awaiting_input
-                        && msg.raw_text.trim().is_empty()
-                        && msg.ask_question.is_none()
-                    {
-                        let explanation = msg
-                            .tool_activities
-                            .iter()
-                            .rev()
-                            .find(|act| {
-                                act.name == "ask_question" || act.tool_name == "ask_question"
-                            })
-                            .map(|act| act.explanation.trim())
-                            .filter(|s| !s.is_empty());
-                        let mut banner_col = column![
-                            row![
-                                Icon::Sparkle.view(14.0, accent),
-                                text(t(loc, "Gemini가 답변을 기다리고 있습니다"))
-                                    .size(13.5)
-                                    .font(font_semibold())
-                                    .color(text_primary),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(6)
-                        .width(Fill);
-                        if let Some(exp) = explanation {
-                            banner_col = banner_col.push(
-                                text(exp)
-                                    .size(13.5)
-                                    .line_height(text::LineHeight::Relative(1.5))
+                        for (q_idx, q) in prompt.questions.iter().enumerate() {
+                            let answer_text = msg
+                                .ask_question_state
+                                .answers
+                                .get(q_idx)
+                                .map(|answer| {
+                                    let mut parts: Vec<String> = answer
+                                        .selected_options
+                                        .iter()
+                                        .filter_map(|opt_idx| q.options.get(*opt_idx))
+                                        .map(|opt| {
+                                            if opt.value.is_empty() {
+                                                opt.label.clone()
+                                            } else {
+                                                opt.value.clone()
+                                            }
+                                        })
+                                        .collect();
+                                    let custom = answer.custom_text.trim();
+                                    if !custom.is_empty() {
+                                        parts.push(custom.to_string());
+                                    }
+                                    parts.join(", ")
+                                })
+                                .unwrap_or_default();
+                            let mut q_col = column![
+                                text(&q.prompt)
+                                    .size(13.0)
+                                    .font(font_medium())
                                     .color(text_primary)
                                     .wrapping(text::Wrapping::WordOrGlyph),
-                            );
+                            ]
+                            .spacing(3)
+                            .width(Fill);
+                            if answer_text.is_empty() {
+                                let options_line = q
+                                    .options
+                                    .iter()
+                                    .map(|opt| opt.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                if !options_line.is_empty() {
+                                    q_col = q_col.push(
+                                        text(options_line)
+                                            .size(12.0)
+                                            .color(text_muted)
+                                            .wrapping(text::Wrapping::WordOrGlyph),
+                                    );
+                                }
+                            } else {
+                                q_col = q_col.push(
+                                    text(answer_text)
+                                        .size(12.5)
+                                        .color(text_secondary)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                );
+                            }
+                            card_col = card_col.push(q_col);
                         }
-                        banner_col = banner_col.push(
-                            text(t(loc, "아래 입력창에 답장해 계속하세요."))
-                                .size(12.5)
-                                .color(text_secondary)
-                                .wrapping(text::Wrapping::WordOrGlyph),
-                        );
+
                         content = content.push(
-                            container(banner_col)
+                            container(card_col)
                                 .padding([12, 14])
                                 .width(Fill)
                                 .style(move |_| container::Style {
-                                    background: Some(Background::Color(accent_soft)),
+                                    background: Some(Background::Color(card_bg)),
                                     border: Border {
-                                        radius: 12.0.into(),
+                                        radius: 14.0.into(),
                                         width: 1.0,
-                                        color: accent,
+                                        color: card_border,
                                     },
                                     ..container::Style::default()
                                 }),
@@ -2664,7 +2970,7 @@ impl App {
                     content = content.push(aborted_badge);
                 }
 
-                if !is_streaming_here && (has_body || msg.aborted) {
+                if !is_streaming_here && (has_body || msg.aborted) && !only_docked_prompt {
                     let fb = self.message_feedback.get(&idx).copied();
                     let up_active = fb == Some(true);
                     let down_active = fb == Some(false);

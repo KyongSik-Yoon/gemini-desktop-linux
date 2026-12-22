@@ -96,6 +96,7 @@ type WorkspaceStore struct {
 	notebooks     []Notebook
 	schedules     []ScheduledTask
 	library       []LibraryEntry
+	askQuestions  []StoredAskQuestion
 	prefs         UIPreferences
 	runningScheds map[string]bool
 }
@@ -132,6 +133,7 @@ func (st *WorkspaceStore) load() {
 	readJSON("notebooks.json", &st.notebooks)
 	readJSON("schedules.json", &st.schedules)
 	readJSON("library.json", &st.library)
+	readJSON(askQuestionsFile, &st.askQuestions)
 
 	hasThinkingLevel := false
 	if data, err := os.ReadFile(filepath.Join(st.dir, "ui_prefs.json")); err == nil {

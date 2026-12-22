@@ -129,6 +129,11 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
     let entry = match ko {
         "직접 입력..." => ("Type a custom answer...", "自由に入力...", "输入自定义回答..."),
         "답변 보내기" => ("Send answer", "回答を送信", "发送回答"),
+        "답변 완료" => ("Answered", "回答済み", "已回答"),
+        "질문" => ("Question", "質問", "问题"),
+        "이전" => ("Back", "戻る", "上一步"),
+        "다음" => ("Next", "次へ", "下一步"),
+        "복수 선택 가능" => ("Multiple selections allowed", "複数選択可能", "可多选"),
         "Gemini가 답변을 기다리고 있습니다" => ("Gemini is waiting for your clarification", "Geminiが回答を待っています", "Gemini 正在等待您的补充说明"),
         "아래 입력창에 답장해 계속하세요." => ("Reply below to continue.", "下の入力欄から返信して続行してください。", "请在下方回复以继续。"),
         // 공통 · 테마 · 언어 · 필터 · 기능 모드

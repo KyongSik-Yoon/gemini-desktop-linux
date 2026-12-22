@@ -871,6 +871,7 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
+	s.store.EnrichTurnsAskQuestions(convID, res.Turns)
 	if s.remoteCtrl != nil {
 		for i := range res.Turns {
 			// 아직 실행 중인 턴의 대기 중 호출을 오탐하지 않도록 완료된 턴만 주석 처리한다.
@@ -1101,6 +1102,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
+	s.store.DeleteAskQuestions(convID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1210,11 +1212,23 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var prevSentText, prevSentThoughts string
+	var prevSentText, prevSentThoughts, accText string
 	final, err := s.robinCli.StreamQuery(r.Context(), params, func(chunk proto.ChatStreamChunk) error {
 		if proactiveLocal && !proactiveStarted && strings.TrimSpace(chunk.ConversationID) != "" {
 			proactiveStarted = true
 			s.remoteCtrl.EnsureProactiveSession(chunk.ConversationID)
+		}
+		if chunk.Text != "" {
+			accText = chunk.Text
+		} else if chunk.Delta != "" {
+			accText += chunk.Delta
+		}
+		if !params.Temporary && chunk.AskQuestion != nil && len(chunk.AskQuestion.Questions) > 0 {
+			targetConvID := strings.TrimSpace(chunk.ConversationID)
+			if targetConvID == "" {
+				targetConvID = strings.TrimSpace(params.ConversationID)
+			}
+			s.store.SaveAskQuestion(targetConvID, chunk.RequestID, chunk.ResponseID, accText, chunk.AskQuestion)
 		}
 		wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
 		return writeSSE("chunk", wire)
@@ -1286,6 +1300,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 		s.remoteCtrl.AnnotateToolActivities(targetConvID, final.ToolActivities)
 	}
+	if !params.Temporary && final != nil && final.AskQuestion != nil && len(final.AskQuestion.Questions) > 0 {
+		targetConvID := strings.TrimSpace(final.ConversationID)
+		if targetConvID == "" {
+			targetConvID = strings.TrimSpace(params.ConversationID)
+		}
+		s.store.SaveAskQuestion(targetConvID, final.RequestID, final.ResponseID, final.Text, final.AskQuestion)
+	}
 	if werr := writeSSE("done", final); werr != nil {
 		fmt.Printf("[localapi] chat/stream done SSE 전송 실패 (conv=%s, err=%v)\n", final.ConversationID, werr)
 	}
@@ -1312,6 +1333,7 @@ func (s *Server) recoverChatTurnAfterEOF(
 		if err != nil || res == nil || len(res.Turns) == 0 {
 			continue
 		}
+		s.store.EnrichTurnsAskQuestions(convID, res.Turns)
 		turn, ok := findRecoveredTurn(res.Turns, reqID, parentReqID)
 		if !ok {
 			continue

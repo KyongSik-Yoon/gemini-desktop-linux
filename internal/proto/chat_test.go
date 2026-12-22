@@ -706,8 +706,8 @@ func TestDecodeConversationTurnAwaitingInputWithEmptyText(t *testing.T) {
 	respField10.AppendMessage(1, turnField10.Bytes())
 
 	decodedField10, err := DecodeListConversationTurnsResponse(respField10.Bytes())
-	if err != nil || len(decodedField10.Turns) != 1 || !decodedField10.Turns[0].AwaitingInput {
-		t.Fatalf("expected field #10 to set AwaitingInput=true: %+v err=%v", decodedField10, err)
+	if err != nil || len(decodedField10.Turns) != 1 || decodedField10.Turns[0].AwaitingInput {
+		t.Fatalf("expected field #10 alone not to set AwaitingInput: %+v err=%v", decodedField10, err)
 	}
 
 	savedRespRemy := NewBuilder()
@@ -840,5 +840,213 @@ func TestExtractAskQuestionEdgeCases(t *testing.T) {
 	}
 	if q.Options[1].Label != "Safe" || q.Options[1].Description != "strict checks" || q.Options[1].Value != "Safe" {
 		t.Fatalf("unexpected option 1: %+v", q.Options[1])
+	}
+}
+
+func buildLiveRemyAskQuestionStatus(message string, stateValue int32) []byte {
+	nestedInner := NewBuilder()
+	nestedInner.AppendString(1, "ask_question")
+	nestedInner.AppendString(2, "ask_question")
+	nestedF8 := NewBuilder()
+	nestedF8.AppendMessage(1, nestedInner.Bytes())
+
+	tc := NewBuilder()
+	tc.AppendString(1, "Clarify requirements")
+	tc.AppendInt32(4, 1)
+	tc.AppendString(5, "ask_question")
+	tc.AppendMessage(8, nestedF8.Bytes())
+	tc.AppendString(9, "hash_ask_live")
+	tc.AppendString(10, "call_ask_live")
+
+	state := NewBuilder()
+	state.AppendInt32(1, stateValue)
+
+	remy := NewBuilder()
+	remy.AppendMessage(1, tc.Bytes())
+	remy.AppendMessage(5, state.Bytes())
+
+	status := NewBuilder()
+	status.AppendString(1, message)
+	status.AppendMessage(13, remy.Bytes())
+	return status.Bytes()
+}
+
+func TestDecodeLiveAskQuestionProcessQueryWireShapeAndMarkdown(t *testing.T) {
+	markdown := "**1. Which language should we use?**\n" +
+		"- **Go** — fast and simple\n" +
+		"- **Rust** - memory safe\n" +
+		"- Python: rapid prototyping\n\n" +
+		"### 2. Which features should we include? (select one or more)\n" +
+		"* **JSON output**: machine readable\n" +
+		"• YAML output — human friendly\n" +
+		"a) Pretty colors: terminal friendly\n" +
+		"B. No colors — plain"
+
+	dt := NewBuilder()
+	dt.AppendString(1, markdown)
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_live_1")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, CompletenessComplete)
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_live_1")
+	ids.AppendString(2, "r_live_1")
+
+	status := buildLiveRemyAskQuestionStatus("", 2)
+
+	cgr := NewBuilder()
+	cgr.AppendMessage(1, mr.Bytes())
+	cgr.AppendMessage(2, ids.Bytes())
+	cgr.AppendMessage(8, status)
+	cgr.AppendBool(9, true)
+
+	stream := NewBuilder()
+	stream.AppendMessage(1, cgr.Bytes())
+
+	frame := NewBuilder()
+	frame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+
+	chunks, err := DecodeProcessQueryResponseFrame(frame.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("live process query decode failed: chunks=%d err=%v", len(chunks), err)
+	}
+	ch := chunks[0]
+	if ch.ConversationID != "c_live_1" || ch.RequestID != "r_live_1" || ch.ResponseID != "rc_live_1" {
+		t.Fatalf("live identifiers mismatch: %+v", ch)
+	}
+	if !ch.AwaitingInput || len(ch.ToolActivities) != 1 {
+		t.Fatalf("live awaiting/tool mismatch: %+v", ch)
+	}
+	act := ch.ToolActivities[0]
+	if act.ID != "call_ask_live" || act.Name != "ask_question" || act.Namespace != "ask_question" ||
+		act.ToolName != "ask_question" || act.Explanation != "Clarify requirements" {
+		t.Fatalf("live tool activity mismatch: %+v", act)
+	}
+	aq := ch.AskQuestion
+	if aq == nil || aq.CallID != "call_ask_live" || aq.Title != "Clarify requirements" || len(aq.Questions) != 2 {
+		t.Fatalf("live ask question header mismatch: %+v", aq)
+	}
+	q1 := aq.Questions[0]
+	if q1.Prompt != "Which language should we use?" || q1.MultiSelect || len(q1.Options) != 3 {
+		t.Fatalf("live q1 mismatch: %+v", q1)
+	}
+	if q1.Options[0].Label != "Go" || q1.Options[0].Description != "fast and simple" ||
+		q1.Options[1].Label != "Rust" || q1.Options[1].Description != "memory safe" ||
+		q1.Options[2].Label != "Python" || q1.Options[2].Description != "rapid prototyping" {
+		t.Fatalf("live q1 options mismatch: %+v", q1.Options)
+	}
+	q2 := aq.Questions[1]
+	if q2.Prompt != "Which features should we include? (select one or more)" || !q2.MultiSelect || len(q2.Options) != 4 {
+		t.Fatalf("live q2 mismatch: %+v", q2)
+	}
+	if q2.Options[0].Label != "JSON output" || q2.Options[0].Description != "machine readable" ||
+		q2.Options[1].Label != "YAML output" || q2.Options[1].Description != "human friendly" ||
+		q2.Options[2].Label != "Pretty colors" || q2.Options[2].Description != "terminal friendly" ||
+		q2.Options[3].Label != "No colors" || q2.Options[3].Description != "plain" {
+		t.Fatalf("live q2 options mismatch: %+v", q2.Options)
+	}
+}
+
+func TestDecodeLiveAskQuestionListConversationTurnsShape(t *testing.T) {
+	emptyDt := NewBuilder()
+	emptyDt.AppendString(1, "")
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_live_1")
+	mr.AppendMessage(2, emptyDt.Bytes())
+	mr.AppendString(4, "")
+	mr.AppendString(7, "")
+
+	savedReqQuery := NewBuilder()
+	savedReqQuery.AppendString(1, "Build a CLI")
+	savedReq := NewBuilder()
+	savedReq.AppendMessage(1, savedReqQuery.Bytes())
+
+	status := buildLiveRemyAskQuestionStatus("", 2)
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendString(4, "rc_live_1")
+	savedResp.AppendMessage(5, status)
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_live_1")
+	ids.AppendString(2, "r_live_1")
+
+	turn := NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(3, savedReq.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("live turns decode failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	got := decoded.Turns[0]
+	if got.ConversationID != "c_live_1" || got.RequestID != "r_live_1" || got.ResponseID != "rc_live_1" {
+		t.Fatalf("live turn identifiers mismatch: %+v", got)
+	}
+	if got.UserText != "Build a CLI" || got.ModelText != "" || got.AskQuestion != nil {
+		t.Fatalf("live turn content mismatch: %+v", got)
+	}
+	if !got.AwaitingInput || len(got.ToolActivities) != 1 {
+		t.Fatalf("live turn awaiting/tool mismatch: %+v", got)
+	}
+	act := got.ToolActivities[0]
+	if act.ID != "call_ask_live" || act.Name != "ask_question" || act.Namespace != "ask_question" || act.ToolName != "ask_question" {
+		t.Fatalf("live turn tool activity mismatch: %+v", act)
+	}
+}
+
+func TestExtractAskQuestionMarkdownHeadingsOptionsAndCues(t *testing.T) {
+	activities := []RemoteToolActivity{{ID: "call_fmt", Name: "ask_question", Explanation: "Pick answers"}}
+	text := "1. **Which OS should we target?**\n" +
+		"- **Linux** — desktop\n" +
+		"* **macOS**: laptop\n" +
+		"• Windows: gaming\n\n" +
+		"### Pick one or more targets\n" +
+		"a) Desktop\n" +
+		"B. Server\n\n" +
+		"**Note. Done?**\n" +
+		"- Use Python. Note: keep it short\n" +
+		"- Plain option"
+
+	got := ExtractAskQuestion(activities, true, text)
+	if got == nil || len(got.Questions) != 1 {
+		t.Fatalf("unexpected parsed questions: %+v", got)
+	}
+	q := got.Questions[0]
+	if q.Prompt != "Which OS should we target?" || q.MultiSelect || len(q.Options) != 3 {
+		t.Fatalf("unexpected markdown question: %+v", q)
+	}
+	if q.Options[0].Label != "Linux" || q.Options[0].Description != "desktop" ||
+		q.Options[1].Label != "macOS" || q.Options[1].Description != "laptop" ||
+		q.Options[2].Label != "Windows" || q.Options[2].Description != "gaming" {
+		t.Fatalf("unexpected markdown options: %+v", q.Options)
+	}
+
+	multi := ExtractAskQuestion(activities, true, "### Choose all that apply\n- Option A\n- Option B")
+	if multi == nil || len(multi.Questions) != 1 || !multi.Questions[0].MultiSelect {
+		t.Fatalf("expected all-that-apply multi-select: %+v", multi)
+	}
+
+	punct := parseAskQuestionOption("Use Python. Note: keep it short")
+	if punct.Label != "Use Python. Note: keep it short" || punct.Description != "" {
+		t.Fatalf("sentence punctuation should block colon split: %+v", punct)
+	}
+	boldDash := parseAskQuestionOption("**Python** — fast")
+	if boldDash.Label != "Python" || boldDash.Description != "fast" || boldDash.Value != "Python" {
+		t.Fatalf("bold dash option mismatch: %+v", boldDash)
+	}
+	boldColon := parseAskQuestionOption("**Python**: fast")
+	if boldColon.Label != "Python" || boldColon.Description != "fast" || boldColon.Value != "Python" {
+		t.Fatalf("bold colon option mismatch: %+v", boldColon)
+	}
+	plainColon := parseAskQuestionOption("Python: fast")
+	if plainColon.Label != "Python" || plainColon.Description != "fast" || plainColon.Value != "Python" {
+		t.Fatalf("plain colon option mismatch: %+v", plainColon)
 	}
 }

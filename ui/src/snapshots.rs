@@ -747,11 +747,12 @@ fn ask_question_스냅샷() {
                     custom_text: String::new(),
                 },
                 crate::AskQuestionAnswerState {
-                    selected_options: vec![],
+                    selected_options: vec![0],
                     custom_text: String::new(),
                 },
             ],
             submitted: false,
+            active_question: 1,
         };
         app.messages.push(q_msg);
         shoot(&app, &format!("ask-question-{tag}"));

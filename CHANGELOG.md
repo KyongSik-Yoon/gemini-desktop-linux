@@ -8,6 +8,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ### Features
 
+- **Interactive `ask_question` Clarification Cards**: When Gemini asks clarifying multiple-choice questions in Task mode, `gemini-ui` docks an interactive single-select and multi-select question card above the composer with a `1 / N` stepper and custom answer input, falling back to a clarification banner when no structured options are present. Streamed `ask_question` prompts persist locally across conversation reloads and background refreshes.
 - **Native Text Selection in Chat and Canvas**: Drag across chat bubbles, thoughts, markdown responses, code blocks, tables, and canvas previews to select text and copy it with `Ctrl+C`.
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
