@@ -56,6 +56,8 @@ type RemoteController interface {
 	RemoveConnectedFolder(ctx context.Context, dir string) error
 	AnnotateToolActivities(turn ToolTurn, acts []proto.RemoteToolActivity)
 	EnsureProactiveSession(routingKey string) bool
+	StopConversation(convID string)
+	ResumeConversation(convID string)
 	ComputerUse() *computeruse.Guard
 	UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error
 	RunFastComputerUse(ctx context.Context, prompt string, onText func(all string) error) (string, error)

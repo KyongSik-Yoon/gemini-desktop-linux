@@ -630,7 +630,10 @@ pub(crate) struct App {
     conv_load_seq: u64,
     stream_seq: u64,
     pub(crate) is_streaming: bool,
+    /// 지금 받는 답의 대화·요청 ID. 임시 대화는 `active_conv_id`를 비워 두므로 멈출 때 이 값을 쓴다.
+    streaming_conv_id: String,
     pub(crate) streaming_req_id: String,
+    streaming_temporary: bool,
     stream_abort_handle: Option<task::Handle>,
     last_stream_reparse: Option<Instant>,
     last_stream_scroll: Option<Instant>,
@@ -1115,7 +1118,9 @@ impl App {
             conv_load_seq: 0,
             stream_seq: 0,
             is_streaming: false,
+            streaming_conv_id: String::new(),
             streaming_req_id: String::new(),
+            streaming_temporary: false,
             stream_abort_handle: None,
             last_stream_reparse: None,
             last_stream_scroll: None,
@@ -5136,16 +5141,13 @@ impl App {
                 {
                     last.aborted = true;
                 }
-                if let Some(conv_id) = self.active_conv_id.clone()
-                    && !self.streaming_req_id.is_empty()
-                {
-                    let req_id = std::mem::take(&mut self.streaming_req_id);
-                    return Task::perform(
-                        ipc::abort_generation(conv_id, req_id),
-                        Message::AbortFinished,
-                    );
-                }
-                Task::none()
+                let Some((conv_id, req_id, temporary)) = self.take_streaming_target() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    ipc::abort_generation(conv_id, req_id, temporary),
+                    Message::AbortFinished,
+                )
             }
             Message::AbortFinished(Err(e)) => {
                 self.error_banner = Some(format!(
@@ -5301,7 +5303,9 @@ impl App {
         self.refreshing_conversation = false;
         self.preserve_scroll_on_turns_load = false;
         self.is_streaming = true;
+        self.streaming_conv_id.clear();
         self.streaming_req_id.clear();
+        self.streaming_temporary = self.temporary_chat;
         self.last_stream_reparse = None;
         self.last_stream_scroll = None;
         self.stream_markdown_dirty = false;
@@ -5425,6 +5429,14 @@ impl App {
         for path in std::mem::take(&mut self.stream_temp_files) {
             capture::remove_managed_media_file(&path);
         }
+    }
+
+    /// 멈춰 달라고 할 답의 (대화 ID, 요청 ID, 임시 대화 여부)를 꺼낸다. 아직 ID를 받지 못했으면 `None`이다.
+    fn take_streaming_target(&mut self) -> Option<(String, String, bool)> {
+        let conv_id = std::mem::take(&mut self.streaming_conv_id);
+        let req_id = std::mem::take(&mut self.streaming_req_id);
+        (!conv_id.is_empty() && !req_id.is_empty())
+            .then_some((conv_id, req_id, self.streaming_temporary))
     }
 
     fn cancel_active_stream(&mut self) {
@@ -5584,8 +5596,11 @@ impl App {
     }
 
     fn apply_chunk(&mut self, ch: &ChatStreamChunk, is_done: bool) {
-        if !ch.conversation_id.is_empty() && !self.temporary_chat {
-            self.active_conv_id = Some(ch.conversation_id.clone());
+        if !ch.conversation_id.is_empty() {
+            self.streaming_conv_id = ch.conversation_id.clone();
+            if !self.temporary_chat {
+                self.active_conv_id = Some(ch.conversation_id.clone());
+            }
         }
         if !ch.request_id.is_empty() {
             self.streaming_req_id = ch.request_id.clone();
@@ -6573,6 +6588,40 @@ mod url_safety_tests {
             StreamEvent::Chunk(Box::new(dummy_chunk("정상 응답", ""))),
         ));
         assert_eq!(app.messages.last().unwrap().raw_text, "정상 응답");
+    }
+
+    #[test]
+    fn 중지는_임시_대화에서도_받던_답을_서버에서_멈춘다() {
+        for temporary in [false, true] {
+            let (mut app, _) = App::new(true);
+            app.temporary_chat = temporary;
+            let receive = |app: &mut App| {
+                let _ = app.dispatch_prompt("긴 작업".into(), Vec::new());
+                // 새 질문의 번호를 받기 전에는 앞 답의 번호가 남아 있으면 안 된다.
+                assert!(app.streaming_conv_id.is_empty() && app.streaming_req_id.is_empty());
+                let mut ch = dummy_chunk("하는 중", "");
+                ch.conversation_id = "c_live".into();
+                ch.request_id = "r_live".into();
+                let seq = app.stream_seq;
+                let _ = app.update(Message::StreamReceived(seq, StreamEvent::Chunk(Box::new(ch))));
+            };
+
+            receive(&mut app);
+            // 임시 대화는 이어 쓰거나 다시 불러오지 않도록 활성 대화로 삼지 않는다.
+            assert_eq!(app.active_conv_id.is_none(), temporary);
+            // 받는 동안 임시 대화 단추를 눌러도, 멈출 답이 임시 대화였는지는 바뀌지 않는다.
+            app.temporary_chat = !temporary;
+            assert_eq!(
+                app.take_streaming_target(),
+                Some(("c_live".into(), "r_live".into(), temporary))
+            );
+            app.temporary_chat = temporary;
+
+            receive(&mut app);
+            assert_eq!(app.update(Message::AbortStream).units(), 1, "멈춤 요청을 보낸다");
+            assert!(!app.is_streaming && app.messages.last().unwrap().aborted);
+            assert_eq!(app.update(Message::AbortStream).units(), 0, "두 번 보내지 않는다");
+        }
     }
 
     #[test]

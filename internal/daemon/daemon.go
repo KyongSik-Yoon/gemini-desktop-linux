@@ -466,6 +466,7 @@ func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
 	if parentCtx.Err() != nil {
 		return false
 	}
+	d.ResumeConversation(routingKey)
 
 	d.sessionMu.Lock()
 	if prev, exists := d.activeSessions[routingKey]; exists && prev != nil {
@@ -494,6 +495,20 @@ func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
 		d.runSessionLoop(parentCtx, sessionCtx, routingKey, entry, "", true)
 	}()
 	return true
+}
+
+// StopConversation은 사용자가 멈춘 대화의 도구 실행을 이 PC에서 끊고, 그 뒤의 호출은 거절한다.
+func (d *Daemon) StopConversation(convID string) {
+	if d.executor != nil {
+		d.executor.StopConversation(convID)
+	}
+}
+
+// ResumeConversation은 멈춘 대화의 도구 호출을 다시 받는다.
+func (d *Daemon) ResumeConversation(convID string) {
+	if d.executor != nil {
+		d.executor.ResumeConversation(convID)
+	}
 }
 
 func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKey string, entry *sessionEntry, initialToken string, proactive bool) {

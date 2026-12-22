@@ -1126,6 +1126,7 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ConversationID string `json:"conversation_id"`
 		RequestID      string `json:"request_id"`
+		Temporary      bool   `json:"temporary"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeDecodeError(w, err)
@@ -1138,9 +1139,17 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	if !s.requireRobinClient(w) {
 		return
 	}
+	// 서버는 임시 대화의 중단 요청에 성공이라고 답하고도 하던 일을 계속한다. 그래서 이 PC의 도구부터 끊고,
+	// 서버가 정말 멈추는 보통 대화만 다시 받는다. 그래야 휴대폰에서 이어 쓴 질문이 막히지 않는다.
+	if s.remoteCtrl != nil {
+		s.remoteCtrl.StopConversation(req.ConversationID)
+	}
 	if err := s.robinCli.AbortGeneration(r.Context(), req.ConversationID, req.RequestID); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
+	}
+	if s.remoteCtrl != nil && !req.Temporary {
+		s.remoteCtrl.ResumeConversation(req.ConversationID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -756,6 +756,7 @@ type fakeRemoteController struct {
 	unsubscribed atomic.Bool
 	annotateFn   func(turn ToolTurn, acts []proto.RemoteToolActivity)
 	ensuredKeys  []string
+	stopCalls    []string
 	guard        *computeruse.Guard
 	warm         []bool
 	chromeKey    string
@@ -796,6 +797,13 @@ func (f *fakeRemoteController) EnsureProactiveSession(routingKey string) bool {
 	return true
 }
 
+func (f *fakeRemoteController) StopConversation(convID string) {
+	f.stopCalls = append(f.stopCalls, "멈춤 "+convID)
+}
+func (f *fakeRemoteController) ResumeConversation(convID string) {
+	f.stopCalls = append(f.stopCalls, "다시 받음 "+convID)
+}
+
 func (f *fakeRemoteController) ComputerUse() *computeruse.Guard { return f.guard }
 func (f *fakeRemoteController) RunFastComputerUse(_ context.Context, prompt string, onText func(string) error) (string, error) {
 	if prompt == "fail" {
@@ -817,6 +825,50 @@ func (f *fakeRemoteController) WarmFastComputerUse(on bool) { f.warm = append(f.
 
 func (f *fakeRemoteController) UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error {
 	return f.guard.UpdateSettings(patch)
+}
+
+func TestHandleChatAbortStopsThisPCEvenWhenServerCannot(t *testing.T) {
+	for _, tc := range []struct {
+		name, temporary string
+		serverOK        bool
+		want            string
+	}{
+		{"서버가 멈춘 보통 대화는 다시 받는다", "false", true, "멈춤 c_1, 서버, 다시 받음 c_1"},
+		{"서버가 못 멈추는 임시 대화는 계속 막는다", "true", true, "멈춤 c_1, 서버"},
+		{"서버에 말이 안 닿았으면 계속 막는다", "false", false, "멈춤 c_1, 서버"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := &fakeRemoteController{}
+			cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, robin.PathAbortGeneration) {
+					t.Errorf("뜻밖의 요청: %s", req.URL.Path)
+				}
+				if ctrl.stopCalls[len(ctrl.stopCalls)-1] != "서버" { // 실패하면 다시 시도하므로 한 번만 적는다
+					ctrl.stopCalls = append(ctrl.stopCalls, "서버")
+				}
+				if !tc.serverOK {
+					return nil, errors.New("연결이 끊겼습니다")
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/grpc"}, "Grpc-Status": []string{"0"}},
+					Body:       io.NopCloser(bytes.NewReader(robin.FrameGRPC(nil))),
+				}, nil
+			}), nil)
+			srv := NewServer(&config.Config{}, cli, filepath.Join(t.TempDir(), "s.sock"))
+			srv.SetRemoteController(ctrl)
+
+			body := `{"conversation_id":"c_1","request_id":"r_1","temporary":` + tc.temporary + `}`
+			rec := httptest.NewRecorder()
+			srv.httpSrv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/abort", strings.NewReader(body)))
+			if (rec.Code == http.StatusOK) != tc.serverOK {
+				t.Fatalf("상태 코드 불일치: got=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if got := strings.Join(ctrl.stopCalls, ", "); got != tc.want {
+				t.Fatalf("순서가 다릅니다: got=%q want=%q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestHandleEnsureRemoteSession(t *testing.T) {
