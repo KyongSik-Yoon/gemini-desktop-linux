@@ -4,11 +4,12 @@ use crate::Message;
 use crate::i18n::{Locale, t};
 use crate::icons::Icon;
 use crate::ipc::{GeneratedImage, TurnArtifact};
+use crate::selectable_text::{SelectableRich, SelectionContext};
 use crate::theme::{AppTheme, font_bold, font_medium, font_semibold};
 use iced::alignment;
 use iced::font::Weight;
 use iced::widget::{
-    button, checkbox, column, container, image, markdown, rich_text, row, scrollable, space, text,
+    button, checkbox, column, container, image, markdown, row, scrollable, space, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Pixels};
 
@@ -98,6 +99,7 @@ pub(crate) struct RenderContext<'a> {
     pub(crate) failed_images: &'a HashSet<String>,
     pub(crate) inflight_images: &'a HashSet<String>,
     pub(crate) loading_phase: f32,
+    pub(crate) text_selection: &'a SelectionContext,
 }
 
 /// 마크다운 원문을 일반 마크다운·커스텀 GFM 표·생성 이미지·Canvas 플레이스홀더 블록으로 분할 보관한다.
@@ -1084,6 +1086,7 @@ pub(crate) fn view<'a>(
             table_align: None,
             copy_target: ctx.copy_target,
             block_idx,
+            text_selection: ctx.text_selection,
         };
         match block {
             MarkdownBlock::Rich(content) => {
@@ -1109,6 +1112,7 @@ pub(crate) fn view<'a>(
         table_align: None,
         copy_target: ctx.copy_target,
         block_idx: 0,
+        text_selection: ctx.text_selection,
     };
 
     // 본문 플레이스홀더보다 생성 이미지가 더 많거나 플레이스홀더가 누락된 경우 하단에 표시
@@ -1201,9 +1205,18 @@ struct GeminiMarkdownViewer<'p> {
     table_align: Option<alignment::Horizontal>,
     copy_target: CopyTarget,
     block_idx: usize,
+    text_selection: &'p SelectionContext,
 }
 
 impl<'p> GeminiMarkdownViewer<'p> {
+    fn selection_color(&self) -> Color {
+        Color::from_rgba(
+            self.palette.accent.r,
+            self.palette.accent.g,
+            self.palette.accent.b,
+            if self.palette.is_dark { 0.34 } else { 0.24 },
+        )
+    }
     fn render_items<'a>(
         &self,
         settings: markdown::Settings,
@@ -1319,12 +1332,13 @@ impl<'p> GeminiMarkdownViewer<'p> {
         } else {
             BODY_LINE_HEIGHT
         };
-        let mut rt = rich_text(spans)
+        let mut rt = SelectableRich::with_spans(spans)
             .size(settings.text_size)
             .line_height(text::LineHeight::Relative(line_h))
             .color(self.palette.text_primary)
             .wrapping(text::Wrapping::WordOrGlyph)
             .on_link_click(Message::LinkClicked)
+            .selection(self.text_selection.clone(), self.selection_color())
             .width(Fill);
         if let Some(ax) = self.table_align {
             rt = rt.align_x(ax);
@@ -1354,12 +1368,13 @@ impl<'p> GeminiMarkdownViewer<'p> {
         };
         let spans = self.styled_spans(text_item, heading_style, size.0, true);
 
-        let rt = rich_text(spans)
+        let rt = SelectableRich::with_spans(spans)
             .size(size)
             .line_height(text::LineHeight::Relative(HEADING_LINE_HEIGHT))
             .color(self.palette.text_strong)
             .wrapping(text::Wrapping::WordOrGlyph)
-            .on_link_click(Message::LinkClicked);
+            .on_link_click(Message::LinkClicked)
+            .selection(self.text_selection.clone(), self.selection_color());
 
         let top = if index > 0 { top_pad } else { 0.0 };
         let content: Element<'a, Message> = if self.in_table {
@@ -1704,12 +1719,13 @@ impl<'p> GeminiMarkdownViewer<'p> {
                         }));
                     }
                 }
-                rich_text(merged)
+                SelectableRich::with_spans(merged)
                     .on_link_click(Message::LinkClicked)
                     .font(settings.style.code_block_font)
                     .size(settings.code_size)
                     .line_height(text::LineHeight::Relative(CODE_LINE_HEIGHT))
                     .color(text_code)
+                    .selection(self.text_selection.clone(), self.selection_color())
                     .into()
             }))
             .spacing(0)
@@ -1914,7 +1930,7 @@ impl<'p> GeminiMarkdownViewer<'p> {
                                         st.text_size.0,
                                         true,
                                     );
-                                    rich_text(spans)
+                                    SelectableRich::with_spans(spans)
                                         .size(st.text_size)
                                         .line_height(text::LineHeight::Relative(
                                             TABLE_CELL_LINE_HEIGHT,
@@ -1924,6 +1940,10 @@ impl<'p> GeminiMarkdownViewer<'p> {
                                         .align_x(align_x)
                                         .width(Fill)
                                         .on_link_click(Message::LinkClicked)
+                                        .selection(
+                                            cell_viewer.text_selection.clone(),
+                                            cell_viewer.selection_color(),
+                                        )
                                         .into()
                                 }
                                 other => {

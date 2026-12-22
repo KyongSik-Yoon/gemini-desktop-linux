@@ -6,6 +6,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ## [Unreleased]
 
+### Features
+
+- **Native Text Selection in Chat and Canvas**: Drag across chat bubbles, thoughts, markdown responses, code blocks, tables, and canvas previews to select text and copy it with `Ctrl+C`.
+
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
 ### Fixes & Polish
