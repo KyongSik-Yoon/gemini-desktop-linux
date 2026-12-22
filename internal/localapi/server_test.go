@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -753,8 +754,9 @@ type fakeRemoteController struct {
 	status       RemoteStatusSnapshot
 	ch           chan robin.ToolExecEvent
 	unsubscribed atomic.Bool
-	annotateFn   func(convID string, acts []proto.RemoteToolActivity)
+	annotateFn   func(turn ToolTurn, acts []proto.RemoteToolActivity)
 	ensuredKeys  []string
+	stopCalls    []string
 	guard        *computeruse.Guard
 	warm         []bool
 	chromeKey    string
@@ -780,9 +782,9 @@ func (f *fakeRemoteController) AddConnectedFolder(ctx context.Context, dir strin
 func (f *fakeRemoteController) RemoveConnectedFolder(ctx context.Context, dir string) error {
 	return nil
 }
-func (f *fakeRemoteController) AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity) {
+func (f *fakeRemoteController) AnnotateToolActivities(turn ToolTurn, acts []proto.RemoteToolActivity) {
 	if f.annotateFn != nil {
-		f.annotateFn(convID, acts)
+		f.annotateFn(turn, acts)
 	}
 }
 func (f *fakeRemoteController) EnsureProactiveSession(routingKey string) bool {
@@ -793,6 +795,13 @@ func (f *fakeRemoteController) EnsureProactiveSession(routingKey string) bool {
 	}
 	f.ensuredKeys = append(f.ensuredKeys, routingKey)
 	return true
+}
+
+func (f *fakeRemoteController) StopConversation(convID string) {
+	f.stopCalls = append(f.stopCalls, "멈춤 "+convID)
+}
+func (f *fakeRemoteController) ResumeConversation(convID string) {
+	f.stopCalls = append(f.stopCalls, "다시 받음 "+convID)
 }
 
 func (f *fakeRemoteController) ComputerUse() *computeruse.Guard { return f.guard }
@@ -816,6 +825,50 @@ func (f *fakeRemoteController) WarmFastComputerUse(on bool) { f.warm = append(f.
 
 func (f *fakeRemoteController) UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error {
 	return f.guard.UpdateSettings(patch)
+}
+
+func TestHandleChatAbortStopsThisPCEvenWhenServerCannot(t *testing.T) {
+	for _, tc := range []struct {
+		name, temporary string
+		serverOK        bool
+		want            string
+	}{
+		{"서버가 멈춘 보통 대화는 다시 받는다", "false", true, "멈춤 c_1, 서버, 다시 받음 c_1"},
+		{"서버가 못 멈추는 임시 대화는 계속 막는다", "true", true, "멈춤 c_1, 서버"},
+		{"서버에 말이 안 닿았으면 계속 막는다", "false", false, "멈춤 c_1, 서버"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := &fakeRemoteController{}
+			cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, robin.PathAbortGeneration) {
+					t.Errorf("뜻밖의 요청: %s", req.URL.Path)
+				}
+				if ctrl.stopCalls[len(ctrl.stopCalls)-1] != "서버" { // 실패하면 다시 시도하므로 한 번만 적는다
+					ctrl.stopCalls = append(ctrl.stopCalls, "서버")
+				}
+				if !tc.serverOK {
+					return nil, errors.New("연결이 끊겼습니다")
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/grpc"}, "Grpc-Status": []string{"0"}},
+					Body:       io.NopCloser(bytes.NewReader(robin.FrameGRPC(nil))),
+				}, nil
+			}), nil)
+			srv := NewServer(&config.Config{}, cli, filepath.Join(t.TempDir(), "s.sock"))
+			srv.SetRemoteController(ctrl)
+
+			body := `{"conversation_id":"c_1","request_id":"r_1","temporary":` + tc.temporary + `}`
+			rec := httptest.NewRecorder()
+			srv.httpSrv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/abort", strings.NewReader(body)))
+			if (rec.Code == http.StatusOK) != tc.serverOK {
+				t.Fatalf("상태 코드 불일치: got=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if got := strings.Join(ctrl.stopCalls, ", "); got != tc.want {
+				t.Fatalf("순서가 다릅니다: got=%q want=%q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestHandleEnsureRemoteSession(t *testing.T) {
@@ -894,6 +947,81 @@ func TestHandleChatStreamMonothreadAutoAttachesLocalDevice(t *testing.T) {
 	}
 	if !bytes.Contains(capturedBody, []byte("TEST-DEV-SSE")) {
 		t.Fatalf("ProcessQuery 요청에 remote_device_target(TEST-DEV-SSE)이 포함되지 않았습니다")
+	}
+}
+
+// 진행 중이거나 멈춘 턴에는 아직 보내지 않은 호출이 있을 수 있어 도착 여부를 묻지 않는다.
+func TestAnnotateSavedTurnsAsksOnlyAboutFinishedTurns(t *testing.T) {
+	acts := func() []proto.RemoteToolActivity {
+		return []proto.RemoteToolActivity{{ID: "call_1", Name: "view_file", Namespace: "client", ToolName: "view_file"}}
+	}
+	turns := []proto.ConversationTurn{
+		{TimestampUnix: 500, TargetDeviceID: "DEV-A", CompletenessState: proto.CompletenessPartial, ToolActivities: acts()},
+		{TimestampUnix: 400, TargetDeviceID: "DEV-B", CompletenessState: proto.CompletenessComplete, ToolActivities: acts()},
+		{TimestampUnix: 300, TargetDeviceID: "DEV-A", CompletenessState: proto.CompletenessComplete, Aborted: true, ToolActivities: acts()},
+		{TimestampUnix: 200, TargetDeviceID: "DEV-A", CompletenessState: proto.CompletenessComplete},
+		{TimestampUnix: 100, TargetDeviceID: "DEV-A", CompletenessState: proto.CompletenessComplete, ToolActivities: acts()},
+	}
+	want := map[int64]ToolTurn{
+		400: {ConversationID: "c_1", DeviceID: "DEV-B", StartedUnix: 400, NextUnix: 500},
+		100: {ConversationID: "c_1", DeviceID: "DEV-A", StartedUnix: 100, NextUnix: 200},
+	}
+	for _, order := range []string{"최신 순", "오래된 순"} {
+		got := map[int64]ToolTurn{}
+		srv := &Server{remoteCtrl: &fakeRemoteController{annotateFn: func(turn ToolTurn, _ []proto.RemoteToolActivity) {
+			got[turn.StartedUnix] = turn
+		}}}
+		srv.annotateSavedTurns("c_1", turns)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: 도착 여부를 물은 턴이 다름\n got=%+v\nwant=%+v", order, got, want)
+		}
+		slices.Reverse(turns)
+	}
+}
+
+func TestHandleChatStreamAnnotatesOnlyFinishedAnswer(t *testing.T) {
+	for _, finished := range []bool{true, false} {
+		tool := proto.NewBuilder()
+		tool.AppendString(5, "Viewing file")
+		tool.AppendString(10, "call_1")
+		remy := proto.NewBuilder()
+		remy.AppendMessage(1, tool.Bytes())
+		status := proto.NewBuilder()
+		status.AppendMessage(13, remy.Bytes())
+		answer := proto.NewBuilder()
+		answer.AppendMessage(6, status.Bytes())
+		stream := proto.NewBuilder()
+		stream.AppendMessage(1, answer.Bytes())
+		resp := proto.NewBuilder()
+		resp.AppendMessage(1003, stream.Bytes())
+
+		body := append(robin.FrameGRPC(resp.Bytes()), buildProcessQueryGRPCFrame("c_1", "r_1", "rc_1", "답", "", finished)...)
+		cli := newTestRobinClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/grpc"}, "Grpc-Status": []string{"0"}},
+				Body:       io.NopCloser(bytes.NewReader(body)),
+			}, nil
+		}), nil)
+		srv := NewServer(&config.Config{DeviceID: "DEV-A"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+		var asked []ToolTurn
+		srv.SetRemoteController(&fakeRemoteController{annotateFn: func(turn ToolTurn, _ []proto.RemoteToolActivity) {
+			asked = append(asked, turn)
+		}})
+
+		before := time.Now().Unix()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/stream", strings.NewReader(`{"text":"읽어 줘","agent_task":true,"target_device_id":"DEV-A"}`))
+		srv.handleChatStream(httptest.NewRecorder(), req)
+
+		if !finished {
+			if len(asked) != 0 {
+				t.Fatalf("끝나지 않은 답의 도착 여부를 물음: %+v", asked)
+			}
+			continue
+		}
+		if len(asked) != 1 || asked[0].ConversationID != "c_1" || asked[0].DeviceID != "DEV-A" || asked[0].StartedUnix < before || asked[0].NextUnix != 0 {
+			t.Fatalf("끝난 답의 턴 정보가 다름: %+v", asked)
+		}
 	}
 }
 

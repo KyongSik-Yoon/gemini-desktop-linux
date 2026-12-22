@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1355,10 +1357,11 @@ func TestBridgePolicyBlockedReportingAndAnnotation(t *testing.T) {
 
 	// 2) 진행 중 브리핑(snapshotRunning)에도 정책 차단 정보가 포함되어야 한다.
 	job := &bridgeJob{
-		id:        "job_pb",
-		status:    bridgeJobRunning,
-		phase:     "streaming",
-		startedAt: time.Now(),
+		id:           "job_pb",
+		status:       bridgeJobRunning,
+		phase:        "streaming",
+		startedAt:    time.Now(),
+		localSession: true,
 	}
 	job.recordDaemonEventLocked(daemonToolEvent{SessionID: "c_pb", Phase: "session_connected"})
 	job.recordDaemonEventLocked(daemonToolEvent{SessionID: "c_pb", CallID: "t1", ToolName: "view_file", Phase: "started"})
@@ -1366,6 +1369,7 @@ func TestBridgePolicyBlockedReportingAndAnnotation(t *testing.T) {
 		{ID: "t1", Name: "view_file", Namespace: "client", ToolName: "view_file"},
 		{ID: "t2", Name: "write_to_file", Namespace: "client", ToolName: "write_to_file"},
 		{ID: "t3", Name: "Google Search", Namespace: "google", ToolName: "search"},
+		{ID: "t4", Name: "Running MCP tool", Namespace: "client", ToolName: "execute_mcp"},
 	})
 	job.annotatePolicyBlockedLocked()
 
@@ -1378,10 +1382,85 @@ func TestBridgePolicyBlockedReportingAndAnnotation(t *testing.T) {
 	if job.activities[2].PolicyBlocked {
 		t.Fatal("서버 도구 t3가 정책 차단으로 오탐됨")
 	}
+	if job.activities[3].PolicyBlocked {
+		t.Fatal("ID 없이 도착하는 execute_mcp가 정책 차단으로 오탐됨")
+	}
 
 	brief := job.snapshotRunning(time.Now())
 	if len(brief.Content) == 0 || !strings.Contains(brief.Content[0].Text, "policy_blocked_tools") || !strings.Contains(brief.Content[0].Text, "policy_blocked_notice") {
 		t.Fatalf("진행 브리핑에 정책 차단 필드가 누락됨: %+v", brief.Content)
+	}
+}
+
+// 도착한 호출을 모두 기록했을 때만 "도착하지 않음"을 차단으로 볼 수 있다.
+func TestBridgePolicyBlockedNeedsFullArrivalRecord(t *testing.T) {
+	const run = `{"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"파일 만들기","conversation_id":"c_pb","agent_task":true,"wait_seconds":5}}}`
+	for _, tc := range []struct {
+		name         string
+		localSession bool
+		calls        int  // 이 작업에서 PC에 도착한 호출 수
+		daemonDrops  bool // 작업 도중 데몬 이벤트 구독이 끊김
+		wantBlocked  bool
+	}{
+		{"기록이 온전함", true, 1, false, true},
+		{"작업 도중 구독이 끊김", true, 1, true, false},
+		{"기록 상한을 넘김", true, bridgeMaxActivities + 1, false, false},
+		{"이 PC가 받을 준비가 안 된 작업", false, 1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "d.sock"))
+			if err != nil {
+				t.Fatalf("테스트 unix 소켓 생성 실패: %v", err)
+			}
+			daemon := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for i := range tc.calls {
+					fmt.Fprintf(w, "event: tool\ndata: {\"session_id\":\"c_pb\",\"call_id\":\"call_%d\",\"tool_name\":\"view_file\",\"phase\":\"started\"}\n\n", i)
+				}
+				w.(http.Flusher).Flush()
+				if !tc.daemonDrops {
+					<-r.Context().Done()
+				}
+			})}
+			go daemon.Serve(ln)
+			defer daemon.Close()
+
+			cfg := &config.Config{DeviceID: "dev-local", DeviceName: "linux-box"}
+			fb := &fakeBridgeBackend{}
+			srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
+			srv.daemonSocketPath = ln.Addr().String()
+			srv.ensureLocalSession = func(context.Context, string) bool { return tc.localSession }
+			defer srv.Close()
+
+			// 브리지가 데몬 이벤트를 모두 읽은 뒤에 답을 끝낸다.
+			wantLost := tc.daemonDrops || tc.calls > bridgeMaxActivities
+			fb.streamFn = func(context.Context, proto.ChatQueryParams, func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+				for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+					srv.jobsMu.Lock()
+					job := srv.jobs[srv.jobOrder[0]]
+					srv.jobsMu.Unlock()
+					job.mu.Lock()
+					ready := len(job.daemonReceivedCallIDs) == min(tc.calls, bridgeMaxActivities) && job.daemonCallsLost == wantLost
+					job.mu.Unlock()
+					if ready {
+						return &proto.ChatStreamChunk{Type: "done", Text: "끝", ConversationID: "c_pb", ToolActivities: []proto.RemoteToolActivity{
+							{ID: "call_0", Name: "Viewing file", Namespace: "client", ToolName: "view_file"},
+							{ID: "call_never", Name: "Writing file", Namespace: "client", ToolName: "write_to_file"},
+						}}, nil
+					}
+				}
+				return nil, errors.New("데몬 이벤트를 받지 못함")
+			}
+
+			resp := runBridgeRPC(t, srv, run)
+			text := resp.Result.(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+			if !strings.Contains(text, "끝") {
+				t.Fatalf("작업이 끝나지 않음: %q", text)
+			}
+			if got := strings.Contains(text, "서버 정책 차단 감지"); got != tc.wantBlocked {
+				t.Fatalf("차단 안내 표시 = %v, want %v: %q", got, tc.wantBlocked, text)
+			}
+		})
 	}
 }
 

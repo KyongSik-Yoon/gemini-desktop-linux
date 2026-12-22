@@ -871,16 +871,34 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
-	if s.remoteCtrl != nil {
-		for i := range res.Turns {
-			// 아직 실행 중인 턴의 대기 중 호출을 오탐하지 않도록 완료된 턴만 주석 처리한다.
-			if res.Turns[i].CompletenessState == proto.CompletenessPartial {
-				continue
-			}
-			s.remoteCtrl.AnnotateToolActivities(convID, res.Turns[i].ToolActivities)
-		}
-	}
+	s.annotateSavedTurns(convID, res.Turns)
 	writeJSON(w, http.StatusOK, res)
+}
+
+// annotateSavedTurns는 저장된 턴에서 이 PC에 도착하지 않은 도구 호출을 표시한다.
+// 진행 중이거나 사용자가 멈춘 턴에는 아직 보내지 않은 호출이 남아 있을 수 있어 건너뛴다.
+func (s *Server) annotateSavedTurns(convID string, turns []proto.ConversationTurn) {
+	if s.remoteCtrl == nil {
+		return
+	}
+	for i := range turns {
+		t := &turns[i]
+		if len(t.ToolActivities) == 0 || t.CompletenessState == proto.CompletenessPartial || t.Aborted {
+			continue
+		}
+		var next int64
+		for j := range turns {
+			if at := turns[j].TimestampUnix; at > t.TimestampUnix && (next == 0 || at < next) {
+				next = at
+			}
+		}
+		s.remoteCtrl.AnnotateToolActivities(ToolTurn{
+			ConversationID: convID,
+			DeviceID:       t.TargetDeviceID,
+			StartedUnix:    t.TimestampUnix,
+			NextUnix:       next,
+		}, t.ToolActivities)
+	}
 }
 
 // invalidateMediaCache는 새 이미지·미디어가 생성되었을 때 미디어 캐시의 신선도 타임스탬프를 즉시 무효화한다.
@@ -1108,6 +1126,7 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ConversationID string `json:"conversation_id"`
 		RequestID      string `json:"request_id"`
+		Temporary      bool   `json:"temporary"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeDecodeError(w, err)
@@ -1120,9 +1139,17 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	if !s.requireRobinClient(w) {
 		return
 	}
+	// 서버는 임시 대화의 중단 요청에 성공이라고 답하고도 하던 일을 계속한다. 그래서 이 PC의 도구부터 끊고,
+	// 서버가 정말 멈추는 보통 대화만 다시 받는다. 그래야 휴대폰에서 이어 쓴 질문이 막히지 않는다.
+	if s.remoteCtrl != nil {
+		s.remoteCtrl.StopConversation(req.ConversationID)
+	}
 	if err := s.robinCli.AbortGeneration(r.Context(), req.ConversationID, req.RequestID); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
+	}
+	if s.remoteCtrl != nil && !req.Temporary {
+		s.remoteCtrl.ResumeConversation(req.ConversationID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1210,8 +1237,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	startedUnix := time.Now().Unix()
+	var lastState int32
 	var prevSentText, prevSentThoughts string
 	final, err := s.robinCli.StreamQuery(r.Context(), params, func(chunk proto.ChatStreamChunk) error {
+		if chunk.CompletenessState != 0 {
+			lastState = chunk.CompletenessState
+		}
 		if proactiveLocal && !proactiveStarted && strings.TrimSpace(chunk.ConversationID) != "" {
 			proactiveStarted = true
 			s.remoteCtrl.EnsureProactiveSession(chunk.ConversationID)
@@ -1279,12 +1311,17 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 		s.store.AddLibraryEntries(entries)
 	}
-	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 {
+	// 연결이 먼저 닫혀 답이 아직 끝나지 않았으면 판단하지 않는다. 다시 열 때 저장된 턴으로 판단한다.
+	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 && lastState != proto.CompletenessPartial {
 		targetConvID := strings.TrimSpace(final.ConversationID)
 		if targetConvID == "" {
 			targetConvID = strings.TrimSpace(params.ConversationID)
 		}
-		s.remoteCtrl.AnnotateToolActivities(targetConvID, final.ToolActivities)
+		s.remoteCtrl.AnnotateToolActivities(ToolTurn{
+			ConversationID: targetConvID,
+			DeviceID:       params.TargetDeviceID,
+			StartedUnix:    startedUnix,
+		}, final.ToolActivities)
 	}
 	if werr := writeSSE("done", final); werr != nil {
 		fmt.Printf("[localapi] chat/stream done SSE 전송 실패 (conv=%s, err=%v)\n", final.ConversationID, werr)

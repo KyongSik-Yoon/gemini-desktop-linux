@@ -74,6 +74,7 @@ type Daemon struct {
 	subscribers          map[chan robin.ToolExecEvent]struct{}
 	observedSessions     map[string]*observedSession
 	observedSessionOrder []string
+	observedSinceUnix    int64 // 이 시각까지 도착한 호출은 기록이 없을 수 있다(데몬을 켜기 전, 밀려난 세션)
 }
 
 type sessionEntry struct {
@@ -125,6 +126,8 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 		activeSessions: make(map[string]*sessionEntry),
 		lastHintProbe:  make(map[string]time.Time),
 		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+
+		observedSinceUnix: time.Now().Unix(),
 	}
 	executor.ComputerUse().SetLiveInfo(d.live.Info)
 	d.chrome = executor.EnableChrome(mcpReg)
@@ -463,6 +466,7 @@ func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
 	if parentCtx.Err() != nil {
 		return false
 	}
+	d.ResumeConversation(routingKey)
 
 	d.sessionMu.Lock()
 	if prev, exists := d.activeSessions[routingKey]; exists && prev != nil {
@@ -491,6 +495,20 @@ func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
 		d.runSessionLoop(parentCtx, sessionCtx, routingKey, entry, "", true)
 	}()
 	return true
+}
+
+// StopConversation은 사용자가 멈춘 대화의 도구 실행을 이 PC에서 끊고, 그 뒤의 호출은 거절한다.
+func (d *Daemon) StopConversation(convID string) {
+	if d.executor != nil {
+		d.executor.StopConversation(convID)
+	}
+}
+
+// ResumeConversation은 멈춘 대화의 도구 호출을 다시 받는다.
+func (d *Daemon) ResumeConversation(convID string) {
+	if d.executor != nil {
+		d.executor.ResumeConversation(convID)
+	}
 }
 
 func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKey string, entry *sessionEntry, initialToken string, proactive bool) {

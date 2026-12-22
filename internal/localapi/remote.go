@@ -38,6 +38,14 @@ type RemoteStatusSnapshot struct {
 	ComputerUse       computeruse.State       `json:"computer_use"`
 }
 
+// ToolTurn은 도구 호출이 도착했는지 따질 턴 하나를 가리킨다.
+type ToolTurn struct {
+	ConversationID string
+	DeviceID       string // 이 턴의 도구가 실행될 기기
+	StartedUnix    int64  // 질문을 보낸 시각
+	NextUnix       int64  // 다음 질문을 보낸 시각. 마지막 턴이면 0
+}
+
 // RemoteController는 데몬의 원격 연결 제어 및 실시간 활동 구독 인터페이스다.
 type RemoteController interface {
 	RemoteStatus() RemoteStatusSnapshot
@@ -46,8 +54,10 @@ type RemoteController interface {
 	SyncRegistration(ctx context.Context) error
 	AddConnectedFolder(ctx context.Context, dir string) error
 	RemoveConnectedFolder(ctx context.Context, dir string) error
-	AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity)
+	AnnotateToolActivities(turn ToolTurn, acts []proto.RemoteToolActivity)
 	EnsureProactiveSession(routingKey string) bool
+	StopConversation(convID string)
+	ResumeConversation(convID string)
 	ComputerUse() *computeruse.Guard
 	UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error
 	RunFastComputerUse(ctx context.Context, prompt string, onText func(all string) error) (string, error)
