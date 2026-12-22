@@ -599,6 +599,9 @@ func (d *Daemon) recoverLocalAgentTurn(ctx context.Context, convID, parentReqID,
 			if ctx.Err() != nil {
 				return tools.LocalAgentResult{}, ctx.Err()
 			}
+			if robin.IsPermanentError(err) {
+				return tools.LocalAgentResult{}, err
+			}
 		} else if turns != nil && len(turns.Turns) > 0 {
 			turn := turns.Turns[0]
 			if parentReqID == "" || turn.RequestID != parentReqID {
@@ -686,6 +689,7 @@ func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequ
 	recordedConvID := ""
 	lastConvID := convID
 	lastText := ""
+	var lastState int32
 	lastStatusText := ""
 	attachChild := func(cid string) {
 		cid = strings.TrimSpace(cid)
@@ -729,6 +733,7 @@ func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequ
 		attachChild(chunk.ConversationID)
 		if chunk.Text != "" {
 			lastText = chunk.Text
+			lastState = chunk.CompletenessState
 		}
 		if chunk.StatusText != "" {
 			lastStatusText = chunk.StatusText
@@ -755,11 +760,14 @@ func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequ
 		if final.Text != "" {
 			lastText = final.Text
 		}
+		if final.CompletenessState != 0 {
+			lastState = final.CompletenessState
+		}
 		if final.StatusText != "" {
 			lastStatusText = final.StatusText
 		}
 	}
-	incomplete := strings.TrimSpace(lastText) == "" || (final != nil && final.CompletenessState == proto.CompletenessPartial)
+	incomplete := strings.TrimSpace(lastText) == "" || lastState == proto.CompletenessPartial
 	if incomplete && lastConvID != "" {
 		if ctx.Err() != nil {
 			return tools.LocalAgentResult{

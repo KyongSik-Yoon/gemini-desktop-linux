@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,7 +19,9 @@ import (
 func newTestLocalAgentDaemon(t *testing.T, cfg *config.Config) *Daemon {
 	t.Helper()
 	if cfg == nil {
-		t.Setenv("HOME", t.TempDir())
+		tmp := t.TempDir()
+		t.Setenv("HOME", tmp)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
 		cfg = &config.Config{
 			DeviceID:   "TEST-DEV",
 			DeviceName: "TestHost",
@@ -76,6 +80,59 @@ func TestRunLocalAgentTaskRecoversAfterEmptyStreamEnd(t *testing.T) {
 	}
 	if res.ConversationID != "c_sub_recover" || res.Text != "recovered result" || res.TimedOut || res.StillRunning {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestRunLocalAgentTaskRecoversAfterPartialChunkWithZeroFinalState(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	d.streamQueryFn = func(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+		_ = onChunk(proto.ChatStreamChunk{ConversationID: "c_sub_partial", Text: "I am starting.", CompletenessState: proto.CompletenessPartial})
+		return &proto.ChatStreamChunk{ConversationID: "c_sub_partial", Text: "I am starting."}, nil
+	}
+	var polls atomic.Int32
+	d.listTurnsFn = func(ctx context.Context, conversationID string, pageSize int32, pageToken string) (*proto.ListConversationTurnsResult, error) {
+		polls.Add(1)
+		return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{{CompletenessState: proto.CompletenessComplete, ModelText: "final recovered answer"}}}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	res, err := d.runLocalAgentTask(ctx, tools.LocalAgentRequest{ParentSessionID: "c_parent", Prompt: "start"})
+	if err != nil || polls.Load() == 0 || res.Text != "final recovered answer" || res.TimedOut || res.StillRunning {
+		t.Fatalf("unexpected result: %+v, err=%v, polls=%d", res, err, polls.Load())
+	}
+}
+
+func TestRecoverLocalAgentTurnFailsFastOnPermanentError(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	d.executor.MarkDelegatedSession("c_sub_permanent")
+	var polls atomic.Int32
+	d.listTurnsFn = func(context.Context, string, int32, string) (*proto.ListConversationTurnsResult, error) {
+		polls.Add(1)
+		return nil, fmt.Errorf("gRPC 오류 (status=5, msg=conversation not found)")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	res, err := d.runLocalAgentTask(ctx, tools.LocalAgentRequest{ConversationID: "c_sub_permanent"})
+	if err == nil || polls.Load() != 1 || res.StillRunning {
+		t.Fatalf("expected fast permanent failure, got result=%+v err=%v polls=%d", res, err, polls.Load())
+	}
+}
+
+func TestRecoverLocalAgentTurnRetriesTransientError(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	d.executor.MarkDelegatedSession("c_sub_transient")
+	var polls atomic.Int32
+	d.listTurnsFn = func(context.Context, string, int32, string) (*proto.ListConversationTurnsResult, error) {
+		if polls.Add(1) == 1 {
+			return nil, fmt.Errorf("gRPC 오류 (status=14, msg=unavailable)")
+		}
+		return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{{CompletenessState: proto.CompletenessComplete, ModelText: "recovered after blip"}}}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	res, err := d.runLocalAgentTask(ctx, tools.LocalAgentRequest{ConversationID: "c_sub_transient"})
+	if err != nil || polls.Load() != 2 || res.Text != "recovered after blip" {
+		t.Fatalf("unexpected result: %+v, err=%v, polls=%d", res, err, polls.Load())
 	}
 }
 
@@ -213,7 +270,9 @@ func TestRunLocalAgentTaskRejectsUnknownConversationIDWithoutMutatingState(t *te
 }
 
 func TestRunLocalAgentTaskAcceptsPersistedSubagentAfterRestart(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
 	cfg := &config.Config{
 		DeviceID:   "TEST-DEV",
 		DeviceName: "TestHost",

@@ -328,6 +328,28 @@ type grpcStatusError struct {
 	robinMessage string
 }
 
+func IsPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var gerr *grpcStatusError
+	if errors.As(err, &gerr) {
+		switch gerr.status {
+		case "3", "5", "7", "9", "12", "16":
+			return true
+		default:
+			return false
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{"not found", "status=5", "http 404", "permission denied", "status=7", "http 403", "unauthenticated", "status=16", "http 401", "invalid argument", "status=3", "http 400"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *grpcStatusError) Error() string {
 	prefix := e.prefix
 	if prefix == "" {
