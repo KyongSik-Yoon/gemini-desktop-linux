@@ -153,3 +153,51 @@ func TestOfficialMultiReplaceAcceptsJSONTextAndIsAllOrNothing(t *testing.T) {
 	c.mustFail("multi_replace_file_content", args(`[{"TargetContent":"foo\nbar","ReplacementContent":"1"},{"TargetContent":"bar","ReplacementContent":"2"}]`), "겹칩니다")
 	wantFile(t, p, body)
 }
+
+func TestOfficialRunCommandUsesCwd(t *testing.T) {
+	ws := t.TempDir()
+	sub, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", sub)
+	c := newOfficialCaller(t, ws)
+	for _, cwd := range []string{sub, "$HOME", "~"} {
+		res := c.mustPass("run_command", map[string]any{"CommandLine": "pwd -P", "Cwd": cwd, "WaitMsBeforeAsync": 10000.0})
+		if got, _ := res["stdout"].(string); strings.TrimSpace(got) != sub {
+			t.Fatalf("Cwd=%q: got %q want %q", cwd, got, sub)
+		}
+	}
+	c.mustFail("run_command", map[string]any{"CommandLine": "pwd", "Cwd": filepath.Join(sub, "none"), "WaitMsBeforeAsync": 10000.0}, "no such file")
+}
+
+func TestOfficialPathsExpandEnvironmentVariables(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	ws := filepath.Join(home, "ws")
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(ws, "a.txt"), "hi")
+	writeTestFile(t, filepath.Join(ws, "Outer$Inner.txt"), "inner")
+	writeTestFile(t, filepath.Join(home, ".ssh", "id"), "key")
+	c := newOfficialCaller(t, ws)
+
+	for p, want := range map[string]string{
+		"$HOME/ws/a.txt":           "hi",
+		"${HOME}/ws/a.txt":         "hi",
+		"~/ws/a.txt":               "hi",
+		"$HOME/ws/Outer$Inner.txt": "inner", // 없는 변수는 이름의 일부다
+	} {
+		if got := c.mustPass("view_file", map[string]any{"AbsolutePath": p})["content"]; got != want {
+			t.Fatalf("%s: got %v want %q", p, got, want)
+		}
+	}
+	// 변수를 풀어도 연결 폴더와 민감 경로 검사는 그대로다.
+	c.mustFail("view_file", map[string]any{"AbsolutePath": "$HOME/.ssh/id"}, "민감한 경로")
+	c.mustFail("view_file", map[string]any{"AbsolutePath": "$HOME/ws/../other.txt"}, "밖의 경로")
+}

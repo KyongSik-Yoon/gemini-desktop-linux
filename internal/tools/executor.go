@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -676,9 +677,9 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 }
 
 func (e *Executor) defaultWorkDir(args map[string]any) string {
-	wd := strArg(args, "working_directory", "cwd", "directory")
+	wd := strArg(args, "working_directory", "Cwd", "cwd", "directory")
 	if wd != "" {
-		return expandHome(wd)
+		return expandPath(wd)
 	}
 	if first := e.cfg.FirstConnectedFolder(); first != "" {
 		return first
@@ -936,7 +937,7 @@ func resolvePathSafely(rawPath string) (string, error) {
 	if trimmed == "" || strings.IndexByte(trimmed, 0) != -1 {
 		return "", fmt.Errorf("유효하지 않은 경로입니다")
 	}
-	absPath, err := filepath.Abs(expandHome(trimmed))
+	absPath, err := filepath.Abs(expandPath(trimmed))
 	if err != nil {
 		return "", fmt.Errorf("경로 정규화 실패: %w", err)
 	}
@@ -970,7 +971,7 @@ func resolvePathSafely(rawPath string) (string, error) {
 }
 
 func resolvePathBestEffort(p string) string {
-	abs, err := filepath.Abs(expandHome(p))
+	abs, err := filepath.Abs(expandPath(p))
 	if err != nil {
 		return filepath.Clean(p)
 	}
@@ -1043,7 +1044,7 @@ func (e *Executor) validatePathInWorkspace(rawPath string) (string, error) {
 	if trimmed == "" || strings.IndexByte(trimmed, 0) != -1 {
 		return "", fmt.Errorf("유효하지 않은 경로입니다")
 	}
-	rawAbs, err := filepath.Abs(expandHome(trimmed))
+	rawAbs, err := filepath.Abs(expandPath(trimmed))
 	if err != nil {
 		return "", fmt.Errorf("경로 정규화 실패: %w", err)
 	}
@@ -1446,7 +1447,7 @@ func (e *Executor) toolConnectFolders(args map[string]any) (map[string]any, erro
 	if raw, ok := args["paths"].([]any); ok {
 		for _, item := range raw {
 			if s, ok := item.(string); ok {
-				paths = append(paths, expandHome(s))
+				paths = append(paths, expandPath(s))
 			}
 		}
 	}
@@ -2190,7 +2191,19 @@ func boolArg(args map[string]any, keys ...string) bool {
 	return false
 }
 
-func expandHome(p string) string {
+var pathVarRe = regexp.MustCompile(`\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))`)
+
+// expandPath는 경로 앞의 ~ 와 $HOME 같은 환경 변수를 푼다(공식 도구 설명이 경로에 환경 변수를 허용한다).
+// 없는 변수는 그대로 둔다. Outer$Inner.class 처럼 이름에 $가 든 파일이 있기 때문이다.
+func expandPath(p string) string {
+	if strings.Contains(p, "$") {
+		p = pathVarRe.ReplaceAllStringFunc(p, func(ref string) string {
+			if v := os.Getenv(strings.Trim(ref, "${}")); v != "" {
+				return v
+			}
+			return ref
+		})
+	}
 	if p == "~" {
 		if home, err := os.UserHomeDir(); err == nil {
 			return home
