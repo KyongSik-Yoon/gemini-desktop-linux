@@ -201,3 +201,33 @@ func TestOfficialPathsExpandEnvironmentVariables(t *testing.T) {
 	c.mustFail("view_file", map[string]any{"AbsolutePath": "$HOME/.ssh/id"}, "민감한 경로")
 	c.mustFail("view_file", map[string]any{"AbsolutePath": "$HOME/ws/../other.txt"}, "밖의 경로")
 }
+
+func TestOfficialGrepSearchIgnoresCaseByDefault(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFile(t, filepath.Join(ws, "a.txt"), "Hello\nhello\n")
+	c := newOfficialCaller(t, ws)
+	for _, disableRG := range []bool{false, true} { // rg 와 Go 대체 경로가 같아야 한다
+		limits := defaultGrepLimits()
+		limits.disableRG = disableRG
+		for _, tc := range []struct {
+			extra map[string]any
+			want  int
+		}{
+			{nil, 2},
+			{map[string]any{"CaseInsensitive": true}, 2},
+			{map[string]any{"CaseInsensitive": false}, 1},
+		} {
+			args := map[string]any{"SearchPath": ws, "Query": "hello"}
+			for k, v := range tc.extra {
+				args[k] = v
+			}
+			res, err := c.ex.toolGrepSearchWithLimits(context.Background(), args, limits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := res["matches"].([]map[string]any); len(got) != tc.want {
+				t.Fatalf("disableRG=%v %v: got %d want %d", disableRG, tc.extra, len(got), tc.want)
+			}
+		}
+	}
+}

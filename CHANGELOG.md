@@ -12,6 +12,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 - **File Edits From Gemini No Longer Hit the Wrong Place**: When Gemini works on your files, creating a file no longer silently replaces one that already exists, a replacement stays inside the lines Gemini named, and "replace all" replaces every match. Editing several places in one step used to report success without changing anything; it now works, and if any part cannot be applied, the file is left untouched and Gemini is told why.
 - **Commands Run in the Folder Gemini Picks**: Commands from Gemini now start in the working folder it asked for instead of always starting in your first connected folder, and file paths such as `$HOME/notes.txt` are understood. Reading and editing files is still limited to your connected folders.
+- **File Search Ignores Upper and Lower Case**: When Gemini searches inside your files, `hello` now also finds `Hello`, unless it asks for an exact match.
 
 ## [v0.9.1] - 2026-12-21
 

@@ -434,7 +434,7 @@ func (e *Executor) Declarations() []proto.FunctionDecl {
 					"query":            {Type: proto.TypeString, Description: "Search pattern"},
 					"path":             {Type: proto.TypeString, Description: "File or directory path"},
 					"is_regex":         {Type: proto.TypeBoolean, Description: "Whether query is a regex"},
-					"case_insensitive": {Type: proto.TypeBoolean, Description: "Case-insensitive search"},
+					"case_insensitive": {Type: proto.TypeBoolean, Description: "Case-insensitive search (default true)"},
 				},
 			},
 		},
@@ -2183,12 +2183,16 @@ func intArg(args map[string]any, def int, keys ...string) int {
 }
 
 func boolArg(args map[string]any, keys ...string) bool {
+	return boolArgOr(args, false, keys...)
+}
+
+func boolArgOr(args map[string]any, def bool, keys ...string) bool {
 	for _, k := range keys {
 		if v, ok := args[k].(bool); ok {
 			return v
 		}
 	}
-	return false
+	return def
 }
 
 var pathVarRe = regexp.MustCompile(`\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))`)
