@@ -624,6 +624,9 @@ pub(crate) struct App {
     loading_origin: Option<Instant>,
     loading_last_frame: Option<Instant>,
     last_conv_refresh_at: Option<Instant>,
+    pending_conv_refresh: bool,
+    pending_conv_refresh_timer_seq: Option<u64>,
+    auto_refresh_timer_seq: u64,
     preserve_scroll_on_turns_load: bool,
     remote_in_progress_convs: HashSet<String>,
     pub(crate) in_progress_pulse_phase: u8,
@@ -908,6 +911,7 @@ pub(crate) enum Message {
     SendPrompt,
     RegenerateLast,
     RefreshActiveConversation,
+    DeferredConversationRefreshDue(u64, String),
     PulseTick,
     StreamReceived(u64, StreamEvent),
     /// 쓰로틀로 미뤄 둔 스트리밍 마크다운을 그릴 때가 됐다(스트림이 멈춘 경우의 뒤처리).
@@ -1109,6 +1113,9 @@ impl App {
             loading_origin: None,
             loading_last_frame: None,
             last_conv_refresh_at: None,
+            pending_conv_refresh: false,
+            pending_conv_refresh_timer_seq: None,
+            auto_refresh_timer_seq: 0,
             preserve_scroll_on_turns_load: false,
             remote_in_progress_convs: HashSet::new(),
             in_progress_pulse_phase: 0,
@@ -1320,6 +1327,8 @@ impl App {
         self.branching_msg_idx = None;
         self.loading_history = false;
         self.refreshing_conversation = false;
+        self.pending_conv_refresh = false;
+        self.pending_conv_refresh_timer_seq = None;
         self.preserve_scroll_on_turns_load = false;
         self.error_banner = None;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
@@ -1776,6 +1785,8 @@ impl App {
             };
         };
         self.refreshing_conversation = true;
+        self.pending_conv_refresh = false;
+        self.pending_conv_refresh_timer_seq = None;
         self.last_conv_refresh_at = Some(Instant::now());
         self.preserve_scroll_on_turns_load = true;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
@@ -1801,6 +1812,54 @@ impl App {
         } else {
             turns_task
         }
+    }
+
+    fn handle_auto_refresh_hint(&mut self, session_id: &str) -> Task<Message> {
+        match decide_auto_refresh_conversation(
+            self.active_conv_id.as_deref(),
+            session_id,
+            self.active_section == ActiveSection::Chat,
+            self.is_streaming,
+            self.refreshing_conversation || self.loading_history,
+            self.last_conv_refresh_at,
+            Instant::now(),
+            AUTO_REFRESH_COOLDOWN,
+        ) {
+            AutoRefreshDecision::Ignore => Task::none(),
+            AutoRefreshDecision::RefreshNow => self.refresh_active_conversation(false),
+            AutoRefreshDecision::DeferUntilIdle => {
+                self.pending_conv_refresh = true;
+                Task::none()
+            }
+            AutoRefreshDecision::DeferFor(delay) => {
+                self.pending_conv_refresh = true;
+                if self.pending_conv_refresh_timer_seq.is_some() {
+                    return Task::none();
+                }
+                self.auto_refresh_timer_seq = self.auto_refresh_timer_seq.wrapping_add(1);
+                let timer_seq = self.auto_refresh_timer_seq;
+                self.pending_conv_refresh_timer_seq = Some(timer_seq);
+                let conv_id = self.active_conv_id.clone().unwrap_or_default();
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(delay).await;
+                    },
+                    move |_| Message::DeferredConversationRefreshDue(timer_seq, conv_id),
+                )
+            }
+        }
+    }
+
+    fn flush_pending_auto_refresh(&mut self) -> Task<Message> {
+        if !self.pending_conv_refresh {
+            return Task::none();
+        }
+        let Some(conv_id) = self.active_conv_id.clone() else {
+            self.pending_conv_refresh = false;
+            self.pending_conv_refresh_timer_seq = None;
+            return Task::none();
+        };
+        self.handle_auto_refresh_hint(&conv_id)
     }
 
     fn refresh_all_data(&mut self, include_recovery_init: bool) -> Task<Message> {
@@ -2225,22 +2284,8 @@ impl App {
                     if tool_ev.phase == "status_changed" {
                         if tool_ev.tool_name == "conversations_updated" {
                             let reload_list = self.reload_conversations();
-                            if should_auto_refresh_conversation(
-                                self.active_conv_id.as_deref(),
-                                &tool_ev.session_id,
-                                self.active_section == ActiveSection::Chat,
-                                self.is_streaming,
-                                self.refreshing_conversation || self.loading_history,
-                                self.last_conv_refresh_at,
-                                Instant::now(),
-                                AUTO_REFRESH_COOLDOWN,
-                            ) {
-                                return Task::batch([
-                                    reload_list,
-                                    self.refresh_active_conversation(false),
-                                ]);
-                            }
-                            return reload_list;
+                            let refresh = self.handle_auto_refresh_hint(&tool_ev.session_id);
+                            return Task::batch([reload_list, refresh]);
                         }
                         if let Some(task_name) = tool_ev.tool_name.strip_prefix("scheduled_task:") {
                             self.show_toast(format!(
@@ -2301,22 +2346,13 @@ impl App {
                         let excess = self.remote_status.recent_events.len() - MAX_RECENT_TOOL_EVENTS;
                         self.remote_status.recent_events.drain(..excess);
                     }
-                    if is_turn_completed
-                        && should_auto_refresh_conversation(
-                            self.active_conv_id.as_deref(),
-                            &turn_session_id,
-                            self.active_section == ActiveSection::Chat,
-                            self.is_streaming,
-                            self.refreshing_conversation || self.loading_history,
-                            self.last_conv_refresh_at,
-                            Instant::now(),
-                            AUTO_REFRESH_COOLDOWN,
-                        )
-                    {
-                        return Task::batch([
-                            self.reload_conversations(),
-                            self.refresh_active_conversation(false),
-                        ]);
+                    if is_turn_completed {
+                        let refresh = self.handle_auto_refresh_hint(&turn_session_id);
+                        let trimmed = turn_session_id.trim();
+                        if !trimmed.is_empty() && self.active_conv_id.as_deref() == Some(trimmed) {
+                            return Task::batch([self.reload_conversations(), refresh]);
+                        }
+                        return refresh;
                     }
                     Task::none()
                 }
@@ -3337,6 +3373,7 @@ impl App {
                         "{}: {e}",
                         t(self.locale, "에이전트 대화 불러오기 실패")
                     ));
+                    return self.flush_pending_auto_refresh();
                 }
                 Task::none()
             }
@@ -3433,6 +3470,20 @@ impl App {
                 }
             }
             Message::RefreshActiveConversation => self.refresh_active_conversation(true),
+            Message::DeferredConversationRefreshDue(timer_seq, conv_id) => {
+                if self.pending_conv_refresh_timer_seq != Some(timer_seq) {
+                    return Task::none();
+                }
+                self.pending_conv_refresh_timer_seq = None;
+                if !self.pending_conv_refresh {
+                    return Task::none();
+                }
+                if self.active_conv_id.as_deref() != Some(conv_id.as_str()) {
+                    self.pending_conv_refresh = false;
+                    return Task::none();
+                }
+                self.handle_auto_refresh_hint(&conv_id)
+            }
             Message::PulseTick => {
                 self.in_progress_pulse_phase = (self.in_progress_pulse_phase + 1) % 4;
                 Task::none()
@@ -3554,7 +3605,8 @@ impl App {
                         operation::RelativeOffset { x: 0.0, y: ratio },
                     );
                 }
-                Task::batch([scroll_task, self.preload_active_chat_images()])
+                let deferred_refresh = self.flush_pending_auto_refresh();
+                Task::batch([scroll_task, self.preload_active_chat_images(), deferred_refresh])
             }
             Message::TurnsLoaded(seq, conv_id, Err(e)) => {
                 if seq == self.conv_load_seq
@@ -3573,6 +3625,7 @@ impl App {
                             "加载对话历史失败",
                         )
                     ));
+                    return self.flush_pending_auto_refresh();
                 }
                 Task::none()
             }
@@ -5052,6 +5105,8 @@ impl App {
                     StreamEvent::Done(ch) => {
                         self.apply_chunk(&ch, true);
                         self.is_streaming = false;
+                        self.pending_conv_refresh = false;
+                        self.pending_conv_refresh_timer_seq = None;
                         self.chat_scrolled_up = false;
                         self.stream_abort_handle = None;
                         self.cleanup_stream_temp_files();
@@ -5059,8 +5114,6 @@ impl App {
                         if !self.temporary_chat {
                             let mut tasks =
                                 vec![self.reload_conversations(), Self::scroll_to_bottom()];
-                            // 방금 완료된 응답에 생성 이미지 플레이스홀더나 미보강 Canvas 칩이 있으면
-                            // 최신 턴을 재조회해 실제 생성 이미지 URL·아티팩트를 즉시 렌더링한다.
                             let (needs_turn_refresh, has_generated_or_artifact) = self
                                 .messages
                                 .last()
@@ -5072,8 +5125,13 @@ impl App {
                                     let has_canvas_ref = m
                                         .raw_text
                                         .contains("googleusercontent.com/immersive_entry_chip/");
+                                    let is_empty_response = m.raw_text.trim().is_empty()
+                                        && m.thoughts.trim().is_empty()
+                                        && m.generated_images.is_empty()
+                                        && m.artifacts.is_empty();
                                     let needs_refresh = (has_img_ref && m.generated_images.is_empty())
-                                        || (has_canvas_ref && m.artifacts.is_empty());
+                                        || (has_canvas_ref && m.artifacts.is_empty())
+                                        || is_empty_response;
                                     let has_media = has_img_ref
                                         || has_canvas_ref
                                         || !m.generated_images.is_empty()
@@ -5124,7 +5182,7 @@ impl App {
                                 "流式传输错误",
                             )
                         ));
-                        Task::none()
+                        self.flush_pending_auto_refresh()
                     }
                 }
             }
@@ -6366,6 +6424,45 @@ fn is_refresh_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> b
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoRefreshDecision {
+    Ignore,
+    RefreshNow,
+    DeferUntilIdle,
+    DeferFor(Duration),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_auto_refresh_conversation(
+    active_conv_id: Option<&str>,
+    event_session_id: &str,
+    in_chat_section: bool,
+    is_streaming: bool,
+    refreshing_in_flight: bool,
+    last_refresh: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> AutoRefreshDecision {
+    if !in_chat_section {
+        return AutoRefreshDecision::Ignore;
+    }
+    let session_id = event_session_id.trim();
+    if session_id.is_empty() || active_conv_id != Some(session_id) {
+        return AutoRefreshDecision::Ignore;
+    }
+    if is_streaming || refreshing_in_flight {
+        return AutoRefreshDecision::DeferUntilIdle;
+    }
+    if let Some(prev) = last_refresh {
+        let elapsed = now.saturating_duration_since(prev);
+        if elapsed < cooldown {
+            return AutoRefreshDecision::DeferFor(cooldown.saturating_sub(elapsed));
+        }
+    }
+    AutoRefreshDecision::RefreshNow
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn should_auto_refresh_conversation(
     active_conv_id: Option<&str>,
@@ -6377,19 +6474,19 @@ fn should_auto_refresh_conversation(
     now: Instant,
     cooldown: Duration,
 ) -> bool {
-    if !in_chat_section || is_streaming || refreshing_in_flight {
-        return false;
-    }
-    let session_id = event_session_id.trim();
-    if session_id.is_empty() || active_conv_id != Some(session_id) {
-        return false;
-    }
-    if let Some(prev) = last_refresh
-        && now.saturating_duration_since(prev) < cooldown
-    {
-        return false;
-    }
-    true
+    matches!(
+        decide_auto_refresh_conversation(
+            active_conv_id,
+            event_session_id,
+            in_chat_section,
+            is_streaming,
+            refreshing_in_flight,
+            last_refresh,
+            now,
+            cooldown,
+        ),
+        AutoRefreshDecision::RefreshNow
+    )
 }
 
 fn usage_bucket_sort_key(b: &ipc::UsageBucket) -> i32 {
@@ -7640,6 +7737,218 @@ mod url_safety_tests {
             crate::i18n::t(Locale::En, "대화 새로고침 (Ctrl+R)"),
             "Refresh conversation (Ctrl+R)"
         );
+    }
+
+    #[test]
+    fn trailing_auto_refresh_coalesces_inflight_and_cooldown_bursts() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let cooldown = Duration::from_millis(800);
+        assert_eq!(
+            super::decide_auto_refresh_conversation(
+                Some("c_1"),
+                "c_1",
+                true,
+                false,
+                true,
+                None,
+                now,
+                cooldown,
+            ),
+            super::AutoRefreshDecision::DeferUntilIdle
+        );
+        assert_eq!(
+            super::decide_auto_refresh_conversation(
+                Some("c_1"),
+                "c_1",
+                true,
+                true,
+                false,
+                None,
+                now,
+                cooldown,
+            ),
+            super::AutoRefreshDecision::DeferUntilIdle
+        );
+        assert_eq!(
+            super::decide_auto_refresh_conversation(
+                Some("c_1"),
+                "c_1",
+                true,
+                false,
+                false,
+                Some(now - Duration::from_millis(200)),
+                now,
+                cooldown,
+            ),
+            super::AutoRefreshDecision::DeferFor(Duration::from_millis(600))
+        );
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_burst".into());
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_burst".into(),
+                tool_name: "remote_session".into(),
+                phase: "turn_completed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.refreshing_conversation);
+        let first_seq = app.conv_load_seq;
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_burst".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.pending_conv_refresh);
+        assert_eq!(app.conv_load_seq, first_seq);
+
+        let user_only_turns = crate::ipc::ListTurnsResponse {
+            turns: vec![crate::ipc::ConversationTurn {
+                request_id: "r_1".into(),
+                user_text: "Build me a personal finance tracker app.".into(),
+                ..Default::default()
+            }],
+        };
+        let _ = app.update(Message::TurnsLoaded(
+            first_seq,
+            "c_burst".into(),
+            Ok(user_only_turns),
+        ));
+        assert!(!app.refreshing_conversation);
+        assert!(app.pending_conv_refresh);
+        let timer_seq = app
+            .pending_conv_refresh_timer_seq
+            .expect("cooldown trailing refresh timer must be scheduled");
+
+        for _ in 0..4 {
+            let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+                ToolExecEvent {
+                    session_id: "c_burst".into(),
+                    tool_name: "conversations_updated".into(),
+                    phase: "status_changed".into(),
+                    ..ToolExecEvent::default()
+                },
+            )));
+        }
+        assert_eq!(app.pending_conv_refresh_timer_seq, Some(timer_seq));
+
+        app.last_conv_refresh_at = Some(Instant::now() - Duration::from_secs(2));
+        let _ = app.update(Message::DeferredConversationRefreshDue(
+            timer_seq,
+            "c_burst".into(),
+        ));
+        assert!(app.refreshing_conversation);
+        assert!(!app.pending_conv_refresh);
+        assert_eq!(app.pending_conv_refresh_timer_seq, None);
+        assert_eq!(app.conv_load_seq, first_seq + 1);
+    }
+
+    #[test]
+    fn switching_conversation_cancels_stale_deferred_refresh() {
+        use std::time::Instant;
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_old".into());
+        app.last_conv_refresh_at = Some(Instant::now());
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_old".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        let stale_timer = app
+            .pending_conv_refresh_timer_seq
+            .expect("timer must be scheduled");
+
+        let _ = app.update(Message::SelectConversation(
+            "c_new".into(),
+            "New chat".into(),
+        ));
+        assert!(!app.pending_conv_refresh);
+        assert_eq!(app.pending_conv_refresh_timer_seq, None);
+        app.loading_history = false;
+        let seq_before = app.conv_load_seq;
+
+        let _ = app.update(Message::DeferredConversationRefreshDue(
+            stale_timer,
+            "c_old".into(),
+        ));
+        assert!(!app.refreshing_conversation);
+        assert_eq!(app.conv_load_seq, seq_before);
+    }
+
+    #[test]
+    fn stream_error_flushes_pending_refresh_and_done_clears_or_refreshes_empty() {
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_stream".into());
+        app.is_streaming = true;
+        app.stream_seq = 1;
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_stream".into(),
+                tool_name: "remote_session".into(),
+                phase: "turn_completed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(!app.refreshing_conversation);
+        assert!(app.pending_conv_refresh);
+
+        let _ = app.update(Message::StreamReceived(
+            1,
+            StreamEvent::Error("context canceled".into()),
+        ));
+        assert!(!app.is_streaming);
+        assert!(app.refreshing_conversation);
+        assert!(!app.pending_conv_refresh);
+
+        app.refreshing_conversation = false;
+        app.is_streaming = true;
+        app.stream_seq = 2;
+        app.messages.push(ChatMessage::model(
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_stream".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.pending_conv_refresh);
+        let seq_before_done = app.conv_load_seq;
+        let _ = app.update(Message::StreamReceived(
+            2,
+            StreamEvent::Done(Box::new(dummy_chunk("", "final answer"))),
+        ));
+        assert!(!app.pending_conv_refresh);
+        assert_eq!(app.conv_load_seq, seq_before_done);
+
+        app.is_streaming = true;
+        app.stream_seq = 3;
+        app.messages.push(ChatMessage::model(
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
+        let _ = app.update(Message::StreamReceived(
+            3,
+            StreamEvent::Done(Box::new(dummy_chunk("", ""))),
+        ));
+        assert_eq!(app.conv_load_seq, seq_before_done + 1);
     }
 
     #[test]

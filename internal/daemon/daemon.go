@@ -566,7 +566,7 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 				} else {
 					tools.NotifyDesktop("Gemini 원격 작업 완료", "원격 도구 실행이 완료되었습니다.")
 				}
-				d.notifyStatusChanged("conversations_updated")
+				d.notifyConversationUpdated(routingKey)
 			}
 			return
 		}
