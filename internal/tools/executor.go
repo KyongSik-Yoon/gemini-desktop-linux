@@ -132,6 +132,7 @@ type Executor struct {
 	delegatedMu       sync.Mutex
 	delegatedSessions map[string]struct{}
 	delegatedOrder    []string
+	delegatedChecker  func(string) bool
 
 	procMu        sync.Mutex
 	procs         map[string]*bgProcess

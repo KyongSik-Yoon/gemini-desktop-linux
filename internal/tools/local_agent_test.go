@@ -259,3 +259,65 @@ func TestLocalAgentConcurrentZeroValueExecutorRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLocalAgentStillRunningAndCollectOnly(t *testing.T) {
+	ex := newLocalAgentTestExecutor(t)
+	var got LocalAgentRequest
+	ex.SetLocalAgentRunner(func(ctx context.Context, req LocalAgentRequest) (LocalAgentResult, error) {
+		got = req
+		if req.Prompt == "" && req.ConversationID == "c_slow" {
+			return LocalAgentResult{
+				ConversationID: "c_slow",
+				Text:           "final collected output",
+			}, nil
+		}
+		return LocalAgentResult{
+			ConversationID: "c_slow",
+			StatusText:     "running command",
+			TimedOut:       true,
+			StillRunning:   true,
+		}, nil
+	})
+
+	first := ex.ExecuteCall(context.Background(), CallRequest{
+		Name:      "client:execute_mcp",
+		SessionID: "c_parent",
+		Args: map[string]any{
+			"ServerName": localAgentServerID,
+			"ToolName":   localAgentDelegateTool,
+			"Arguments":  map[string]any{"prompt": "run slow job"},
+		},
+	}, true)
+	if first.Response["still_running"] != true || first.Response["timed_out"] != true {
+		t.Fatalf("expected still_running=true and timed_out=true, got %+v", first.Response)
+	}
+
+	collect := ex.ExecuteCall(context.Background(), CallRequest{
+		Name:      "client:execute_mcp",
+		SessionID: "c_parent",
+		Args: map[string]any{
+			"ServerName": localAgentServerID,
+			"ToolName":   localAgentDelegateTool,
+			"Arguments":  map[string]any{"conversation_id": "c_slow"},
+		},
+	}, true)
+	if got.ConversationID != "c_slow" || got.Prompt != "" {
+		t.Fatalf("expected collect-only request, got %+v", got)
+	}
+	if collect.Response["response"] != "final collected output" {
+		t.Fatalf("unexpected collect response: %+v", collect.Response)
+	}
+}
+
+func TestLocalAgentPersistedDelegatedSessionChecker(t *testing.T) {
+	ex := newLocalAgentTestExecutor(t)
+	ex.SetDelegatedSessionChecker(func(id string) bool {
+		return id == "c_persisted_worker"
+	})
+	if !ex.IsDelegatedSession("c_persisted_worker") {
+		t.Fatal("expected persisted worker to be recognized as delegated session")
+	}
+	if ex.IsDelegatedSession("c_ordinary_chat") {
+		t.Fatal("expected ordinary chat not to be recognized as delegated session")
+	}
+}

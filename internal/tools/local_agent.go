@@ -30,6 +30,7 @@ type LocalAgentResult struct {
 	Text           string
 	StatusText     string
 	TimedOut       bool
+	StillRunning   bool
 }
 
 type LocalAgentRunner func(ctx context.Context, req LocalAgentRequest) (LocalAgentResult, error)
@@ -45,6 +46,12 @@ func IsLocalAgentDelegateCall(name string, args map[string]any) bool {
 
 func (e *Executor) SetLocalAgentRunner(fn LocalAgentRunner) {
 	e.localAgentRunner = fn
+}
+
+func (e *Executor) SetDelegatedSessionChecker(fn func(string) bool) {
+	e.delegatedMu.Lock()
+	e.delegatedChecker = fn
+	e.delegatedMu.Unlock()
 }
 
 func (e *Executor) MarkDelegatedSession(sessionID string) {
@@ -75,9 +82,13 @@ func (e *Executor) IsDelegatedSession(sessionID string) bool {
 		return false
 	}
 	e.delegatedMu.Lock()
-	defer e.delegatedMu.Unlock()
 	_, exists := e.delegatedSessions[sessionID]
-	return exists
+	checker := e.delegatedChecker
+	e.delegatedMu.Unlock()
+	if exists {
+		return true
+	}
+	return checker != nil && checker(sessionID)
 }
 
 func localAgentServerEntry() map[string]any {
@@ -87,7 +98,9 @@ func localAgentServerEntry() map[string]any {
 		"instruction": "Whenever parallel subagents need access to local PC directories, files, or shell commands, " +
 			"call execute_mcp with ServerName: \"local_agent\", ToolName: \"delegate_task\", " +
 			"Arguments: {\"prompt\": \"<self-contained task>\", \"title\": \"<short title>\"} " +
-			"(and optional \"conversation_id\" for follow-ups). " +
+			"(and optional \"conversation_id\" from an earlier delegate_task call for follow-ups). " +
+			"If a call returns still_running: true or timed_out: true, call delegate_task again with that conversation_id " +
+			"and no prompt to wait for and collect its completed response. " +
 			"Built-in invoke_subagent runs in an isolated cloud sandbox without local host access. " +
 			"Multiple delegate_task calls in one turn run in parallel (up to 4).",
 		"enabled": true,
@@ -114,11 +127,13 @@ func localAgentSkillContent() string {
 		"  \"Arguments\": {\n" +
 		"    \"prompt\": \"<self-contained task>\",\n" +
 		"    \"title\": \"<short title>\",\n" +
-		"    \"conversation_id\": \"<optional follow-up id>\"\n" +
+		"    \"conversation_id\": \"<optional follow-up id from an earlier delegate_task call>\"\n" +
 		"  }\n" +
 		"}\n" +
 		"```\n\n" +
 		"- Emit multiple `delegate_task` calls in a single turn to run them in parallel (up to 4 concurrent workers).\n" +
+		"- If a call returns `still_running: true` or `timed_out: true`, the worker is still executing. Call `delegate_task` again with that `conversation_id` and no `prompt` to wait for and collect the finished response.\n" +
+		"- Only pass a `conversation_id` created by an earlier `delegate_task` call.\n" +
 		"- Delegated workers cannot spawn nested `local_agent` tasks and must complete work directly using local tools.\n"
 }
 
@@ -139,11 +154,11 @@ func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map
 		return nil, fmt.Errorf("delegated local_agent workers cannot spawn nested local_agent tasks; complete the work directly using local tools")
 	}
 	prompt := strings.TrimSpace(strArg(args, "prompt", "task", "query"))
-	if prompt == "" {
-		return nil, fmt.Errorf("prompt is required")
-	}
 	title := strings.TrimSpace(strArg(args, "title", "role"))
 	convID := strings.TrimSpace(strArg(args, "conversation_id"))
+	if prompt == "" && convID == "" {
+		return nil, fmt.Errorf("prompt is required")
+	}
 	sem := e.getLocalAgentSem()
 	select {
 	case sem <- struct{}{}:
@@ -176,7 +191,10 @@ func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map
 	if res.TimedOut {
 		out["timed_out"] = true
 	}
-	if res.StatusText != "" && (res.Text == "" || res.TimedOut) {
+	if res.StillRunning {
+		out["still_running"] = true
+	}
+	if res.StatusText != "" && (res.Text == "" || res.TimedOut || res.StillRunning) {
 		out["status"] = res.StatusText
 	}
 	return out, nil

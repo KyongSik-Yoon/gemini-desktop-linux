@@ -210,6 +210,13 @@ func (s *Server) RecordSubagent(parentConvID, childConvID, title string) {
 	}})
 }
 
+func (s *Server) IsSubagentConversation(convID string) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	return s.store.IsSubagentConversation(convID)
+}
+
 func sanitizeImageContentType(ct string) string {
 	mediaType := strings.TrimSpace(ct)
 	if idx := strings.Index(mediaType, ";"); idx >= 0 {
