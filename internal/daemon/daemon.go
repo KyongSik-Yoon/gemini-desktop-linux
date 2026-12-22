@@ -66,6 +66,7 @@ type Daemon struct {
 	subagentChecker    func(convID string) bool
 
 	localAgentMu   sync.Mutex
+	localAgentSem  chan struct{}
 	localAgents    map[*localAgentRun]struct{} // 지금 도는 도우미
 	stoppedParents map[string]time.Time        // 부모 대화 → 마지막으로 멈춘 때
 	agentCards     localAgentCards             // Serve가 시작할 때 한 번 정한다

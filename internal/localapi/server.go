@@ -1134,9 +1134,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	if children := s.cards.removeParent(convID); len(children) > 0 {
-		go s.deleteLocalSubagents(r.Context(), convID, children)
-	}
+	go s.deleteLocalSubagents(r.Context(), convID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -126,7 +126,6 @@ type Executor struct {
 	computerUse       *computeruse.Guard
 	chrome            *chrome.Controller
 	localAgentRunner  LocalAgentRunner
-	localAgentSem     chan struct{}
 	localAgentTimeout time.Duration
 
 	delegatedMu       sync.Mutex
@@ -188,13 +187,12 @@ func (e *Executor) runningProcsLocked() int {
 
 func NewExecutor(cfg *config.Config, authMgr *auth.Manager, uploader *scotty.Uploader, mcpReg *mcp.Registry) *Executor {
 	return &Executor{
-		cfg:           cfg,
-		authMgr:       authMgr,
-		uploader:      uploader,
-		mcpReg:        mcpReg,
-		httpClient:    &http.Client{Timeout: 60 * time.Second},
-		procs:         make(map[string]*bgProcess),
-		localAgentSem: make(chan struct{}, maxConcurrentLocalAgents),
+		cfg:        cfg,
+		authMgr:    authMgr,
+		uploader:   uploader,
+		mcpReg:     mcpReg,
+		httpClient: &http.Client{Timeout: 60 * time.Second},
+		procs:      make(map[string]*bgProcess),
 
 		computerUse: computeruse.NewGuard(cfg, NotifyDesktop),
 	}

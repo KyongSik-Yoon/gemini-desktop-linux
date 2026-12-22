@@ -217,3 +217,66 @@ func TestLocalAgentNewTaskAtTheMomentTheOldOneEnds(t *testing.T) {
 		t.Fatalf("지난 일의 카드를 끝낸 뒤에 새 일의 카드를 열어야 함: %v", lines)
 	}
 }
+
+func TestLocalAgentCardStoppedWhenStreamExitsDuringAbort(t *testing.T) {
+	broken := fmt.Errorf("gRPC 오류 (status=1, msg=canceled)")
+	for _, tc := range []struct {
+		name   string
+		final  *proto.ChatStreamChunk
+		stream error
+	}{
+		{"cancel error", nil, broken},
+		{"partial text", &proto.ChatStreamChunk{ConversationID: "c_race", RequestID: "r_race", Text: "partial answer"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, cards := newCardTestDaemon(t)
+			abortStarted := make(chan struct{})
+			streamExited := make(chan struct{})
+			d.streamQueryFn = func(_ context.Context, _ proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+				_ = onChunk(proto.ChatStreamChunk{ConversationID: "c_race", RequestID: "r_race", StatusText: "working"})
+				<-abortStarted
+				defer close(streamExited)
+				return tc.final, tc.stream
+			}
+			d.abortTurnFn = func(context.Context, string, string) error {
+				close(abortStarted)
+				<-streamExited
+				return nil
+			}
+			type answer struct {
+				res tools.LocalAgentResult
+				err error
+			}
+			waiting := make(chan answer, 1)
+			go func() {
+				res, err := delegate(d, 5*time.Second, tools.LocalAgentRequest{Prompt: "race"})
+				waiting <- answer{res, err}
+			}()
+			waitUntil(t, "번호 기록", func() bool {
+				d.localAgentMu.Lock()
+				defer d.localAgentMu.Unlock()
+				for run := range d.localAgents {
+					if run.child == "c_race" && run.requestID == "r_race" {
+						return true
+					}
+				}
+				return false
+			})
+			if err := d.StopLocalAgents(t.Context(), "c_parent"); err != nil {
+				t.Fatalf("StopLocalAgents 실패: %v", err)
+			}
+			select {
+			case a := <-waiting:
+				if !errors.Is(a.err, errLocalAgentStopped) {
+					t.Fatalf("기다리던 호출 오류=%v, want %v", a.err, errLocalAgentStopped)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("기다리던 호출이 끝나지 않음")
+			}
+			lines := cards.lines()
+			if len(lines) == 0 || lines[len(lines)-1] != `c_race done=true outcome="stopped" status="" summary="" tools=0` {
+				t.Fatalf("카드가 멈춤으로 끝나야 함: %v", lines)
+			}
+		})
+	}
+}

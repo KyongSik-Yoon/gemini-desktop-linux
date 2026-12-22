@@ -340,3 +340,225 @@ func TestDeletingAChatDeletesOnlyItsLocalHelpers(t *testing.T) {
 		t.Fatalf("지운 대화의 카드만 없어져야 함: %v", left)
 	}
 }
+
+func TestDeletingAChatWithNoCardsStopsWorkersAndDeletesLateChildren(t *testing.T) {
+	var mu sync.Mutex
+	var deleted, stopped []string
+	cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == robin.PathListConversationTurns {
+			return grpcOK(io.NopCloser(strings.NewReader(string(buildListTurnsResponseGRPCFrame("c_late", "r_1", "rc", "질문", "답"))))), nil
+		}
+		body, _ := io.ReadAll(req.Body)
+		if req.URL.Path == robin.PathDeleteConversation {
+			mu.Lock()
+			for _, id := range []string{"c_p", "c_late"} {
+				if strings.Contains(string(body), id) {
+					deleted = append(deleted, id)
+				}
+			}
+			mu.Unlock()
+		}
+		return grpcOK(io.NopCloser(strings.NewReader(string(robin.FrameGRPC(nil))))), nil
+	}), nil)
+	srv := NewServer(&config.Config{DeviceID: "TEST-DEV-LATE"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+	srv.cards.lookupDelay = time.Millisecond
+	srv.SetRemoteController(&fakeRemoteController{stopAgentsFn: func(parent string) error {
+		mu.Lock()
+		stopped = append(stopped, parent)
+		mu.Unlock()
+		srv.OpenSubagentCard(parent, "c_late", "늦게 시작", false)
+		return nil
+	}})
+
+	req := httptest.NewRequest(http.MethodDelete, "/v1/conversations/c_p", nil)
+	req.SetPathValue("id", "c_p")
+	rec := httptest.NewRecorder()
+	srv.handleDeleteConversation(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("삭제 실패: %d %s", rec.Code, rec.Body.String())
+	}
+	waitFor(t, "늦게 시작한 도우미 정리", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(stopped, "c_p") && slices.Contains(deleted, "c_late")
+	})
+	mu.Lock()
+	if !slices.Equal(deleted, []string{"c_p", "c_late"}) {
+		mu.Unlock()
+		t.Fatalf("카드가 없어도 멈추고 늦게 생긴 도우미를 지워야 함: %v", deleted)
+	}
+	if !slices.Equal(stopped, []string{"c_p"}) {
+		mu.Unlock()
+		t.Fatalf("카드가 없어도 부모 도우미를 멈춰야 함: %v", stopped)
+	}
+	mu.Unlock()
+	srv.cards.mu.Lock()
+	left := len(srv.cards.list)
+	srv.cards.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("정리된 카드가 남음: %d", left)
+	}
+}
+
+func TestDeletingAParentWithOnlySharedCardsStopsWorkersAndKeepsSharedChild(t *testing.T) {
+	var mu sync.Mutex
+	var deleted, stopped []string
+	cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == robin.PathListConversationTurns {
+			return grpcOK(io.NopCloser(strings.NewReader(string(buildListTurnsResponseGRPCFrame("c_shared", "r_1", "rc", "질문", "답"))))), nil
+		}
+		body, _ := io.ReadAll(req.Body)
+		if req.URL.Path == robin.PathDeleteConversation {
+			mu.Lock()
+			for _, id := range []string{"c_p", "c_other", "c_shared"} {
+				if strings.Contains(string(body), id) {
+					deleted = append(deleted, id)
+				}
+			}
+			mu.Unlock()
+		}
+		return grpcOK(io.NopCloser(strings.NewReader(string(robin.FrameGRPC(nil))))), nil
+	}), nil)
+	srv := NewServer(&config.Config{DeviceID: "TEST-DEV-SHARED"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+	srv.cards.lookupDelay = time.Millisecond
+	srv.SetRemoteController(&fakeRemoteController{stopAgentsFn: func(parent string) error {
+		mu.Lock()
+		stopped = append(stopped, parent)
+		mu.Unlock()
+		return nil
+	}})
+	srv.OpenSubagentCard("c_p", "c_shared", "같이 씀", false)
+	srv.OpenSubagentCard("c_other", "c_shared", "같이 씀", false)
+
+	req := httptest.NewRequest(http.MethodDelete, "/v1/conversations/c_p", nil)
+	req.SetPathValue("id", "c_p")
+	rec := httptest.NewRecorder()
+	srv.handleDeleteConversation(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("삭제 실패: %d %s", rec.Code, rec.Body.String())
+	}
+	waitFor(t, "부모 카드 정리와 멈춤", func() bool {
+		mu.Lock()
+		stoppedOK := slices.Contains(stopped, "c_p")
+		mu.Unlock()
+		if !stoppedOK {
+			return false
+		}
+		srv.cards.mu.Lock()
+		defer srv.cards.mu.Unlock()
+		return len(srv.cards.list) == 1 && srv.cards.list[0].Parent == "c_other"
+	})
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(deleted, []string{"c_p"}) {
+		t.Fatalf("공유 도우미 대화는 지우면 안 됨: %v", deleted)
+	}
+	if !slices.Equal(stopped, []string{"c_p"}) {
+		t.Fatalf("카드가 모두 공유여도 부모 도우미를 멈춰야 함: %v", stopped)
+	}
+}
+
+func TestSubagentCardsDoNotBindRestartedChildToCompletedTurn(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	c := newTestCards(t, func(context.Context, string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls <= 3 {
+			return "r_1"
+		}
+		return "r_2"
+	})
+	c.open("c_phone", "c_h", "메일 찾기", false)
+	waitFor(t, "첫 턴 카드", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
+	c.update(proto.SubagentActivity{ConversationID: "c_h", State: proto.SubagentEnded, Completed: true, Summary: "2통"})
+	c.open("c_phone", "c_h", "메일 찾기", true)
+	waitFor(t, "다음 턴 카드", func() bool { return len(c.cardsOf("c_phone", "r_2")) == 1 })
+	if got := c.cardsOf("c_phone", "r_1"); len(got) != 1 || !got[0].Completed || got[0].Summary != "2통" {
+		t.Fatalf("지난 턴 카드가 그대로여야 함: %+v", got)
+	}
+	if got := c.cardsOf("c_phone", "r_2"); len(got) != 1 || got[0].ConversationID != "c_h" || got[0].Completed {
+		t.Fatalf("새 카드가 다음 턴에 붙어야 함: %+v", got)
+	}
+	mu.Lock()
+	inCalls := calls
+	mu.Unlock()
+	if inCalls != 4 {
+		t.Fatalf("완료된 턴을 건너뛰고 세 번 만에 찾아야 함: %d", inCalls)
+	}
+}
+
+func TestSubagentCardsKeepCompletedCardWhenChildNeverFindsNewTurn(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	c := newTestCards(t, func(context.Context, string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return "r_1"
+	})
+	c.open("c_phone", "c_h", "메일 찾기", false)
+	waitFor(t, "첫 턴 카드", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
+	c.mu.Lock()
+	first := c.list[0]
+	c.mu.Unlock()
+	c.update(proto.SubagentActivity{ConversationID: "c_h", State: proto.SubagentEnded, Completed: true, Summary: "2통"})
+	c.open("c_phone", "c_h", "메일 찾기", true)
+	waitFor(t, "턴 찾기 끝", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls == 1+cardTurnLookups
+	})
+	c.mu.Lock()
+	stillThere := slices.Contains(c.list, first)
+	total := len(c.list)
+	unbound := 0
+	for _, card := range c.list {
+		if card.Parent == "c_phone" && card.Turn == "" && card.Activity.ConversationID == "c_h" {
+			unbound++
+		}
+	}
+	c.mu.Unlock()
+	if !stillThere || !first.Activity.Completed || first.Activity.Summary != "2통" {
+		t.Fatalf("완료된 카드를 덮어쓰거나 지우면 안 됨: %+v", first.Activity)
+	}
+	if total != 2 || unbound != 1 {
+		t.Fatalf("새 카드는 턴 없이 남아야 함: total=%d unbound=%d", total, unbound)
+	}
+	if got := c.cardsOf("c_phone", "r_1"); len(got) != 1 || !got[0].Completed || got[0].Summary != "2통" {
+		t.Fatalf("지난 턴 카드가 그대로여야 함: %+v", got)
+	}
+}
+
+func TestSubagentCardsBindDifferentChildAfterCompletedTurn(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	c := newTestCards(t, func(context.Context, string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 || calls == 2 {
+			return "r_1"
+		}
+		return "r_2"
+	})
+	c.open("c_phone", "c_a", "일", false)
+	waitFor(t, "첫 도우미", func() bool { return len(c.cardsOf("c_phone", "r_1")) == 1 })
+	c.update(proto.SubagentActivity{ConversationID: "c_a", State: proto.SubagentEnded, Completed: true, Summary: "끝"})
+	c.open("c_phone", "c_b", "새 일", false)
+	waitFor(t, "새 도우미", func() bool { return len(c.cardsOf("c_phone", "r_2")) == 1 })
+	if got := c.cardsOf("c_phone", "r_1"); len(got) != 1 || got[0].ConversationID != "c_a" || !got[0].Completed || got[0].Summary != "끝" {
+		t.Fatalf("지난 턴 카드가 그대로여야 함: %+v", got)
+	}
+	if got := c.cardsOf("c_phone", "r_2"); len(got) != 1 || got[0].ConversationID != "c_b" || got[0].Title != "새 일" {
+		t.Fatalf("새 도우미가 다음 턴에 붙어야 함: %+v", got)
+	}
+	mu.Lock()
+	inCalls := calls
+	mu.Unlock()
+	if inCalls != 3 {
+		t.Fatalf("완료된 턴을 건너뛰어야 함: %d", inCalls)
+	}
+}

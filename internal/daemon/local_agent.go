@@ -46,6 +46,8 @@ type localAgentRun struct {
 	err       error
 	stopping  bool // 멈추라는 말을 들었다
 	stopped   bool // 서버가 멈췄다고 답했다
+	slotHeld  bool
+	abortDone chan struct{}
 }
 
 // localAgentCards는 도우미의 진행 상황을 부모 대화의 카드로 보여 주는 곳이다.
@@ -136,6 +138,9 @@ func (d *Daemon) doAbortGeneration(ctx context.Context, conversationID, requestI
 }
 
 func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequest) (tools.LocalAgentResult, error) {
+	if req.RequestedAt.IsZero() {
+		req.RequestedAt = time.Now()
+	}
 	d.cfgMu.RLock()
 	remoteEnabled := d.cfg.IsRemoteEnabled()
 	deviceID := strings.TrimSpace(d.cfg.DeviceID)
@@ -157,29 +162,58 @@ func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequ
 		// 도우미 대화는 계정에 저장된다. 남기지 않으려고 연 임시 대화의 내용이 거기로 새면 안 된다.
 		return tools.LocalAgentResult{}, fmt.Errorf("local workers are not available in a temporary chat because their chats would be saved to the account; do this work yourself with the local tools")
 	}
-	run, err := d.startLocalAgent(req)
+	run, busy, err := d.startLocalAgent(ctx, req)
 	if err != nil {
 		return tools.LocalAgentResult{}, err
+	}
+	if busy {
+		return tools.LocalAgentResult{
+			Busy:       true,
+			StatusText: "All local workers are busy and nothing was started. Call delegate_task again with the same prompt.",
+		}, nil
 	}
 	return d.waitLocalAgent(ctx, run)
 }
 
+func (d *Daemon) getLocalAgentSemLocked() chan struct{} {
+	if d.localAgentSem == nil {
+		d.localAgentSem = make(chan struct{}, tools.MaxConcurrentLocalAgents)
+	}
+	return d.localAgentSem
+}
+
+func (d *Daemon) getLocalAgentSem() chan struct{} {
+	d.localAgentMu.Lock()
+	defer d.localAgentMu.Unlock()
+	return d.getLocalAgentSemLocked()
+}
+
 // resumeLocalAgents는 데몬이 꺼질 때 끝나지 않았던 도우미를 다시 따라간다.
 func (d *Daemon) resumeLocalAgents(unfinished []localapi.UnfinishedSubagent) {
+	sem := d.getLocalAgentSem()
 	d.localAgentMu.Lock()
 	defer d.localAgentMu.Unlock()
 	for _, u := range unfinished {
-		d.launchLocalAgentLocked(u.Parent, u.Child, "", "")
+		holdSlot := false
+		select {
+		case sem <- struct{}{}:
+			holdSlot = true
+		default:
+		}
+		d.launchLocalAgentLocked(u.Parent, u.Child, "", "", holdSlot)
 	}
 }
 
 // startLocalAgent는 일을 시작하고 바로 돌아온다. 결과만 찾으러 왔고 이미 따라가는 중이면 그 일을 함께 기다린다.
-func (d *Daemon) startLocalAgent(req tools.LocalAgentRequest) (*localAgentRun, error) {
+func (d *Daemon) startLocalAgent(ctx context.Context, req tools.LocalAgentRequest) (*localAgentRun, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	convID, prompt := strings.TrimSpace(req.ConversationID), strings.TrimSpace(req.Prompt)
 	d.localAgentMu.Lock()
-	defer d.localAgentMu.Unlock()
 	if stoppedAt, ok := d.stoppedParents[req.ParentSessionID]; ok && !req.RequestedAt.After(stoppedAt) {
-		return nil, errLocalAgentStopped
+		d.localAgentMu.Unlock()
+		return nil, false, errLocalAgentStopped
 	}
 	for run := range d.localAgents {
 		if convID == "" || run.child != convID {
@@ -187,26 +221,88 @@ func (d *Daemon) startLocalAgent(req tools.LocalAgentRequest) (*localAgentRun, e
 		}
 		if prompt == "" {
 			d.openAgentCard(req.ParentSessionID, convID, req.Title, false)
-			return run, nil
+			d.localAgentMu.Unlock()
+			return run, false, nil
 		}
+		d.localAgentMu.Unlock()
 		// 한 대화에서 두 일이 함께 돌면 어느 쪽 답인지 알 수 없고, 멈춰도 하나가 남는다.
-		return nil, fmt.Errorf("this worker is still busy with its previous task; call delegate_task with conversation_id %q and no prompt to collect that result first", convID)
+		return nil, false, fmt.Errorf("this worker is still busy with its previous task; call delegate_task with conversation_id %q and no prompt to collect that result first", convID)
+	}
+	if prompt != "" {
+		d.localAgentMu.Unlock()
+		sem := d.getLocalAgentSem()
+		acquired := false
+		select {
+		case sem <- struct{}{}:
+			acquired = true
+		default:
+		}
+		if !acquired {
+			if deadline, ok := ctx.Deadline(); ok {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, false, err
+					}
+					return nil, true, nil
+				}
+				giveUp := time.NewTimer(rem * 4 / 5)
+				defer giveUp.Stop()
+				select {
+				case sem <- struct{}{}:
+					acquired = true
+				case <-giveUp.C:
+					if err := ctx.Err(); err != nil {
+						return nil, false, err
+					}
+					return nil, true, nil
+				case <-ctx.Done():
+					return nil, false, ctx.Err()
+				}
+			} else {
+				select {
+				case sem <- struct{}{}:
+					acquired = true
+				case <-ctx.Done():
+					return nil, false, ctx.Err()
+				}
+			}
+		}
+		d.localAgentMu.Lock()
+		if stoppedAt, ok := d.stoppedParents[req.ParentSessionID]; ok && !req.RequestedAt.After(stoppedAt) {
+			<-sem
+			d.localAgentMu.Unlock()
+			return nil, false, errLocalAgentStopped
+		}
+		if convID != "" {
+			for run := range d.localAgents {
+				if run.child != convID {
+					continue
+				}
+				<-sem
+				d.localAgentMu.Unlock()
+				return nil, false, fmt.Errorf("this worker is still busy with its previous task; call delegate_task with conversation_id %q and no prompt to collect that result first", convID)
+			}
+		}
 	}
 	if convID != "" {
 		d.openAgentCard(req.ParentSessionID, convID, req.Title, prompt != "")
 	}
-	return d.launchLocalAgentLocked(req.ParentSessionID, convID, req.Title, prompt), nil
+	run := d.launchLocalAgentLocked(req.ParentSessionID, convID, req.Title, prompt, prompt != "")
+	d.localAgentMu.Unlock()
+	return run, false, nil
 }
 
-func (d *Daemon) launchLocalAgentLocked(parent, convID, title, prompt string) *localAgentRun {
+func (d *Daemon) launchLocalAgentLocked(parent, convID, title, prompt string, holdSlot bool) *localAgentRun {
 	ctx, cancel := context.WithTimeout(d.getServeCtx(), maxLocalAgentRun)
 	run := &localAgentRun{
-		parent: parent,
-		title:  title,
-		cancel: cancel,
-		done:   make(chan struct{}),
-		child:  convID,
-		result: tools.LocalAgentResult{ConversationID: convID},
+		parent:   parent,
+		title:    title,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		child:    convID,
+		result:   tools.LocalAgentResult{ConversationID: convID},
+		slotHeld: holdSlot,
 	}
 	if d.localAgents == nil {
 		d.localAgents = make(map[*localAgentRun]struct{})
@@ -255,7 +351,19 @@ func (d *Daemon) finishLocalAgent(run *localAgentRun, res tools.LocalAgentResult
 	// 명단에서 빼는 것과 카드를 끝내는 것은 한 번에 해야 한다. 그 사이에 같은 도우미에게 새 일을 시키면
 	// 새 일의 카드에 지난 일의 결과가 적힌다.
 	d.localAgentMu.Lock()
+	for run.abortDone != nil {
+		abortDone := run.abortDone
+		d.localAgentMu.Unlock()
+		<-abortDone
+		d.localAgentMu.Lock()
+	}
 	defer d.localAgentMu.Unlock()
+	defer func() {
+		if run.slotHeld {
+			run.slotHeld = false
+			<-d.getLocalAgentSemLocked()
+		}
+	}()
 	delete(d.localAgents, run)
 	switch {
 	case run.stopped:
@@ -304,6 +412,11 @@ func (d *Daemon) noteLocalAgent(run *localAgentRun, child, requestID, text, stat
 	child = run.child
 	stopping := run.stopping
 	abortNow := stopping && !wasReachable && run.child != "" && run.requestID != ""
+	var abortDone chan struct{}
+	if abortNow {
+		abortDone = make(chan struct{})
+		run.abortDone = abortDone
+	}
 	d.localAgentMu.Unlock()
 
 	if created {
@@ -317,7 +430,7 @@ func (d *Daemon) noteLocalAgent(run *localAgentRun, child, requestID, text, stat
 		go func() {
 			ctx, cancel := context.WithTimeout(d.getServeCtx(), localAgentStopTimeout)
 			defer cancel()
-			if err := d.abortLocalAgent(ctx, run); err != nil {
+			if err := d.abortLocalAgent(ctx, run, abortDone); err != nil {
 				fmt.Printf("[daemon] %v\n", err)
 			}
 		}()
@@ -374,7 +487,7 @@ func (d *Daemon) followLocalAgent(ctx context.Context, run *localAgentRun, convI
 	})
 	if err != nil {
 		// 연결이 끊겨도 서버가 받은 일은 계속 돈다. 그때는 대화를 다시 읽으며 기다린다.
-		if accepted && ctx.Err() == nil && robin.IsStreamEOFError(err) {
+		if accepted && d.localAgentResult(run).ConversationID != "" && ctx.Err() == nil && robin.IsStreamEOFError(err) {
 			return d.recoverLocalAgentTurn(ctx, run, params.ParentRequestID)
 		}
 		return tools.LocalAgentResult{}, err
@@ -476,39 +589,44 @@ func (d *Daemon) StopLocalAgents(ctx context.Context, parentConvID string) error
 		}
 	}
 	d.stoppedParents[parentConvID] = now
-	var reachable []*localAgentRun
+	type pendingAbort struct {
+		run  *localAgentRun
+		done chan struct{}
+	}
+	var reachable []pendingAbort
 	for run := range d.localAgents {
 		if run.parent != parentConvID || run.stopping {
 			continue
 		}
 		run.stopping = true
 		if run.child != "" && run.requestID != "" {
-			reachable = append(reachable, run)
+			abortDone := make(chan struct{})
+			run.abortDone = abortDone
+			reachable = append(reachable, pendingAbort{run: run, done: abortDone})
 		} // 아직 번호를 모르는 일은 번호가 오는 대로 noteLocalAgent가 멈춘다
 	}
 	d.localAgentMu.Unlock()
 
 	errs := make([]error, len(reachable))
 	var wg sync.WaitGroup
-	for i, run := range reachable {
-		wg.Go(func() { errs[i] = d.abortLocalAgent(ctx, run) })
+	for i, pending := range reachable {
+		wg.Go(func() { errs[i] = d.abortLocalAgent(ctx, pending.run, pending.done) })
 	}
 	wg.Wait()
 	return errors.Join(errs...)
 }
 
-func (d *Daemon) abortLocalAgent(ctx context.Context, run *localAgentRun) error {
+func (d *Daemon) abortLocalAgent(ctx context.Context, run *localAgentRun, abortDone chan struct{}) error {
 	d.localAgentMu.Lock()
 	child, requestID := run.child, run.requestID
 	d.localAgentMu.Unlock()
 	err := d.doAbortGeneration(ctx, child, requestID)
-	select {
-	case <-run.done: // 멈추는 사이에 스스로 끝났다
-		return nil
-	default:
-	}
 	d.localAgentMu.Lock()
 	run.stopping, run.stopped = err == nil, err == nil
+	if run.abortDone == abortDone {
+		run.abortDone = nil
+	}
+	close(abortDone)
 	d.localAgentMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("로컬 도우미를 멈추지 못했습니다: %w", err)

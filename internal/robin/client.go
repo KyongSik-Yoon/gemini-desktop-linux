@@ -1167,9 +1167,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 	var closeWriteOnce sync.Once
 	closeReqWrite := func() {
 		closeWriteOnce.Do(func() {
-			writeMu.Lock()
 			_ = pw.Close()
-			writeMu.Unlock()
 		})
 	}
 	sendFrame := func(payload []byte) error {
@@ -1389,6 +1387,8 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		frameBytes, err := ReadGRPCFrame(resp.Body)
 		if err != nil {
 			// 끊긴 스트림은 돌고 있는 호출이 모두 끝난 뒤에 다시 연다.
+			cancelCalls()
+			closeReqWrite()
 			replies.Wait()
 		}
 		stateMu.Lock()

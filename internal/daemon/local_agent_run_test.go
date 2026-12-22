@@ -84,6 +84,12 @@ func (f *fakeWorkers) abortedList() []string {
 	return out
 }
 
+func (f *fakeWorkers) streamCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.streams
+}
+
 func delegate(d *Daemon, wait time.Duration, req tools.LocalAgentRequest) (tools.LocalAgentResult, error) {
 	if req.ParentSessionID == "" {
 		req.ParentSessionID = "c_parent"
@@ -165,6 +171,122 @@ func TestLocalAgentBrokenStream(t *testing.T) {
 				t.Fatalf("시작도 못 한 일은 바로 실패해야 함: %+v, err=%v, polls=%d", res, err, polls)
 			}
 		})
+	}
+	t.Run("빈 대화 번호와 함께 끊김", func(t *testing.T) {
+		d := newTestLocalAgentDaemon(t, nil)
+		d.streamQueryFn = func(_ context.Context, _ proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+			_ = onChunk(proto.ChatStreamChunk{RequestID: "r_new"})
+			return nil, broken
+		}
+		polls := 0
+		d.listTurnsFn = func(context.Context, string, int32, string) (*proto.ListConversationTurnsResult, error) {
+			polls++
+			return &proto.ListConversationTurnsResult{}, nil
+		}
+		res, err := delegate(d, 3*time.Second, tools.LocalAgentRequest{Prompt: "work"})
+		if !errors.Is(err, io.ErrUnexpectedEOF) || polls != 0 {
+			t.Fatalf("빈 대화 번호로는 결과를 찾아가지 않아야 함: %+v, err=%v, polls=%d", res, err, polls)
+		}
+	})
+}
+
+func TestLocalAgentBusyWhenAllWorkersAreTaken(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	f := newFakeWorkers(d)
+	for _, name := range []string{"w1", "w2", "w3", "w4"} {
+		res, err := delegate(d, 30*time.Millisecond, tools.LocalAgentRequest{Prompt: name})
+		if err != nil || !res.StillRunning {
+			t.Fatalf("%s 시작 실패: %+v, err=%v", name, res, err)
+		}
+	}
+	waitUntil(t, "4개 스트림 시작", func() bool { return f.streamCount() == 4 })
+	waitUntil(t, "4개 실행", func() bool { return d.runningLocalAgents() == 4 })
+	waitUntil(t, "c_w1 인식", func() bool { return d.isKnownSubagent("c_w1") })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	res, err := d.runLocalAgentTask(ctx, tools.LocalAgentRequest{ParentSessionID: "c_parent", Prompt: "w5"})
+	if err != nil || !res.Busy || res.StatusText != "All local workers are busy and nothing was started. Call delegate_task again with the same prompt." {
+		t.Fatalf("자리가 없으면 busy여야 함: %+v, err=%v", res, err)
+	}
+	if got := f.streamCount(); got != 4 {
+		t.Fatalf("busy 응답은 새 스트림을 시작하지 않아야 함: streams=%d", got)
+	}
+
+	callCtx, callCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer callCancel()
+	callRes := d.executor.ExecuteCall(callCtx, tools.CallRequest{
+		Name:      "client:execute_mcp",
+		SessionID: "c_parent",
+		Args: map[string]any{
+			"ServerName": "local_agent",
+			"ToolName":   "delegate_task",
+			"Arguments":  map[string]any{"prompt": "w6", "title": "Sixth"},
+		},
+	}, true)
+	if callRes.Response["busy"] != true || callRes.Response["title"] != "Sixth" || callRes.Response["status"] != "All local workers are busy and nothing was started. Call delegate_task again with the same prompt." {
+		t.Fatalf("ExecuteCall busy 응답이 다름: %+v", callRes.Response)
+	}
+	if got := f.streamCount(); got != 4 {
+		t.Fatalf("busy ExecuteCall도 새 스트림을 시작하지 않아야 함: streams=%d", got)
+	}
+
+	collect, err := delegate(d, 30*time.Millisecond, tools.LocalAgentRequest{ConversationID: "c_w1"})
+	if err != nil || collect.Busy || !collect.StillRunning {
+		t.Fatalf("결과만 찾는 호출은 자리가 없어도 되어야 함: %+v, err=%v", collect, err)
+	}
+	if got := f.streamCount(); got != 4 {
+		t.Fatalf("결과만 찾는 호출은 새 스트림을 시작하지 않아야 함: streams=%d", got)
+	}
+
+	close(f.finishCh("w1"))
+	waitUntil(t, "w1 종료", func() bool { return d.runningLocalAgents() == 3 })
+	res, err = delegate(d, 30*time.Millisecond, tools.LocalAgentRequest{Prompt: "w5"})
+	if err != nil || res.Busy || !res.StillRunning {
+		t.Fatalf("자리가 나면 새 일을 시작해야 함: %+v, err=%v", res, err)
+	}
+	waitUntil(t, "w5 스트림 시작", func() bool { return f.streamCount() == 5 })
+}
+
+func TestLocalAgentWaiterFailsWhenStopRunsBeforeSlotFrees(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	f := newFakeWorkers(d)
+	for _, name := range []string{"o1", "o2", "o3", "o4"} {
+		res, err := delegate(d, 30*time.Millisecond, tools.LocalAgentRequest{ParentSessionID: "c_other", Prompt: name})
+		if err != nil || !res.StillRunning {
+			t.Fatalf("%s 시작 실패: %+v, err=%v", name, res, err)
+		}
+	}
+	waitUntil(t, "4개 스트림 시작", func() bool { return f.streamCount() == 4 })
+	waitUntil(t, "4개 실행", func() bool { return d.runningLocalAgents() == 4 })
+
+	type answer struct {
+		res tools.LocalAgentResult
+		err error
+	}
+	waiting := make(chan answer, 1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		res, err := delegate(d, 5*time.Second, tools.LocalAgentRequest{Prompt: "waiter"})
+		waiting <- answer{res, err}
+	}()
+	<-started
+	time.Sleep(30 * time.Millisecond)
+	if err := d.StopLocalAgents(t.Context(), "c_parent"); err != nil {
+		t.Fatalf("멈추기 실패: %v", err)
+	}
+	close(f.finishCh("o1"))
+	select {
+	case a := <-waiting:
+		if !errors.Is(a.err, errLocalAgentStopped) {
+			t.Fatalf("기다리던 호출은 멈췄다고 답해야 함: %+v", a)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("자리가 나도 기다리던 호출이 끝나지 않음")
+	}
+	if got := f.streamCount(); got != 4 {
+		t.Fatalf("멈춘 뒤 자리를 얻은 호출이 새 스트림을 시작하면 안 됨: streams=%d", got)
 	}
 }
 

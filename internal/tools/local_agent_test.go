@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,7 +15,9 @@ import (
 
 func newLocalAgentTestExecutor(t *testing.T) *Executor {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
 	cfg := &config.Config{
 		DeviceID:   "TEST-LOCAL-AGENT",
 		DeviceName: "TestHost",
@@ -323,64 +327,69 @@ func TestLocalAgentPersistedDelegatedSessionChecker(t *testing.T) {
 	}
 }
 
-func TestLocalAgentBusyWhenAllWorkersAreTaken(t *testing.T) {
+func TestLocalAgentBusyResultMapsToBusyResponse(t *testing.T) {
 	ex := newLocalAgentTestExecutor(t)
-	ex.localAgentTimeout = 500 * time.Millisecond
-	calls := 0
+	var calls int
 	ex.SetLocalAgentRunner(func(ctx context.Context, req LocalAgentRequest) (LocalAgentResult, error) {
 		calls++
-		return LocalAgentResult{ConversationID: req.ConversationID, Text: "collected"}, nil
+		if req.Prompt == "" {
+			return LocalAgentResult{ConversationID: req.ConversationID, Text: "collected"}, nil
+		}
+		if req.Title == "WithStatus" {
+			return LocalAgentResult{Busy: true, StatusText: "custom busy"}, nil
+		}
+		return LocalAgentResult{Busy: true}, nil
 	})
-	sem := ex.getLocalAgentSem()
-	for range maxConcurrentLocalAgents {
-		sem <- struct{}{}
-	}
 
-	startedAt := time.Now()
 	res, err := ex.runLocalAgent(context.Background(), "c_parent", map[string]any{"prompt": "one more", "title": "Fifth"})
 	if err != nil {
-		t.Fatalf("a full pool must not be an error: %v", err)
+		t.Fatalf("busy must not be an error: %v", err)
 	}
-	if res["busy"] != true || res["title"] != "Fifth" || calls != 0 {
-		t.Fatalf("expected busy without starting a worker, got %+v (calls=%d)", res, calls)
-	}
-	if waited := time.Since(startedAt); waited >= ex.localAgentTimeout {
-		t.Fatalf("waited %v: must give up before the time limit so a late slot is not wasted", waited)
+	if res["busy"] != true || res["title"] != "Fifth" || res["status"] != "All local workers are busy and nothing was started. Call delegate_task again with the same prompt." || calls != 1 {
+		t.Fatalf("unexpected busy response: %+v (calls=%d)", res, calls)
 	}
 
-	// Collecting a result starts nothing, so it must not wait for a free worker.
+	res, err = ex.runLocalAgent(context.Background(), "c_parent", map[string]any{"prompt": "again", "title": "WithStatus"})
+	if err != nil || res["busy"] != true || res["status"] != "custom busy" {
+		t.Fatalf("unexpected busy response with status: %+v, err=%v", res, err)
+	}
+
 	res, err = ex.runLocalAgent(context.Background(), "c_parent", map[string]any{"conversation_id": "c_slow"})
-	if err != nil || res["response"] != "collected" {
-		t.Fatalf("collect-only call must work while all workers are taken: %+v, err=%v", res, err)
+	if err != nil || res["response"] != "collected" || calls != 3 {
+		t.Fatalf("collect-only call must reach the runner: %+v, err=%v, calls=%d", res, err, calls)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := ex.runLocalAgent(ctx, "c_parent", map[string]any{"prompt": "cancelled"}); err == nil {
-		t.Fatal("a cancelled call must return an error, not busy")
+	if _, err := ex.runLocalAgent(ctx, "c_parent", map[string]any{"prompt": "cancelled"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled call must return context.Canceled, got %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("cancelled call must not start a worker: calls=%d", calls)
 	}
 }
 
-func TestLocalAgentRequestedAtIsTakenBeforeWaitingForAWorker(t *testing.T) {
+func TestLocalAgentRequestedAtAndTimeoutPassedToRunner(t *testing.T) {
 	ex := newLocalAgentTestExecutor(t)
+	ex.localAgentTimeout = 2 * time.Second
+	before := time.Now()
 	var got LocalAgentRequest
+	var deadline time.Time
 	ex.SetLocalAgentRunner(func(ctx context.Context, req LocalAgentRequest) (LocalAgentResult, error) {
 		got = req
+		deadline, _ = ctx.Deadline()
 		return LocalAgentResult{ConversationID: "c_child", Text: "ok"}, nil
 	})
-	sem := ex.getLocalAgentSem()
-	for range maxConcurrentLocalAgents {
-		sem <- struct{}{}
-	}
-	var freedAt time.Time
-	time.AfterFunc(50*time.Millisecond, func() {
-		freedAt = time.Now()
-		<-sem
-	})
-	if _, err := ex.runLocalAgent(context.Background(), "c_parent", map[string]any{"prompt": "wait for a slot"}); err != nil {
+	if _, err := ex.runLocalAgent(context.Background(), "c_parent", map[string]any{"prompt": "do work"}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got.RequestedAt.IsZero() || !got.RequestedAt.Before(freedAt) {
-		t.Fatalf("RequestedAt=%v must be earlier than the moment a worker was freed (%v)", got.RequestedAt, freedAt)
+	if got.RequestedAt.IsZero() || got.RequestedAt.Before(before) || got.RequestedAt.After(time.Now()) {
+		t.Fatalf("RequestedAt=%v must be captured when the call starts", got.RequestedAt)
+	}
+	if deadline.IsZero() {
+		t.Fatal("runner context must have a deadline")
+	}
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > ex.localAgentTimeout {
+		t.Fatalf("runner deadline remaining=%v, want within %v", remaining, ex.localAgentTimeout)
 	}
 }

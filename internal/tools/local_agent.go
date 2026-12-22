@@ -13,7 +13,7 @@ const (
 	localAgentServerID       = "local_agent"
 	localAgentDelegateTool   = "delegate_task"
 	localAgentSkillName      = "local-subagents"
-	maxConcurrentLocalAgents = 4
+	MaxConcurrentLocalAgents = 4
 	maxDelegatedSessions     = 256
 	// 서버는 30초 동안 조용하면 부모 답을 끝낸다. 자리를 기다린 시간까지 합쳐 그보다 먼저 답해야 한다.
 	defaultLocalAgentTimeout = 25 * time.Second
@@ -33,6 +33,7 @@ type LocalAgentResult struct {
 	StatusText     string
 	TimedOut       bool
 	StillRunning   bool
+	Busy           bool
 }
 
 type LocalAgentRunner func(ctx context.Context, req LocalAgentRequest) (LocalAgentResult, error)
@@ -141,15 +142,6 @@ func localAgentSkillContent() string {
 		"- Delegated workers cannot spawn nested `local_agent` tasks and must complete work directly using local tools.\n"
 }
 
-func (e *Executor) getLocalAgentSem() chan struct{} {
-	e.delegatedMu.Lock()
-	defer e.delegatedMu.Unlock()
-	if e.localAgentSem == nil {
-		e.localAgentSem = make(chan struct{}, maxConcurrentLocalAgents)
-	}
-	return e.localAgentSem
-}
-
 func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map[string]any) (map[string]any, error) {
 	requestedAt := time.Now()
 	if e.localAgentRunner == nil {
@@ -168,30 +160,11 @@ func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map
 	if timeout <= 0 {
 		timeout = defaultLocalAgentTimeout
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// 결과만 찾아가는 호출은 새 일을 시작하지 않으므로 자리를 차지하지 않는다.
-	if prompt != "" {
-		sem := e.getLocalAgentSem()
-		// 너무 늦게 자리를 얻으면 도우미 대화가 생기기도 전에 시간이 끝난다. 그래서 끝까지 기다리지 않는다.
-		giveUp := time.NewTimer(timeout * 4 / 5)
-		defer giveUp.Stop()
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		case <-giveUp.C:
-			busy := map[string]any{
-				"busy":   true,
-				"status": "All local workers are busy and nothing was started. Call delegate_task again with the same prompt.",
-			}
-			if title != "" {
-				busy["title"] = title
-			}
-			return busy, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
 	res, err := e.localAgentRunner(runCtx, LocalAgentRequest{
 		ParentSessionID: sessionID,
 		Prompt:          prompt,
@@ -201,6 +174,20 @@ func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map
 	})
 	if err != nil {
 		return nil, err
+	}
+	if res.Busy {
+		status := res.StatusText
+		if status == "" {
+			status = "All local workers are busy and nothing was started. Call delegate_task again with the same prompt."
+		}
+		busy := map[string]any{
+			"busy":   true,
+			"status": status,
+		}
+		if title != "" {
+			busy["title"] = title
+		}
+		return busy, nil
 	}
 	out := map[string]any{
 		"conversation_id": res.ConversationID,

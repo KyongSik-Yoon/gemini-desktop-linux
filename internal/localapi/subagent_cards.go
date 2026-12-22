@@ -107,7 +107,26 @@ func (c *subagentCards) open(parent, child, title string, restart bool) {
 		if stream != nil {
 			card.Turn = stream.turn
 		} else {
-			go c.findTurn(card)
+			sameChildCompleted := map[string]struct{}{}
+			parentCompleted := map[string]struct{}{}
+			parentIncomplete := map[string]struct{}{}
+			for _, old := range c.list {
+				if old.Parent != parent || old.Turn == "" {
+					continue
+				}
+				if old.Activity.ConversationID == child && old.Activity.Completed {
+					sameChildCompleted[old.Turn] = struct{}{}
+				}
+				if !old.Activity.Completed {
+					parentIncomplete[old.Turn] = struct{}{}
+					continue
+				}
+				parentCompleted[old.Turn] = struct{}{}
+			}
+			for turn := range parentIncomplete {
+				delete(parentCompleted, turn)
+			}
+			go c.findTurn(card, sameChildCompleted, parentCompleted)
 		}
 		c.list = append(c.list, card)
 		if over := len(c.list) - maxSubagentCards; over > 0 {
@@ -159,7 +178,7 @@ func (c *subagentCards) update(act proto.SubagentActivity) {
 }
 
 // findTurn은 휴대폰처럼 이 앱이 아닌 곳에서 시작한 답의 카드가 어느 턴의 것인지 서버에 물어 적는다.
-func (c *subagentCards) findTurn(card *subagentCard) {
+func (c *subagentCards) findTurn(card *subagentCard, sameChildCompleted, parentCompleted map[string]struct{}) {
 	for try := range cardTurnLookups {
 		if try > 0 {
 			time.Sleep(c.lookupDelay)
@@ -167,19 +186,29 @@ func (c *subagentCards) findTurn(card *subagentCard) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		turn := c.latestTurn(ctx, card.Parent)
 		cancel()
-		if turn != "" {
-			c.setTurn(card, turn)
-			return
+		if turn == "" {
+			continue
 		}
+		if _, ok := sameChildCompleted[turn]; ok {
+			continue
+		}
+		if _, ok := parentCompleted[turn]; ok && try < cardTurnLookups-1 {
+			continue
+		}
+		c.setTurn(card, turn)
+		return
 	}
 }
 
 func (c *subagentCards) setTurn(card *subagentCard, turn string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !slices.Contains(c.list, card) {
+		return
+	}
 	card.Turn = turn
 	for i, old := range c.list {
-		if old != card && old.Parent == card.Parent && old.Turn == turn && old.Activity.ConversationID == card.Activity.ConversationID {
+		if old != card && old.Parent == card.Parent && old.Turn == turn && old.Activity.ConversationID == card.Activity.ConversationID && !old.Activity.Completed {
 			// 같은 턴에 같은 도우미를 다시 부른 것이었다. 새 소식을 담은 카드 하나만 남긴다.
 			merged := proto.MergeSubagentActivities([]proto.SubagentActivity{old.Activity}, []proto.SubagentActivity{card.Activity})[0]
 			merged.Completed, merged.Outcome = card.Activity.Completed, card.Activity.Outcome
@@ -406,7 +435,7 @@ func (s *Server) attachSubagents(convID string, turns []proto.ConversationTurn) 
 
 // deleteLocalSubagents는 부모 대화를 지운 뒤 그 로컬 도우미의 대화도 지운다.
 // 도우미 대화는 목록에 보이지 않으므로 남겨 두면 사용자가 찾아 지울 수 없다.
-func (s *Server) deleteLocalSubagents(ctx context.Context, parent string, children []string) {
+func (s *Server) deleteLocalSubagents(ctx context.Context, parent string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	if s.remoteCtrl != nil {
@@ -414,7 +443,7 @@ func (s *Server) deleteLocalSubagents(ctx context.Context, parent string, childr
 			fmt.Printf("[localapi] 지운 대화의 도우미를 멈추지 못함: %v\n", err)
 		}
 	}
-	for _, child := range children {
+	for _, child := range s.cards.removeParent(parent) {
 		if err := s.robinCli.DeleteConversation(ctx, child); err != nil && !robin.IsNotFoundError(err) {
 			fmt.Printf("[localapi] 도우미 대화를 지우지 못해 목록에 다시 보이게 함: %v\n", err)
 			s.store.ForgetSubagent(child)

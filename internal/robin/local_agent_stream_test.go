@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -176,6 +178,86 @@ func TestTurnEndedEarlyCancelsLocalAgentCallsWithoutReplying(t *testing.T) {
 	}
 	if early.Load() != 1 || ended.Load() != 1 {
 		t.Fatalf("OnTurnEndedEarly=%d OnToolCallEnd=%d, 둘 다 한 번이어야 함", early.Load(), ended.Load())
+	}
+}
+
+func TestStreamReadErrorCancelsAsyncCallsAndUnblocksReplyWrite(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
+
+	quickFinished := make(chan struct{})
+	hangStarted := make(chan struct{})
+	canceledObserved := make(chan time.Time, 1)
+	var closedAt atomic.Int64
+	cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		if _, err := ReadGRPCFrame(r.Body); err != nil {
+			return
+		}
+		send := func(b []byte) { _ = writeGRPCResponseFrame(w, flusher, b) }
+		send(encodeConnectAck(true, "c_parent"))
+		send(encodeDelegateCall("quick"))
+		select {
+		case <-quickFinished:
+		case <-time.After(2 * time.Second):
+		}
+		time.Sleep(50 * time.Millisecond)
+		send(encodeDelegateCall("hang"))
+		select {
+		case <-hangStarted:
+		case <-time.After(2 * time.Second):
+		}
+		w.Header().Set("Grpc-Status", "0")
+		closedAt.Store(time.Now().UnixNano())
+	})
+
+	cli.executor.SetLocalAgentRunner(func(ctx context.Context, req tools.LocalAgentRequest) (tools.LocalAgentResult, error) {
+		if req.Prompt == "quick" {
+			close(quickFinished)
+			return tools.LocalAgentResult{ConversationID: "c_quick", Text: strings.Repeat("x", 4<<20)}, nil
+		}
+		close(hangStarted)
+		select {
+		case <-ctx.Done():
+			canceledObserved <- time.Now()
+		case <-time.After(5 * time.Second):
+		}
+		return tools.LocalAgentResult{ConversationID: "c_hang", Text: "canceled"}, ctx.Err()
+	})
+
+	done := make(chan streamResult, 1)
+	go func() {
+		done <- cli.runSingleRemoteToolStream(t.Context(), "c_parent", "", SessionHooks{})
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("stream must end cleanly after response close: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runSingleRemoteToolStream hung after response stream closed")
+	}
+	select {
+	case canceledAt := <-canceledObserved:
+		closed := time.Unix(0, closedAt.Load())
+		if closedAt.Load() == 0 {
+			t.Fatal("response close was not observed")
+		}
+		if delay := canceledAt.Sub(closed); delay > 500*time.Millisecond {
+			t.Fatalf("in-flight async call was canceled after %v, want well under 1s", delay)
+		}
+	default:
+		t.Fatal("in-flight async call was not canceled after response close")
+	}
+	select {
+	case <-quickFinished:
+	default:
+		t.Fatal("quick async call did not finish before response close")
 	}
 }
 
