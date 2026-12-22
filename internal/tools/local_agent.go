@@ -15,7 +15,8 @@ const (
 	localAgentSkillName      = "local-subagents"
 	maxConcurrentLocalAgents = 4
 	maxDelegatedSessions     = 256
-	defaultLocalAgentTimeout = 45 * time.Second
+	// 서버는 30초 동안 조용하면 부모 답을 끝낸다. 자리를 기다린 시간까지 합쳐 그보다 먼저 답해야 한다.
+	defaultLocalAgentTimeout = 25 * time.Second
 )
 
 type LocalAgentRequest struct {
@@ -23,6 +24,7 @@ type LocalAgentRequest struct {
 	Prompt          string
 	Title           string
 	ConversationID  string
+	RequestedAt     time.Time // 부탁이 온 때. 자리를 기다리는 사이에 사용자가 멈췄는지 알아볼 때 쓴다.
 }
 
 type LocalAgentResult struct {
@@ -101,6 +103,7 @@ func localAgentServerEntry() map[string]any {
 			"(and optional \"conversation_id\" from an earlier delegate_task call for follow-ups). " +
 			"If a call returns still_running: true or timed_out: true, call delegate_task again with that conversation_id " +
 			"and no prompt to wait for and collect its completed response. " +
+			"If a call returns busy: true, nothing was started: call delegate_task again with the same prompt. " +
 			"Built-in invoke_subagent runs in an isolated cloud sandbox without local host access. " +
 			"Multiple delegate_task calls in one turn run in parallel (up to 4).",
 		"enabled": true,
@@ -133,6 +136,7 @@ func localAgentSkillContent() string {
 		"```\n\n" +
 		"- Emit multiple `delegate_task` calls in a single turn to run them in parallel (up to 4 concurrent workers).\n" +
 		"- If a call returns `still_running: true` or `timed_out: true`, the worker is still executing. Call `delegate_task` again with that `conversation_id` and no `prompt` to wait for and collect the finished response.\n" +
+		"- If a call returns `busy: true`, all workers were taken and nothing was started. Call `delegate_task` again with the same `prompt`.\n" +
 		"- Only pass a `conversation_id` created by an earlier `delegate_task` call.\n" +
 		"- Delegated workers cannot spawn nested `local_agent` tasks and must complete work directly using local tools.\n"
 }
@@ -147,6 +151,7 @@ func (e *Executor) getLocalAgentSem() chan struct{} {
 }
 
 func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map[string]any) (map[string]any, error) {
+	requestedAt := time.Now()
 	if e.localAgentRunner == nil {
 		return nil, fmt.Errorf("local agent runner is not configured")
 	}
@@ -159,24 +164,40 @@ func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map
 	if prompt == "" && convID == "" {
 		return nil, fmt.Errorf("prompt is required")
 	}
-	sem := e.getLocalAgentSem()
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 	timeout := e.localAgentTimeout
 	if timeout <= 0 {
 		timeout = defaultLocalAgentTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// 결과만 찾아가는 호출은 새 일을 시작하지 않으므로 자리를 차지하지 않는다.
+	if prompt != "" {
+		sem := e.getLocalAgentSem()
+		// 너무 늦게 자리를 얻으면 도우미 대화가 생기기도 전에 시간이 끝난다. 그래서 끝까지 기다리지 않는다.
+		giveUp := time.NewTimer(timeout * 4 / 5)
+		defer giveUp.Stop()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-giveUp.C:
+			busy := map[string]any{
+				"busy":   true,
+				"status": "All local workers are busy and nothing was started. Call delegate_task again with the same prompt.",
+			}
+			if title != "" {
+				busy["title"] = title
+			}
+			return busy, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	res, err := e.localAgentRunner(runCtx, LocalAgentRequest{
 		ParentSessionID: sessionID,
 		Prompt:          prompt,
 		Title:           title,
 		ConversationID:  convID,
+		RequestedAt:     requestedAt,
 	})
 	if err != nil {
 		return nil, err
