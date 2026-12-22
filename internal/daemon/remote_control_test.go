@@ -3,13 +3,18 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sam/gemini-remote-linux/internal/auth"
 	"github.com/sam/gemini-remote-linux/internal/config"
+	"github.com/sam/gemini-remote-linux/internal/localapi"
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/robin"
 )
@@ -143,94 +148,198 @@ func TestSetRemoteEnabledConsistencyAndRollback(t *testing.T) {
 	}
 }
 
-func TestAnnotateToolActivitiesAndFalsePositivePrevention(t *testing.T) {
-	cfg := &config.Config{DeviceID: "DEV-OBS", DeviceName: "LinuxBox"}
-	d := &Daemon{
-		cfg:            cfg,
-		activeSessions: make(map[string]*sessionEntry),
-		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
-	}
+// 스스로 도는 등록이 진행 중일 때 끄면, 늦게 도착한 등록이 방금 뺀 기기를 되살리면 안 된다.
+func TestDisableDuringRegisterLeavesDeviceUnregistered(t *testing.T) {
+	for name, register := range map[string]func(*Daemon, context.Context){
+		"주기 등록": (*Daemon).runPeriodicRegisterOnce,
+		"시작 등록": (*Daemon).registerWithBackoff,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			cfg := &config.Config{DeviceID: "DEV-TEST"}
+			cfg.SetRemoteEnabled(true)
 
-	// 1) 관찰하지 않은 세션(과거 대화/다른 기기)은 오탐하지 않아야 한다.
-	pastActs := []proto.RemoteToolActivity{
-		{ID: "call_old_1", Name: "write_to_file", Namespace: "client", ToolName: "write_to_file"},
-	}
-	d.AnnotateToolActivities("c_past", pastActs)
-	if pastActs[0].PolicyBlocked {
-		t.Fatal("관찰하지 않은 과거 세션에서 PolicyBlocked가 오탐됨")
-	}
+			var onServer atomic.Bool // 서버 목록에 이 기기가 있는지
+			var regCalls atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			d := &Daemon{
+				cfg:            cfg,
+				activeSessions: make(map[string]*sessionEntry),
+				subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+				registerDeviceFn: func(ctx context.Context) (*proto.RegisterDeviceResult, error) {
+					if regCalls.Add(1) == 1 {
+						close(started)
+					}
+					<-release
+					onServer.Store(true)
+					return &proto.RegisterDeviceResult{TargetSurface: 9}, nil
+				},
+				unregisterDeviceFn: func(ctx context.Context) error {
+					onServer.Store(false)
+					return nil
+				},
+				reportPresenceFn: func(ctx context.Context) error { return nil },
+			}
 
-	// 2) status_changed(conversations_updated)만 수신한 세션도 관찰 세션으로 간주하면 안 된다.
-	d.notifyConversationUpdated("c_other_dev")
-	otherActs := []proto.RemoteToolActivity{
-		{ID: "call_other_1", Name: "run_command", Namespace: "client", ToolName: "run_command"},
-	}
-	d.AnnotateToolActivities("c_other_dev", otherActs)
-	if otherActs[0].PolicyBlocked {
-		t.Fatal("status_changed만 수신한 다른 기기 세션에서 PolicyBlocked가 오탐됨")
-	}
+			registered := make(chan struct{})
+			go func() {
+				register(d, context.Background())
+				close(registered)
+			}()
+			<-started
 
-	// 3) 실제 ExecuteRemoteTools 연결 및 도구 호출을 관찰한 세션:
-	//    수신된 call_id는 통과, 미수신 client:* 호출만 PolicyBlocked=true 마킹.
-	d.recordToolEvent(robin.ToolExecEvent{
-		SessionID: "c_live",
-		ToolName:  "remote_session",
-		Phase:     "session_connected",
-	})
-	d.recordToolEvent(robin.ToolExecEvent{
-		SessionID: "c_live",
-		CallID:    "call_ok",
-		ToolName:  "view_file",
-		Phase:     "started",
-	})
+			disabled := make(chan error, 1)
+			go func() { disabled <- d.SetRemoteEnabled(context.Background(), false) }()
+			time.Sleep(20 * time.Millisecond) // 끄기가 등록을 앞지를 틈을 준다
+			close(release)
+			<-registered
+			if err := <-disabled; err != nil {
+				t.Fatalf("SetRemoteEnabled(false) 실패: %v", err)
+			}
+			if onServer.Load() {
+				t.Fatal("원격 제어를 껐는데 기기가 서버 목록에 되살아남")
+			}
 
-	acts := []proto.RemoteToolActivity{
-		{ID: "call_ok", Name: "view_file", Namespace: "client", ToolName: "view_file"},
-		{ID: "call_blocked", Name: "write_to_file", Namespace: "client", ToolName: "write_to_file"},
-		{ID: "call_search", Name: "Google Search", Namespace: "google", ToolName: "search"},
-		{ID: "", Name: "run_command", Namespace: "client", ToolName: "run_command"},
-	}
-	d.AnnotateToolActivities("c_live", acts)
-	if acts[0].PolicyBlocked {
-		t.Fatal("실제 수신된 call_ok는 차단으로 표시되면 안 됨")
-	}
-	if !acts[1].PolicyBlocked {
-		t.Fatal("관찰 세션에서 미수신된 client:* call_blocked는 PolicyBlocked=true여야 함")
-	}
-	if acts[2].PolicyBlocked {
-		t.Fatal("비-client 네임스페이스 도구(Google Search)는 차단으로 표시되면 안 됨")
-	}
-	if acts[3].PolicyBlocked {
-		t.Fatal("ID가 비어 있는 항목은 오탐 방지를 위해 차단으로 표시되면 안 됨")
-	}
-
-	// 4) 메모리 상한(세션 수 / 세션당 call_id 수) bounded 유지 검증
-	for i := 0; i < maxObservedSessions+10; i++ {
-		d.recordToolEvent(robin.ToolExecEvent{
-			SessionID: "c_bound_" + string(rune('A'+i%26)) + "_" + time.Duration(i).String(),
-			Phase:     "session_connected",
+			register(d, context.Background())
+			if got := regCalls.Load(); got != 1 {
+				t.Fatalf("꺼진 상태에서 RegisterDevice가 호출됨: got=%d want=1", got)
+			}
 		})
 	}
-	d.statusMu.RLock()
-	sessCount := len(d.observedSessions)
-	d.statusMu.RUnlock()
-	if sessCount > maxObservedSessions {
-		t.Fatalf("관찰 세션 수 상한 초과: got=%d max=%d", sessCount, maxObservedSessions)
+}
+
+// 정책 차단 표시는 "PC에 도착하지 않음"만 보고 판단하므로, 막히지 않았는데 도착 기록이 없는 경우를 모두 걸러야 한다.
+func TestAnnotateToolActivitiesMarksOnlyCallsThatNeverArrived(t *testing.T) {
+	const thisPC = "DEV-OBS"
+	newDaemon := func() *Daemon {
+		return &Daemon{
+			cfg:            &config.Config{DeviceID: thisPC, DeviceName: "LinuxBox"},
+			activeSessions: make(map[string]*sessionEntry),
+			subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+		}
+	}
+	connect := func(d *Daemon, conv string, at int64) {
+		d.recordToolEvent(robin.ToolExecEvent{SessionID: conv, ToolName: "remote_session", Phase: "session_connected", TimestampUnix: at})
+	}
+	arrive := func(d *Daemon, conv, id, tool string, at int64) {
+		d.recordToolEvent(robin.ToolExecEvent{SessionID: conv, CallID: id, ToolName: tool, Phase: "started", TimestampUnix: at})
+		d.recordToolEvent(robin.ToolExecEvent{SessionID: conv, CallID: id, ToolName: tool, Phase: "finished", TimestampUnix: at + 1})
+	}
+	client := func(id, tool string) proto.RemoteToolActivity {
+		return proto.RemoteToolActivity{ID: id, Name: tool, Namespace: "client", ToolName: tool}
+	}
+	blocked := func(d *Daemon, turn localapi.ToolTurn, acts ...proto.RemoteToolActivity) string {
+		d.AnnotateToolActivities(turn, acts)
+		var ids []string
+		for _, a := range acts {
+			if a.PolicyBlocked {
+				ids = append(ids, a.ID)
+			}
+		}
+		return strings.Join(ids, ",")
+	}
+	turn := func(start, next int64) localapi.ToolTurn {
+		return localapi.ToolTurn{ConversationID: "c", DeviceID: thisPC, StartedUnix: start, NextUnix: next}
+	}
+	expect := func(t *testing.T, got, want string) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("차단으로 표시된 호출이 다름: got=%q want=%q", got, want)
+		}
 	}
 
-	for i := 0; i < maxObservedCallIDsPerSession+20; i++ {
-		d.recordToolEvent(robin.ToolExecEvent{
-			SessionID: "c_call_bound",
-			CallID:    "cid_" + time.Duration(i).String(),
-			Phase:     "started",
-		})
-	}
-	d.statusMu.RLock()
-	callCount := len(d.observedSessions["c_call_bound"].callIDs)
-	d.statusMu.RUnlock()
-	if callCount > maxObservedCallIDsPerSession {
-		t.Fatalf("세션당 call_id 수 상한 초과: got=%d max=%d", callCount, maxObservedCallIDsPerSession)
-	}
+	t.Run("도착하지 않은 client 호출만 표시", func(t *testing.T) {
+		d := newDaemon()
+		connect(d, "c", 101)
+		arrive(d, "c", "", "list_mcp", 102)
+		arrive(d, "c", "call_ok", "view_file", 103)
+		got := blocked(d, turn(100, 0),
+			client("call_ok", "view_file"),
+			client("call_blocked", "write_to_file"),
+			proto.RemoteToolActivity{ID: "call_search", Name: "Google Search", Namespace: "google", ToolName: "search"},
+			client("", "run_command"))
+		expect(t, got, "call_blocked")
+	})
+
+	t.Run("막힌 호출이 그 답의 유일한 도구", func(t *testing.T) {
+		d := newDaemon()
+		arrive(d, "c", "", "list_mcp", 102)
+		expect(t, blocked(d, turn(100, 0), client("call_blocked", "write_to_file")), "call_blocked")
+	})
+
+	t.Run("ID 없이 도착하는 MCP 도구", func(t *testing.T) {
+		d := newDaemon()
+		arrive(d, "c", "", "list_mcp", 102)
+		arrive(d, "c", "", "execute_mcp", 103)
+		expect(t, blocked(d, turn(100, 0), client("call_1", "list_mcp"), client("call_2", "execute_mcp")), "")
+	})
+
+	t.Run("관찰하지 않은 대화", func(t *testing.T) {
+		d := newDaemon()
+		d.notifyConversationUpdated("c")
+		expect(t, blocked(d, turn(100, 0), client("call_1", "run_command")), "")
+	})
+
+	t.Run("다른 기기에서 실행한 턴", func(t *testing.T) {
+		d := newDaemon()
+		arrive(d, "c", "", "list_mcp", 102)
+		other := turn(100, 0)
+		other.DeviceID = "DEV-OTHER"
+		expect(t, blocked(d, other, client("call_1", "run_command")), "")
+		other.DeviceID = ""
+		expect(t, blocked(d, other, client("call_1", "run_command")), "")
+	})
+
+	t.Run("도는 도중에 데몬을 다시 켠 턴", func(t *testing.T) {
+		d := New(&config.Config{DeviceID: thisPC}, auth.NewManager())
+		defer d.Close()
+		now := time.Now().Unix()
+		arrive(d, "c", "call_after", "view_file", now+10)
+		expect(t, blocked(d, turn(now-50, now+50), client("call_before", "view_file"), client("call_after", "view_file")), "")
+		arrive(d, "c", "", "list_mcp", now+52)
+		expect(t, blocked(d, turn(now+50, 0), client("call_blocked", "write_to_file")), "call_blocked")
+	})
+
+	t.Run("PC가 꺼져 있던 턴", func(t *testing.T) {
+		d := newDaemon()
+		connect(d, "c", 90)
+		arrive(d, "c", "", "list_mcp", 91)
+		// 100초에 물었지만 PC가 자고 있었고, 깨어난 뒤 200초에 다시 물었다.
+		connect(d, "c", 180)
+		arrive(d, "c", "", "list_mcp", 202)
+		expect(t, blocked(d, turn(100, 200), client("call_asleep", "view_file")), "")
+		expect(t, blocked(d, turn(200, 0), client("call_blocked", "write_to_file")), "call_blocked")
+	})
+
+	t.Run("호출이 많아 오래된 기록이 밀려난 턴", func(t *testing.T) {
+		d := newDaemon()
+		arrive(d, "c", "call_first", "view_file", 101)
+		for i := range maxObservedCallsPerSession + 20 {
+			arrive(d, "c", fmt.Sprintf("call_%d", i), "view_file", 201)
+		}
+		arrive(d, "c", "call_last", "view_file", 301)
+		if obs := d.observedSessions["c"]; len(obs.calls) > maxObservedCallsPerSession || len(obs.callIDs) > maxObservedCallsPerSession {
+			t.Fatalf("세션당 호출 기록 상한 초과: calls=%d ids=%d", len(obs.calls), len(obs.callIDs))
+		}
+		expect(t, blocked(d, turn(100, 200), client("call_first", "view_file")), "")
+		expect(t, blocked(d, turn(200, 300), client("call_0", "view_file")), "")
+		expect(t, blocked(d, turn(300, 0), client("call_last", "view_file"), client("call_blocked", "write_to_file")), "call_blocked")
+	})
+
+	t.Run("도는 도중에 다른 대화가 많아져 기록이 밀려난 턴", func(t *testing.T) {
+		d := newDaemon()
+		arrive(d, "c", "call_old", "view_file", 101)
+		for i := range maxObservedSessions + 10 {
+			connect(d, fmt.Sprintf("c_other_%d", i), 150)
+		}
+		if n := len(d.observedSessions); n > maxObservedSessions {
+			t.Fatalf("관찰 세션 수 상한 초과: got=%d max=%d", n, maxObservedSessions)
+		}
+		arrive(d, "c", "call_late", "view_file", 160)
+		expect(t, blocked(d, turn(100, 200), client("call_old", "view_file"), client("call_late", "view_file")), "")
+		arrive(d, "c", "call_new", "view_file", 201)
+		expect(t, blocked(d, turn(200, 0), client("call_new", "view_file"), client("call_blocked", "write_to_file")), "call_blocked")
+	})
 }
 
 func TestRemoteStatusRunningSessionsExcludesIdleStreams(t *testing.T) {

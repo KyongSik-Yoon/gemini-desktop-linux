@@ -819,6 +819,8 @@ pub struct ConversationTurn {
     #[serde(default)]
     pub tool_activities: Vec<RemoteToolActivity>,
     #[serde(default)]
+    pub subagents: Vec<SubagentActivity>,
+    #[serde(default)]
     pub generated_images: Vec<GeneratedImage>,
     #[serde(default)]
     pub artifacts: Vec<TurnArtifact>,
@@ -922,6 +924,65 @@ pub struct RemoteToolActivity {
     pub policy_blocked: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+pub struct SubagentActivity {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status_text: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub thought_summary: String,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub state: i32,
+    /// "stopped"나 "failed". 잘 끝났거나 아직 도는 중이면 비어 있다.
+    #[serde(default)]
+    pub outcome: String,
+    /// 이 PC의 데몬이 맡긴 도우미. 구글 쪽에서 도는 도우미는 답을 멈춰도 계속 돈다.
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub tool_activities: Vec<RemoteToolActivity>,
+}
+
+/// 도우미 카드를 어떤 모습으로 보여 줄지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentLook {
+    Running,
+    Done,
+    Stopped,
+    Failed,
+}
+
+impl SubagentActivity {
+    /// 도우미가 새 일을 시작했을 때 데몬이 보내는 `state`.
+    pub const RUNNING: i32 = 1;
+    const STOPPED: &'static str = "stopped";
+    const FAILED: &'static str = "failed";
+
+    pub fn look(&self) -> SubagentLook {
+        match self.outcome.as_str() {
+            _ if !self.completed => SubagentLook::Running,
+            Self::STOPPED => SubagentLook::Stopped,
+            Self::FAILED => SubagentLook::Failed,
+            _ => SubagentLook::Done,
+        }
+    }
+
+    /// 답을 멈출 때 함께 멈추는 도우미를 멈춘 모습으로 바꾼다.
+    pub fn stop_with_parent(&mut self) {
+        if self.local && !self.completed {
+            self.completed = true;
+            self.outcome = Self::STOPPED.into();
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatStreamChunk {
@@ -945,6 +1006,8 @@ pub struct ChatStreamChunk {
     pub status_text: String,
     #[serde(default)]
     pub tool_activities: Vec<RemoteToolActivity>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentActivity>,
     #[serde(default)]
     pub artifacts: Vec<TurnArtifact>,
     #[serde(default)]
@@ -1540,10 +1603,16 @@ pub async fn add_conversation_to_notebook(
     Ok(())
 }
 
-pub async fn abort_generation(conv_id: String, req_id: String) -> Result<(), String> {
+/// 받던 답을 멈춘다. 서버가 임시 대화는 멈추지 못하므로, 데몬이 PC 쪽에서 막도록 임시 대화인지 알린다.
+pub async fn abort_generation(
+    conv_id: String,
+    req_id: String,
+    temporary: bool,
+) -> Result<(), String> {
     let body = serde_json::to_vec(&serde_json::json!({
         "conversation_id": conv_id,
         "request_id": req_id,
+        "temporary": temporary,
     }))
     .map_err(|e| e.to_string())?;
     let _: serde_json::Value = request_json("POST", "/v1/chat/abort", Some(&body)).await?;
@@ -2546,5 +2615,52 @@ mod tests {
         };
         let encoded = serde_json::to_string(&req).expect("ChatStreamRequest 직렬화");
         assert!(encoded.contains("\"agent_direct_message\":true"));
+    }
+
+    #[test]
+    fn subagent_activity_deserializes_and_defaults_when_omitted() {
+        let turn: ConversationTurn = serde_json::from_str(
+            r#"{
+                "subagents": [{
+                    "conversation_id": "sub_1",
+                    "title": "Researcher",
+                    "status_text": "Searching",
+                    "summary": "Found 3 docs",
+                    "thought_summary": "Comparing sources",
+                    "completed": true,
+                    "state": 2,
+                    "tool_activities": [{"id": "t1", "name": "search", "explanation": "web query"}]
+                }]
+            }"#,
+        )
+        .expect("ConversationTurn with subagents");
+        assert_eq!(turn.subagents.len(), 1);
+        assert_eq!(turn.subagents[0].conversation_id, "sub_1");
+        assert_eq!(turn.subagents[0].title, "Researcher");
+        assert!(turn.subagents[0].completed);
+        assert_eq!(turn.subagents[0].state, 2);
+        assert_eq!(turn.subagents[0].tool_activities.len(), 1);
+
+        let chunk: ChatStreamChunk = serde_json::from_str(
+            r#"{
+                "subagents": [{
+                    "conversation_id": "sub_2",
+                    "title": "Coder",
+                    "status_text": "Editing"
+                }]
+            }"#,
+        )
+        .expect("ChatStreamChunk with subagents");
+        assert_eq!(chunk.subagents.len(), 1);
+        assert_eq!(chunk.subagents[0].conversation_id, "sub_2");
+        assert!(!chunk.subagents[0].completed);
+
+        let legacy_turn: ConversationTurn =
+            serde_json::from_str(r#"{}"#).expect("legacy ConversationTurn");
+        assert!(legacy_turn.subagents.is_empty());
+
+        let legacy_chunk: ChatStreamChunk =
+            serde_json::from_str(r#"{}"#).expect("legacy ChatStreamChunk");
+        assert!(legacy_chunk.subagents.is_empty());
     }
 }

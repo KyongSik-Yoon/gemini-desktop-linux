@@ -670,6 +670,9 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				if len(ch.ToolActivities) > 0 {
 					final.ToolActivities = mergeToolActivities(final.ToolActivities, ch.ToolActivities)
 				}
+				if len(ch.Subagents) > 0 {
+					final.Subagents = proto.MergeSubagentActivities(final.Subagents, ch.Subagents)
+				}
 				if len(ch.Artifacts) > 0 {
 					final.Artifacts = mergeTurnArtifacts(final.Artifacts, ch.Artifacts)
 				}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -398,6 +399,30 @@ func TestCanParallelizeToolBatch(t *testing.T) {
 	}) {
 		t.Fatal("셸 명령이 포함된 배치는 순차 실행해야 함")
 	}
+	if !canParallelizeToolBatch([]proto.RemoteFunctionCall{
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "local_agent", "ToolName": "delegate_task"},
+		},
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "local_agent", "ToolName": "delegate_task"},
+		},
+	}) {
+		t.Fatal("local_agent delegate_task batches should run in parallel")
+	}
+	if canParallelizeToolBatch([]proto.RemoteFunctionCall{
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "local_agent", "ToolName": "delegate_task"},
+		},
+		{
+			Name: "client:execute_mcp",
+			Args: map[string]any{"ServerName": "git", "ToolName": "git_status"},
+		},
+	}) {
+		t.Fatal("non-local_agent execute_mcp calls must not be parallelized")
+	}
 }
 
 func TestExecuteRemoteToolsProactiveRetriesUntilSessionReady(t *testing.T) {
@@ -450,6 +475,100 @@ func TestExecuteRemoteToolsProactiveRetriesUntilSessionReady(t *testing.T) {
 	}
 	if got := attempts.Load(); got != 4 {
 		t.Fatalf("예상 연결 시도 횟수 불일치: got=%d want=4", got)
+	}
+}
+
+// 서버는 도구 호출을 다시 보내지 않는다. 스트림을 닫는 중에 온 호출을 버리면 답이 빈 채로 끝난다.
+func TestCallsArrivingWhileClosingAreAnsweredOnTheNextStream(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		closeBy    string // 첫 스트림을 닫게 하는 까닭
+		serverEOF  bool   // 서버가 첫 스트림을 스스로 끝냈는지
+		failSecond bool   // 두 번째 연결이 실패하는지
+	}{
+		{"유휴 복구 신호", "refresh", true, false},
+		{"240초 롤오버", "rollover", true, false},
+		{"지난 턴이 막 끝남", "complete", true, false},
+		{"서버가 스트림을 끝내지 않음", "refresh", false, false},
+		{"턴이 끝난 뒤 서버가 스트림을 끝내지 않음", "complete", false, false},
+		{"다음 연결이 한 번 실패함", "refresh", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var streams atomic.Int32
+			var failed atomic.Bool
+			refreshCh := make(chan struct{}, 1)
+			answered := make(chan string, 1)
+			cli, _ := newTestH2StreamClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.failSecond && streams.Load() == 1 && failed.CompareAndSwap(false, true) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				flusher := w.(http.Flusher)
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Trailer", "Grpc-Status")
+				w.WriteHeader(http.StatusOK)
+				flusher.Flush()
+				if _, err := ReadGRPCFrame(r.Body); err != nil {
+					return
+				}
+				n := streams.Add(1)
+				_ = writeGRPCResponseFrame(w, flusher, encodeConnectAck(n < 4, "c_closing"))
+				switch n {
+				case 1:
+					switch tc.closeBy {
+					case "refresh":
+						refreshCh <- struct{}{}
+					case "complete":
+						_ = writeGRPCResponseFrame(w, flusher, encodeSessionComplete("c_closing"))
+					}
+					_, _ = io.ReadAll(r.Body) // PC가 보내는 쪽을 닫을 때까지 기다린다
+					_ = writeGRPCResponseFrame(w, flusher, encodeToolCall("list_mcp", "", nil))
+					_ = writeGRPCResponseFrame(w, flusher, encodeToolCall("no_such_tool", "call_7", nil))
+					if !tc.serverEOF {
+						<-r.Context().Done()
+					}
+				case 2:
+					if result, err := ReadGRPCFrame(r.Body); err == nil {
+						answered <- string(result)
+					}
+				case 3: // 이미 답한 호출에 또 답하면 안 된다
+					_ = writeGRPCResponseFrame(w, flusher, encodeSessionComplete("c_closing"))
+					if extra, _ := io.ReadAll(r.Body); len(extra) > 0 {
+						t.Errorf("답을 한 번 더 보냄: %q", extra)
+					}
+				}
+				w.Header().Set("Grpc-Status", "0")
+			})
+			cli.rolloverInterval = 5 * time.Second
+			if tc.closeBy == "rollover" {
+				cli.rolloverInterval = 80 * time.Millisecond
+			}
+			cli.gracefulCloseTimeout = 300 * time.Millisecond
+			cli.gracefulReconnectDelay = 10 * time.Millisecond
+			cli.forcedReconnectDelay = 20 * time.Millisecond
+			cli.shortStreamThreshold = time.Millisecond
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var started sync.Map
+			err := cli.ExecuteRemoteToolsSessionWithHooks(ctx, "c_closing", "", SessionHooks{
+				RefreshCh: refreshCh,
+				OnToolEvent: func(ev ToolExecEvent) {
+					if ev.Phase == "started" {
+						if _, again := started.LoadOrStore(ev.ToolName, true); again {
+							t.Errorf("%s 를 두 번 실행함", ev.ToolName)
+						}
+					}
+				},
+			})
+			if err != nil || len(answered) != 1 {
+				t.Fatalf("닫는 중에 온 호출에 답하지 않음: err=%v", err)
+			}
+			if got := <-answered; !strings.Contains(got, "list_mcp") || !strings.Contains(got, "call_7") {
+				t.Errorf("닫는 중에 온 호출 둘에 모두 답해야 함: %q", got)
+			}
+		})
 	}
 }
 
