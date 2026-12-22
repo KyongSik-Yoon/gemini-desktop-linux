@@ -59,6 +59,8 @@ func TestComputerUseSettingsAndControlAPI(t *testing.T) {
 }
 
 func TestFastComputerUseLooksLikeAChat(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	cfg := &config.Config{DeviceID: "T"}
 	s := NewServer(cfg, nil, "") // Gemini 대화 연결이 없어도 된다
 	s.SetRemoteController(&fakeRemoteController{guard: computeruse.NewGuard(cfg, nil)})

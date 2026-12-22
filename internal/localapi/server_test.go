@@ -28,6 +28,8 @@ import (
 )
 
 func TestLocalAPIServerHealth(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	sock := filepath.Join(t.TempDir(), "test.sock")
 	cfg := &config.Config{
 		DeviceID:   "TEST-DEV-ID",
@@ -215,6 +217,8 @@ func TestEnrichGeneratedImagesRespectsPlaceholderCount(t *testing.T) {
 }
 
 func TestHandleFeedbackRequiresConversationID(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	srv := NewServer(&config.Config{}, nil, filepath.Join(t.TempDir(), "s.sock"))
 	req := httptest.NewRequest(http.MethodPost, "/v1/feedback", bytes.NewBufferString(`{"positive":true}`))
 	rec := httptest.NewRecorder()
@@ -430,6 +434,8 @@ func TestPreferencesAndNotebooksDeepCopy(t *testing.T) {
 }
 
 func TestLocalAPIServerRejectsActiveSocketTakeover(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	sock := filepath.Join(t.TempDir(), "active.sock")
 	cfg := &config.Config{DeviceID: "DEV-1", DeviceName: "Linux"}
 
@@ -468,6 +474,8 @@ func TestLocalAPIServerRejectsActiveSocketTakeover(t *testing.T) {
 }
 
 func TestDecodeJSONBodyLimitAndNilRobinGuards(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	srv := NewServer(&config.Config{
 		DeviceID:         "DEV-1",
 		DeviceName:       "Linux",
@@ -522,6 +530,8 @@ func TestDecodeJSONBodyLimitAndNilRobinGuards(t *testing.T) {
 }
 
 func TestProxyLibraryImageSanitizesNonImageContentType(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	srv := NewServer(&config.Config{}, nil, filepath.Join(t.TempDir(), "s.sock"))
 	srv.imgCache.Put("https://lh3.googleusercontent.com/evil", []byte("<script>alert(1)</script>"), "text/html; charset=utf-8")
 	srv.imgCache.Put("https://lh3.googleusercontent.com/svg", []byte("<svg/>"), "image/svg+xml")
@@ -819,6 +829,8 @@ func (f *fakeRemoteController) UpdateComputerUse(ctx context.Context, patch comp
 }
 
 func TestHandleEnsureRemoteSession(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	srv := NewServer(&config.Config{DeviceID: "DEV-REMOTE"}, nil, filepath.Join(t.TempDir(), "s.sock"))
 	ctrl := &fakeRemoteController{ch: make(chan robin.ToolExecEvent, 2)}
 	srv.SetRemoteController(ctrl)
@@ -898,6 +910,8 @@ func TestHandleChatStreamMonothreadAutoAttachesLocalDevice(t *testing.T) {
 }
 
 func TestHandleRemoteEventsSSEInitialStatusAndLiveTool(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	srv := NewServer(&config.Config{DeviceID: "DEV-REMOTE"}, nil, filepath.Join(t.TempDir(), "s.sock"))
 	ctrl := &fakeRemoteController{
 		status: RemoteStatusSnapshot{
