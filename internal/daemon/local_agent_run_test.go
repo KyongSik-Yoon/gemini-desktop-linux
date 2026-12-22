@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -440,6 +442,46 @@ func TestParentStoppedElsewhereStopsLocalAgents(t *testing.T) {
 			}
 			if got := len(f.abortedList()); (got == 1) != aborted || len(asked) != 0 {
 				t.Fatalf("aborted=%v인데 멈춘 수=%d, 더 물은 수=%d", aborted, got, len(asked))
+			}
+		})
+	}
+}
+
+func TestStopLocalAgentsEndsTheirRunningCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		abortErr error
+	}{{"서버도 멈춤", nil}, {"서버를 못 멈춤", errors.New("gRPC 오류 (status=14, msg=unavailable)")}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestLocalAgentDaemon(t, nil)
+			newFakeWorkers(d).abortErr = tc.abortErr
+			if _, err := delegate(d, 30*time.Millisecond, tools.LocalAgentRequest{Prompt: "busy"}); err != nil {
+				t.Fatalf("시작 실패: %v", err)
+			}
+			command := func(script string) string {
+				res := d.executor.ExecuteCall(context.Background(), tools.CallRequest{Name: "run_command", SessionID: "c_busy", Args: map[string]any{"command": script}}, false)
+				msg, _ := res.Response["error"].(string)
+				return msg
+			}
+			marker := filepath.Join(t.TempDir(), "started")
+			ended := make(chan string, 1)
+			go func() { ended <- command("touch " + marker + "; sleep 30") }()
+			waitUntil(t, "명령 시작", func() bool { _, err := os.Stat(marker); return err == nil })
+
+			if err := d.StopLocalAgents(t.Context(), "c_parent"); (err == nil) != (tc.abortErr == nil) {
+				t.Fatalf("멈춘 결과가 다름: %v", err)
+			}
+			select {
+			case msg := <-ended:
+				if !strings.HasPrefix(msg, "USER_STOPPED") {
+					t.Fatalf("돌던 명령이 멈췄다고 답해야 함: %q", msg)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("도우미가 돌리던 명령이 끝나지 않음")
+			}
+			// 서버가 멈추지 않았으면 도우미가 다음 단계를 부탁할 수 있으므로 계속 거절해야 한다.
+			if refused := strings.HasPrefix(command("true"), "USER_STOPPED"); refused != (tc.abortErr != nil) {
+				t.Fatalf("멈춘 뒤의 호출 거절=%v", refused)
 			}
 		})
 	}

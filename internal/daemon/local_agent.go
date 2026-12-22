@@ -26,7 +26,10 @@ const (
 	localAgentStopTimeout  = 15 * time.Second
 )
 
-var errLocalAgentStopped = errors.New("this worker was stopped by the user")
+var (
+	errLocalAgentStopped = errors.New("this worker was stopped by the user")
+	errLocalAgentSilent  = errors.New("the worker ended without an answer, so its task may not be done; check before you delegate it again")
+)
 
 // localAgentRun은 로컬 도우미에게 맡긴 일 하나다.
 //
@@ -520,7 +523,7 @@ func (d *Daemon) recoverLocalAgentTurn(ctx context.Context, run *localAgentRun, 
 
 	startedAt := time.Now()
 	stableText := ""
-	var stableSince time.Time
+	var stableSince, silentSince time.Time
 	for {
 		turns, err := d.doListConversationTurns(ctx, convID, 1, "")
 		if ctx.Err() != nil {
@@ -537,7 +540,17 @@ func (d *Daemon) recoverLocalAgentTurn(ctx context.Context, run *localAgentRun, 
 			if turn.Aborted {
 				return tools.LocalAgentResult{}, errLocalAgentStopped
 			}
-			if strings.TrimSpace(turn.ModelText) != "" {
+			if strings.TrimSpace(turn.ModelText) == "" {
+				// 서버는 답 한 글자 없이 턴을 끝내기도 한다. 끝난 턴은 더 기다려도 글이 생기지 않는다.
+				if turn.CompletenessState != proto.CompletenessComplete {
+					silentSince = time.Time{}
+				} else if silentSince.IsZero() {
+					silentSince = time.Now()
+				} else if time.Since(silentSince) >= settleDelay {
+					return tools.LocalAgentResult{}, errLocalAgentSilent
+				}
+			} else {
+				silentSince = time.Time{}
 				switch {
 				case turn.CompletenessState == proto.CompletenessComplete:
 					return d.localAgentResult(run), nil
@@ -620,7 +633,12 @@ func (d *Daemon) abortLocalAgent(ctx context.Context, run *localAgentRun, abortD
 	d.localAgentMu.Lock()
 	child, requestID := run.child, run.requestID
 	d.localAgentMu.Unlock()
+	// 서버가 멈춰도 이 PC에서 돌던 명령은 남으므로 먼저 끊는다. 서버를 멈추지 못했으면 도우미의 호출을 계속 거절한다.
+	d.StopConversation(child)
 	err := d.doAbortGeneration(ctx, child, requestID)
+	if err == nil {
+		d.ResumeConversation(child)
+	}
 	d.localAgentMu.Lock()
 	run.stopping, run.stopped = err == nil, err == nil
 	if run.abortDone == abortDone {

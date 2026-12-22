@@ -280,3 +280,30 @@ func TestLocalAgentCardStoppedWhenStreamExitsDuringAbort(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalAgentThatEndsWithoutAnAnswerFails(t *testing.T) {
+	d, _, cards := newCardTestDaemon(t)
+	d.streamQueryFn = func(_ context.Context, _ proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+		last := proto.ChatStreamChunk{ConversationID: "c_silent", RequestID: "r_silent"}
+		_ = onChunk(last)
+		return &last, nil
+	}
+	polls := 0
+	d.listTurnsFn = func(context.Context, string, int32, string) (*proto.ListConversationTurnsResult, error) {
+		turn := proto.ConversationTurn{RequestID: "r_silent", CompletenessState: proto.CompletenessPartial}
+		if polls++; polls > 3 { // 도는 동안의 빈 글은 끝난 것이 아니다
+			turn.CompletenessState = proto.CompletenessComplete
+		}
+		return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{turn}}, nil
+	}
+	_, err := delegate(d, 3*time.Second, tools.LocalAgentRequest{Prompt: "job"})
+	if !errors.Is(err, errLocalAgentSilent) || polls <= 3 {
+		t.Fatalf("글 없이 끝난 일은 실패로 끝나야 함: err=%v polls=%d", err, polls)
+	}
+	if d.runningLocalAgents() != 0 || len(d.getLocalAgentSem()) != 0 {
+		t.Fatal("끝난 도우미가 자리를 잡고 있음")
+	}
+	if got := cards.lines(); !strings.HasPrefix(got[len(got)-1], `c_silent done=true outcome="failed"`) {
+		t.Fatalf("카드도 끝나야 함: %v", got)
+	}
+}
