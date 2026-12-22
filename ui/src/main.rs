@@ -812,8 +812,6 @@ pub(crate) enum Message {
     FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
     SendElicitation(usize, usize),
-    ApproveActionCard(usize),
-    CancelActionCard(usize),
 
     // 노트북
     NewNotebook,
@@ -1543,7 +1541,11 @@ impl App {
             || last.elicitations.is_some()
             || !last.action_cards.is_empty()
             || last.awaiting_input;
-        !has_body || (last.raw_text.is_empty() && !last.awaiting_input)
+        let has_thinking_timeline = !last.thoughts.trim().is_empty()
+            || !last.status_text.is_empty()
+            || last.raw_text.is_empty();
+        let live_tool_running = !self.remote_status.current_tool.is_empty();
+        !has_body || ((has_thinking_timeline || live_tool_running) && !last.awaiting_input)
     }
 
     /// 현재 활성 메인 섹션에서 상단 2px 진행선을 띄울 수준의 로딩이 진행 중인지 판별한다.
@@ -4588,7 +4590,7 @@ impl App {
             }
             Message::ToggleMessageThoughts(idx) => {
                 if let Some(msg) = self.messages.get_mut(idx) {
-                    let cur = msg.thoughts_expanded.unwrap_or(true);
+                    let cur = msg.thoughts_expanded.unwrap_or(false);
                     msg.thoughts_expanded = Some(!cur);
                     self.text_selection.clear();
                 }
@@ -5304,26 +5306,7 @@ impl App {
                 }
                 self.dispatch_prompt(query, Vec::new())
             }
-            Message::ApproveActionCard(idx) => {
-                if self.is_streaming {
-                    return Task::none();
-                }
-                if let Some(msg) = self.messages.get_mut(idx) {
-                    msg.awaiting_input = false;
-                }
-                let prompt = t(self.locale, "승인하고 계속 진행해줘").to_string();
-                self.dispatch_prompt(prompt, Vec::new())
-            }
-            Message::CancelActionCard(idx) => {
-                if self.is_streaming {
-                    return Task::none();
-                }
-                if let Some(msg) = self.messages.get_mut(idx) {
-                    msg.awaiting_input = false;
-                }
-                let prompt = t(self.locale, "이 작업은 취소해줘").to_string();
-                self.dispatch_prompt(prompt, Vec::new())
-            }
+
             Message::DismissError => {
                 self.error_banner = None;
                 Task::none()
@@ -7609,11 +7592,8 @@ mod url_safety_tests {
         app.apply_chunk(&done_ch, true);
         assert!(!app.messages[1].awaiting_input);
 
-        app.messages[1].awaiting_input = true;
-        let _ = app.update(Message::ApproveActionCard(1));
-        assert!(!app.messages[1].awaiting_input);
-        assert!(app.is_streaming);
-        assert!(app.stream_started_at.is_some());
+        app.is_streaming = true;
+        app.stream_started_at = Some(std::time::Instant::now());
         app.cancel_active_stream();
         assert!(!app.is_streaming);
         assert!(app.stream_started_at.is_none());
@@ -8216,10 +8196,7 @@ mod url_safety_tests {
         assert_eq!(app.messages[1].tools_expanded, None);
         assert_eq!(app.messages[1].thoughts_expanded, None);
 
-        // 2) 사용자가 1번 모델은 도구 펼침, 사고 과정은 접었다 다시 펴서 명시적 펼침 상태로 만든다.
         let _ = app.update(Message::ToggleMessageTools(1));
-        let _ = app.update(Message::ToggleMessageThoughts(1));
-        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
         let _ = app.update(Message::ToggleMessageThoughts(1));
         let _ = app.update(Message::ToggleMessageTools(3));
         let _ = app.update(Message::ToggleMessageTools(5));
@@ -8276,7 +8253,7 @@ mod url_safety_tests {
     }
 
     #[test]
-    fn 사고과정은_기본으로_보이고_접힘_상태는_대화갱신_후에도_유지된다() {
+    fn 사고과정은_기본으로_접히고_펼침_상태는_대화갱신_후에도_유지된다() {
         use crate::ipc::{ConversationTurn, ListTurnsResponse};
 
         let make_turn = |req_id: &str, resp_id: &str| ConversationTurn {
@@ -8301,10 +8278,10 @@ mod url_safety_tests {
         ));
 
         assert_eq!(app.messages[1].thoughts_expanded, None);
-        assert!(app.messages[1].thoughts_expanded.unwrap_or(true));
+        assert!(!app.messages[1].thoughts_expanded.unwrap_or(false));
 
         let _ = app.update(Message::ToggleMessageThoughts(1));
-        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
 
         let _ = app.update(Message::TurnsLoaded(
             1,
@@ -8313,7 +8290,7 @@ mod url_safety_tests {
                 turns: vec![make_turn("r_1", "rc_1")],
             }),
         ));
-        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
     }
 
     #[test]
@@ -8799,6 +8776,77 @@ mod url_safety_tests {
         assert!(
             !app.text_selection.has_selection(),
             "reloading turns must clear chat selection"
+        );
+    }
+
+    #[test]
+    fn thought_steps_are_selectable_and_copyable() {
+        let (mut app, _) = App::new(true);
+        app.window_width = 1230.0;
+        app.window_height = 900.0;
+        app.active_conv_id = Some("c_thoughts_sel".into());
+        app.messages
+            .push(ChatMessage::user("Check thoughts".into(), Vec::new()));
+        let mut answer = ChatMessage::model(
+            "Final answer body".into(),
+            "UniqueThoughtStepAlpha\n\nUniqueThoughtStepBeta".into(),
+            "Gemini".into(),
+        );
+        answer.thoughts_expanded = Some(true);
+        app.messages.push(answer);
+
+        let copied = drag_and_copy(
+            &app,
+            iced::Point::new(300.0, 80.0),
+            iced::Point::new(1100.0, 500.0),
+        );
+        let joined = copied.join("\n");
+        assert!(
+            joined.contains("UniqueThoughtStepAlpha") && joined.contains("UniqueThoughtStepBeta"),
+            "thought steps must be selectable and copied, got: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_timer_ticks_with_text_and_thoughts_or_tool() {
+        let (mut app, _) = App::new(true);
+        app.main_window = Some(iced::window::Id::unique());
+        app.daemon_connecting = false;
+        app.conversations_loading = false;
+        app.is_streaming = true;
+        app.stream_started_at = Some(std::time::Instant::now());
+        app.messages.push(ChatMessage::model(
+            "I'm starting...".into(),
+            "Planning command".into(),
+            "Gemini".into(),
+        ));
+        assert!(
+            app.is_loading_visible(),
+            "Working for Ns must keep ticking when thoughts timeline is visible alongside text"
+        );
+
+        app.messages[0].thoughts.clear();
+        app.remote_status.current_tool = "run_command".into();
+        assert!(
+            app.is_loading_visible(),
+            "live tool running must keep ticking even after text arrives"
+        );
+    }
+
+    #[test]
+    fn thoughts_default_to_collapsed_until_toggled() {
+        let (mut app, _) = App::new(true);
+        app.messages.push(ChatMessage::model(
+            "Done".into(),
+            "Step one".into(),
+            "Gemini".into(),
+        ));
+        assert_eq!(app.messages[0].thoughts_expanded, None);
+        let _ = app.update(Message::ToggleMessageThoughts(0));
+        assert_eq!(
+            app.messages[0].thoughts_expanded,
+            Some(true),
+            "first toggle from default collapsed state should expand thoughts"
         );
     }
 }

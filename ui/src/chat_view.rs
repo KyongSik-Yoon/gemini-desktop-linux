@@ -1644,7 +1644,7 @@ impl App {
                 };
                 let thinking_live = is_streaming_here && msg.raw_text.is_empty();
                 let show_thinking_timeline = !thoughts_text.is_empty() || thinking_live;
-                let show_thoughts = msg.thoughts_expanded.unwrap_or(true);
+                let show_thoughts = msg.thoughts_expanded.unwrap_or(false);
                 if show_thinking_timeline {
                     let elapsed_secs = if is_streaming_here {
                         self.stream_started_at
@@ -1721,6 +1721,12 @@ impl App {
                             text_primary.b,
                             pulse,
                         );
+                        let sel_color = Color::from_rgba(
+                            pal.accent.r,
+                            pal.accent.g,
+                            pal.accent.b,
+                            if pal.is_dark { 0.34 } else { 0.24 },
+                        );
                         let mut steps_col = column![].spacing(8).width(Fill);
                         let last_step_idx = steps.len().saturating_sub(1);
                         for (step_idx, step) in steps.iter().enumerate() {
@@ -1748,7 +1754,7 @@ impl App {
                             steps_col = steps_col.push(
                                 row![
                                     step_icon,
-                                    text(*step)
+                                    selectable_text(*step, self.text_selection.clone(), sel_color)
                                         .size(13.0)
                                         .line_height(text::LineHeight::Relative(1.5))
                                         .color(if is_active_step {
@@ -2193,32 +2199,19 @@ impl App {
                     }
 
                     if has_action_card {
-                        let accent = pal.accent;
-                        let accent_soft = pal.accent_soft;
-                        let card_bg = if active_awaiting_input {
-                            Color::from_rgba(warning.r, warning.g, warning.b, 0.10)
-                        } else {
-                            bg_thought
-                        };
-                        let card_border = if active_awaiting_input {
-                            Color::from_rgba(warning.r, warning.g, warning.b, 0.38)
-                        } else {
-                            border_subtle
-                        };
-                        let badge_color = if active_awaiting_input {
-                            warning
-                        } else {
-                            accent
-                        };
                         let title_label = if active_awaiting_input {
-                            t(loc, "작업 승인 대기 중")
+                            t(loc, "답변 대기 중")
                         } else {
-                            t(loc, "작업 승인 요청")
+                            t(loc, "작업 카드")
                         };
-
-                        let mut card_col = column![
+                        let body_label = if active_awaiting_input {
+                            t(loc, "계속하려면 답변을 입력해 주세요.")
+                        } else {
+                            t(loc, "이 턴에 작업 카드가 포함되어 있습니다.")
+                        };
+                        let card_col = column![
                             row![
-                                Icon::Flag.view(16.0, badge_color),
+                                Icon::Flag.view(16.0, text_muted),
                                 text(title_label)
                                     .size(14.0)
                                     .font(font_semibold())
@@ -2226,121 +2219,25 @@ impl App {
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
-                            text(t(
-                                loc,
-                                if active_awaiting_input {
-                                    "Gemini가 요청한 작업을 실행하기 전에 사용자 확인을 기다리고 있습니다."
-                                } else {
-                                    "이 턴에서 작업 확인을 요청했습니다."
-                                }
-                            ))
-                            .size(13.5)
-                            .line_height(text::LineHeight::Relative(1.5))
-                            .color(text_secondary)
-                            .wrapping(text::Wrapping::WordOrGlyph),
+                            text(body_label)
+                                .size(13.5)
+                                .line_height(text::LineHeight::Relative(1.5))
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph),
                         ]
                         .spacing(8)
                         .width(Fill);
-
-                        if active_awaiting_input && !visible_tools.is_empty() {
-                            let n = visible_tools.len();
-                            let pending_label = match loc {
-                                crate::i18n::Locale::Ko => format!("대기 중인 도구 호출 {n}건"),
-                                crate::i18n::Locale::En => format!(
-                                    "{n} pending tool {}",
-                                    if n == 1 { "call" } else { "calls" }
-                                ),
-                                crate::i18n::Locale::Ja => format!("保留中のツール呼び出し {n}件"),
-                                crate::i18n::Locale::Zh => format!("待处理的工具调用 {n} 项"),
-                            };
-                            card_col = card_col.push(
-                                text(pending_label)
-                                    .size(12.5)
-                                    .font(font_medium())
-                                    .color(badge_color),
-                            );
-                        }
-
-                        if active_awaiting_input && !is_streaming_here {
-                            let approve_btn = button(
-                                row![
-                                    Icon::Check.view(14.0, accent),
-                                    text(t(loc, "승인 후 계속"))
-                                        .size(13.0)
-                                        .font(font_medium())
-                                        .color(accent),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center),
-                            )
-                            .on_press(Message::ApproveActionCard(idx))
-                            .padding([8, 14])
-                            .style(move |_, status| {
-                                let hovered = matches!(status, button::Status::Hovered);
-                                button::Style {
-                                    background: Some(Background::Color(if hovered {
-                                        Color::from_rgba(accent.r, accent.g, accent.b, 0.22)
-                                    } else {
-                                        accent_soft
-                                    })),
-                                    text_color: accent,
-                                    border: Border {
-                                        radius: 10.0.into(),
-                                        width: 1.0,
-                                        color: Color::from_rgba(accent.r, accent.g, accent.b, 0.45),
-                                    },
-                                    ..button::Style::default()
-                                }
-                            });
-
-                            let cancel_btn = button(
-                                row![
-                                    Icon::Close.view(14.0, text_secondary),
-                                    text(t(loc, "취소"))
-                                        .size(13.0)
-                                        .font(font_medium())
-                                        .color(text_primary),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center),
-                            )
-                            .on_press(Message::CancelActionCard(idx))
-                            .padding([8, 14])
-                            .style(move |_, status| {
-                                let hovered = matches!(status, button::Status::Hovered);
-                                button::Style {
-                                    background: Some(Background::Color(if hovered {
-                                        bg_hover
-                                    } else {
-                                        bg_chip
-                                    })),
-                                    text_color: text_primary,
-                                    border: Border {
-                                        radius: 10.0.into(),
-                                        width: 1.0,
-                                        color: border_subtle,
-                                    },
-                                    ..button::Style::default()
-                                }
-                            });
-
-                            card_col = card_col.push(
-                                row![approve_btn, cancel_btn]
-                                    .spacing(8)
-                                    .align_y(Alignment::Center),
-                            );
-                        }
 
                         content = content.push(
                             container(card_col)
                                 .padding([14, 16])
                                 .width(Fill)
                                 .style(move |_| container::Style {
-                                    background: Some(Background::Color(card_bg)),
+                                    background: Some(Background::Color(bg_thought)),
                                     border: Border {
                                         radius: 14.0.into(),
                                         width: 1.0,
-                                        color: card_border,
+                                        color: border_subtle,
                                     },
                                     ..container::Style::default()
                                 }),

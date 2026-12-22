@@ -471,4 +471,13 @@ func TestMergeStreamThoughtsHandlesSubstringAndInterleavedSteps(t *testing.T) {
 	if updated != wantUpdated || updatedDelta != "" {
 		t.Fatalf("interleaved cumulative thought mismatch: next=%q delta=%q", updated, updatedDelta)
 	}
+
+	sharedHeading, sharedDelta := mergeStreamThoughts(
+		"**Plan**\n\nI will read the file",
+		"**Plan**\n\nReading a.txt now",
+	)
+	wantShared := "**Plan**\n\nI will read the file\n\nReading a.txt now"
+	if sharedHeading != wantShared || sharedDelta != "\n\nReading a.txt now" {
+		t.Fatalf("shared heading reordered steps: next=%q delta=%q want=%q", sharedHeading, sharedDelta, wantShared)
+	}
 }

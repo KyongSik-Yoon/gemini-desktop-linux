@@ -1940,30 +1940,19 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "アプリ名を検索",
             "搜索应用",
         ),
-        "작업 승인 대기 중" => ("Approval required", "承認待ち", "等待批准"),
-        "작업 승인 요청" => ("Action approval", "アクション承認", "操作批准"),
-        "Gemini가 요청한 작업을 실행하기 전에 사용자 확인을 기다리고 있습니다." => (
-            "Gemini paused before running the requested actions and is waiting for your confirmation.",
-            "Geminiはリクエストされたアクションを実行する前に確認を待っています。",
-            "Gemini 在执行请求的操作前已暂停，正在等待您的确认。",
+        "답변 대기 중" => ("Waiting for your reply", "返信待ち", "等待您的回复"),
+        "계속하려면 답변을 입력해 주세요." => (
+            "Reply to continue this turn.",
+            "続行するには返信を入力してください。",
+            "请回复以继续此轮对话。",
         ),
-        "이 턴에서 작업 확인을 요청했습니다." => (
-            "This turn requested action confirmation.",
-            "このターンでアクション確認がリクエストされました。",
-            "此轮对话请求了操作确认。",
+        "작업 카드" => ("Action card", "アクションカード", "操作卡片"),
+        "이 턴에 작업 카드가 포함되어 있습니다." => (
+            "This turn included an action card.",
+            "このターンにはアクションカードが含まれています。",
+            "此轮对话包含操作卡片。",
         ),
         "생각하는 중" => ("Thinking", "思考中", "思考中"),
-        "승인 후 계속" => ("Approve & continue", "承認して続行", "批准并继续"),
-        "승인하고 계속 진행해줘" => (
-            "Approve and continue.",
-            "承認して続行してください。",
-            "批准并继续。",
-        ),
-        "이 작업은 취소해줘" => (
-            "Cancel this action.",
-            "この操作をキャンセルしてください。",
-            "取消此操作。",
-        ),
 
         _ => return None,
     };
@@ -2011,8 +2000,8 @@ mod tests {
             "화면 테마",
             "언어",
             "허용 폴더",
-            "작업 승인 대기 중",
-            "승인 후 계속",
+            "답변 대기 중",
+            "작업 카드",
         ] {
             assert_eq!(t(Locale::Ko, key), key);
             assert_ne!(t(Locale::En, key), key, "missing EN for {key}");

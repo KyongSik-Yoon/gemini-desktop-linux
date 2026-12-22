@@ -933,3 +933,15 @@ func TestExtractActionCardsHandlesPunctuationAndParentheses(t *testing.T) {
 		t.Fatalf("unexpected cards for markdown link: %+v", cardsLink)
 	}
 }
+
+func TestExtractActionCardsPreservesBlankLinesInsideCodeBlocks(t *testing.T) {
+	raw := "Intro\n\n\n\n```python\na = 1\n\n\n\nb = 2\n```\n\n\n\nhttp://googleusercontent.com/action_card_content/42\n"
+	cleaned, cards := extractActionCards(raw)
+	if len(cards) != 1 || cards[0].ID != "42" {
+		t.Fatalf("unexpected cards: %+v", cards)
+	}
+	want := "Intro\n\n```python\na = 1\n\n\n\nb = 2\n```"
+	if cleaned != want {
+		t.Fatalf("code block blank lines altered:\ngot:  %q\nwant: %q", cleaned, want)
+	}
+}

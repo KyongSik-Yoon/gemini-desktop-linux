@@ -760,37 +760,36 @@ fn action_card_click_and_state_guards() {
             Size::new(WINDOW.0, WINDOW.1),
             app.view(window::Id::unique()),
         );
-        sim.click("Approve & continue")
-            .expect("click Approve & continue");
-        let msgs: Vec<crate::Message> = sim.into_messages().collect();
-        assert!(msgs
-            .iter()
-            .any(|m| matches!(m, crate::Message::ApproveActionCard(1))));
-        for m in msgs {
-            let _ = app.update(m);
-        }
-        assert!(!app.messages[1].awaiting_input);
-        assert!(app.is_streaming);
+        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("Approval required").is_err());
+        assert!(sim.find("Approve & continue").is_err());
+        assert!(sim.find("Cancel").is_err());
+        assert!(sim.find("2 pending tool calls").is_err());
     }
 
-    let mut cancel_app = sample_app(ThemeMode::Dark);
-    sample_action_card_chat(&mut cancel_app, true);
+    let mut question_only = sample_app(ThemeMode::Dark);
+    question_only.locale = Locale::En;
+    question_only.active_conv_id = Some("c_question".into());
+    question_only
+        .messages
+        .push(ChatMessage::user("Write a poem".into(), Vec::new()));
+    let mut question_answer = ChatMessage::model(
+        "Which color would you like, red or blue?".into(),
+        String::new(),
+        "Gemini 3 Pro".into(),
+    );
+    question_answer.awaiting_input = true;
+    question_only.messages.push(question_answer);
     {
         let mut sim = Simulator::with_size(
             settings(),
             Size::new(WINDOW.0, WINDOW.1),
-            cancel_app.view(window::Id::unique()),
+            question_only.view(window::Id::unique()),
         );
-        sim.click("Cancel").expect("click Cancel");
-        let msgs: Vec<crate::Message> = sim.into_messages().collect();
-        assert!(msgs
-            .iter()
-            .any(|m| matches!(m, crate::Message::CancelActionCard(1))));
-        for m in msgs {
-            let _ = cancel_app.update(m);
-        }
-        assert!(!cancel_app.messages[1].awaiting_input);
-        assert!(cancel_app.is_streaming);
+        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("Approval required").is_err());
+        assert!(sim.find("Approve & continue").is_err());
+        assert!(sim.find("Cancel").is_err());
     }
 
     let mut resolved = sample_app(ThemeMode::Dark);
@@ -801,8 +800,10 @@ fn action_card_click_and_state_guards() {
             Size::new(WINDOW.0, WINDOW.1),
             resolved.view(window::Id::unique()),
         );
-        assert!(sim.click("Approve & continue").is_err());
-        assert!(sim.click("Cancel").is_err());
+        assert!(sim.find("Action card").is_ok());
+        assert!(sim.find("Action approval").is_err());
+        assert!(sim.find("Approve & continue").is_err());
+        assert!(sim.find("Cancel").is_err());
     }
 
     let mut err_app = sample_app(ThemeMode::Dark);

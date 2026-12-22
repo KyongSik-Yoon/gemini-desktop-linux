@@ -785,8 +785,8 @@ func mergeStreamThoughts(prev, incoming string) (string, string) {
 		return prev, ""
 	}
 
-	if len(prevParts) > 0 && strings.HasPrefix(incoming, prevParts[0]) && incoming != prevParts[0] {
-		prevParts[0] = incoming
+	if len(incomingParts) == 1 && len(prevParts) > 0 && strings.HasPrefix(incomingParts[0], prevParts[0]) && incomingParts[0] != prevParts[0] {
+		prevParts[0] = incomingParts[0]
 		return strings.Join(prevParts, "\n\n"), ""
 	}
 

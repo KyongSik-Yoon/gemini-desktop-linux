@@ -1048,7 +1048,9 @@ func extractActionCards(raw string) (string, []ActionCard) {
 	if len(cards) == 0 {
 		return raw, nil
 	}
-	cleaned = excessiveNewlinesRe.ReplaceAllString(cleaned, "\n\n")
+	cleaned, _ = replaceOutsideCodeWithRanges(cleaned, markdownCodeRanges(cleaned), excessiveNewlinesRe, func(_ string, _ []string) string {
+		return "\n\n"
+	})
 	cleaned = strings.TrimSpace(cleaned)
 	return cleaned, cards
 }

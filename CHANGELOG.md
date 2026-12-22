@@ -14,6 +14,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ### Fixes & Polish
 
+- **Action Card Placeholders and Progress Timeline**: Raw `googleusercontent.com/action_card_content/...` placeholder URLs are now hidden and shown as a neutral card (or a neutral "Waiting for your reply" notice when Gemini pauses for your reply), and thought progress is displayed as a collapsible step timeline with elapsed time.
 - **Windows Stay Open When You Click Inside Them**: Clicking an empty spot inside the canvas preview, search, settings, or debug information window no longer closes it, and you can start a drag from an empty spot in the canvas to select text. Click outside the window or use its close button to close it.
 - **File Edits From Gemini No Longer Hit the Wrong Place**: When Gemini works on your files, creating a file no longer silently replaces one that already exists, a replacement stays inside the lines Gemini named, and "replace all" replaces every match. Editing several places in one step used to report success without changing anything; it now works, and if any part cannot be applied, the file is left untouched and Gemini is told why.
 - **Commands Run in the Folder Gemini Picks**: Commands from Gemini now start in the working folder it asked for instead of always starting in your first connected folder, and file paths such as `$HOME/notes.txt` are understood. Reading and editing files is still limited to your connected folders.
