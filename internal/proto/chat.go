@@ -332,6 +332,8 @@ type ConversationTurn struct {
 	CollapsedBrowsers []CollapsedBrowserBlock `json:"collapsed_browsers,omitempty"`
 	Aborted           bool                    `json:"aborted,omitempty"`
 	TimestampUnix     int64                   `json:"timestamp_unix"`
+	// TargetDeviceID는 이 턴의 도구가 실행될 기기다. 화면에 쓰지 않는 기기 식별자라 JSON으로 내보내지 않는다.
+	TargetDeviceID string `json:"-"`
 }
 
 // ResponseSegmentBreak는 Gemini 1.153 ROBINBlockNode #67 응답 세그먼트 구분자다.
@@ -423,6 +425,14 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 							if q.WireType == WireBytes {
 								t.UserAttachments = append(t.UserAttachments, decodeSavedUserAttachments(q.Bytes)...)
 							}
+						}
+					}
+				}
+				if r.Num == 8 && r.WireType == WireBytes { // SavedRemoteDeviceTarget
+					df, _ := ParseFields(r.Bytes)
+					for _, d := range df {
+						if d.Num == 1 && d.WireType == WireBytes {
+							t.TargetDeviceID = strings.TrimSpace(string(d.Bytes))
 						}
 					}
 				}
@@ -1336,6 +1346,12 @@ func (a RemoteToolActivity) IsClientTool() bool {
 	return a.Namespace == "client"
 }
 
+// CanCheckArrival은 이 호출이 PC에 도착했는지를 호출 ID로 확인할 수 있는지 반환한다.
+// 서버는 list_mcp·execute_mcp를 PC로 보낼 때 ID를 비우므로, 도착했어도 ID로는 찾을 수 없다.
+func (a RemoteToolActivity) CanCheckArrival() bool {
+	return a.IsClientTool() && a.ID != "" && a.ToolName != "list_mcp" && a.ToolName != "execute_mcp"
+}
+
 // ChatStreamChunk는 ProcessQuery 스트림에서 디코딩된 단일 응답 이벤트다.
 type ChatStreamChunk struct {
 	Type              string               `json:"type"` // initial, identifiers, data, end_of_data, half_close
@@ -1503,6 +1519,30 @@ func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity, []Su
 	return statusText, activities, subagents
 }
 
+// decodeRemyToolIdentity는 도구 식별 서브메시지에서 네임스페이스와 도구 이름을 꺼낸다.
+// 실서버는 두 값을 한 겹 더 감싸 보낸다: 1 { 1: namespace, 2: tool_name }.
+func decodeRemyToolIdentity(data []byte) (namespace, toolName string) {
+	fields, _ := ParseFields(data)
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 1:
+			// 감싼 메시지는 1번 칸의 태그(줄바꿈 글자)로 시작하므로 이름 글자와 헷갈리지 않는다.
+			if len(f.Bytes) > 0 && f.Bytes[0] == '\n' {
+				if _, err := ParseFields(f.Bytes); err == nil {
+					return decodeRemyToolIdentity(f.Bytes)
+				}
+			}
+			namespace = strings.TrimSpace(string(f.Bytes))
+		case 2:
+			toolName = strings.TrimSpace(string(f.Bytes))
+		}
+	}
+	return namespace, toolName
+}
+
 func cleanToolStatusText(raw, toolName string) string {
 	s := strings.ReplaceAll(raw, "{tool_logo_placeholder}", "")
 	if toolName != "" {
@@ -1629,19 +1669,8 @@ func decodeRemyToolCall(data []byte) (RemoteToolActivity, bool) {
 			act.Action = string(tf.Bytes)
 		case 5:
 			act.Name = strings.TrimSpace(string(tf.Bytes))
-		case 8:
-			sub, _ := ParseFields(tf.Bytes)
-			for _, sf := range sub {
-				if sf.WireType != WireBytes {
-					continue
-				}
-				switch sf.Num {
-				case 1:
-					act.Namespace = strings.TrimSpace(string(sf.Bytes))
-				case 2:
-					act.ToolName = strings.TrimSpace(string(sf.Bytes))
-				}
-			}
+		case 8: // 도구 식별 서브메시지
+			act.Namespace, act.ToolName = decodeRemyToolIdentity(tf.Bytes)
 		case 9:
 			if act.ID == "" {
 				act.ID = string(tf.Bytes)

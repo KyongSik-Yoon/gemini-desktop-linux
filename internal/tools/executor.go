@@ -125,6 +125,7 @@ type Executor struct {
 	onFoldersChanged  func()
 	computerUse       *computeruse.Guard
 	chrome            *chrome.Controller
+	stops             stopGate
 	localAgentRunner  LocalAgentRunner
 	localAgentTimeout time.Duration
 
@@ -577,8 +578,13 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 		out         map[string]any
 		attachments []scotty.BlobAttachment
 		uiState     string
-		err         error
 	)
+	ctx, done, err := e.stops.begin(ctx, call.SessionID)
+	if err != nil {
+		res.Response = map[string]any{"error": err.Error()}
+		return res
+	}
+	defer done()
 	if actions, ok := computerActionsArgs(cleanName, call.Args); ok {
 		out, attachments, uiState, err = runComputerActions(ctx, actions, skipPostScreenshot, e.stepFor(call.SessionID), e.awaitFront, nil)
 	} else if web, ok := webActionsArgs(cleanName, call.Args); ok {
@@ -589,6 +595,9 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 		out, attachments, uiState, err = e.runComputerUse(ctx, call.SessionID, cleanName, call.Args, skipPostScreenshot)
 	} else {
 		out, attachments, uiState, err = e.dispatch(ctx, cleanName, call.Args)
+	}
+	if cause := context.Cause(ctx); errors.Is(cause, computeruse.ErrStopped) {
+		err = cause
 	}
 	if err != nil {
 		res.Response = map[string]any{"error": err.Error()}

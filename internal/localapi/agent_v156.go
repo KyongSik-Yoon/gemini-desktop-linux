@@ -43,13 +43,7 @@ func (s *Server) handleGetAgentMonothread(w http.ResponseWriter, r *http.Request
 		parentConvID = convID
 	}
 	s.attachSubagents(parentConvID, res.Turns)
-	if s.remoteCtrl != nil && res.ConversationID != "" {
-		for i := range res.Turns {
-			if len(res.Turns[i].ToolActivities) > 0 {
-				s.remoteCtrl.AnnotateToolActivities(res.ConversationID, res.Turns[i].ToolActivities)
-			}
-		}
-	}
+	s.annotateSavedTurns(res.ConversationID, res.Turns)
 	writeJSON(w, http.StatusOK, res)
 }
 

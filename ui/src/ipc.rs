@@ -1586,10 +1586,16 @@ pub async fn add_conversation_to_notebook(
     Ok(())
 }
 
-pub async fn abort_generation(conv_id: String, req_id: String) -> Result<(), String> {
+/// 받던 답을 멈춘다. 서버가 임시 대화는 멈추지 못하므로, 데몬이 PC 쪽에서 막도록 임시 대화인지 알린다.
+pub async fn abort_generation(
+    conv_id: String,
+    req_id: String,
+    temporary: bool,
+) -> Result<(), String> {
     let body = serde_json::to_vec(&serde_json::json!({
         "conversation_id": conv_id,
         "request_id": req_id,
+        "temporary": temporary,
     }))
     .map_err(|e| e.to_string())?;
     let _: serde_json::Value = request_json("POST", "/v1/chat/abort", Some(&body)).await?;

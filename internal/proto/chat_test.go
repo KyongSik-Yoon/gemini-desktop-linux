@@ -148,6 +148,10 @@ func TestDecodeConversationTurnRichFields(t *testing.T) {
 
 	savedReq := NewBuilder()
 	savedReq.AppendMessage(1, uq.Bytes())
+	target := NewBuilder() // SavedRemoteDeviceTarget
+	target.AppendString(1, "DEV-TARGET")
+	target.AppendString(2, "linux-box")
+	savedReq.AppendMessage(8, target.Bytes())
 
 	// Canvas 아티팩트 (ModelResponse.f13)
 	artMeta := NewBuilder()
@@ -218,6 +222,12 @@ func TestDecodeConversationTurnRichFields(t *testing.T) {
 	}
 	if !got.IsScheduledRun || got.ScheduledTitle != "일일 브리핑" || !got.Aborted {
 		t.Fatalf("예약/중단 메타 디코딩 불일치: sched=%v title=%q aborted=%v", got.IsScheduledRun, got.ScheduledTitle, got.Aborted)
+	}
+	if got.TargetDeviceID != "DEV-TARGET" {
+		t.Fatalf("턴이 향한 기기 디코딩 불일치: %q", got.TargetDeviceID)
+	}
+	if raw, err := json.Marshal(got); err != nil || strings.Contains(string(raw), "DEV-TARGET") {
+		t.Fatalf("기기 식별자가 JSON으로 새어 나감: %s (err=%v)", raw, err)
 	}
 }
 
@@ -747,5 +757,57 @@ func TestDecodeSubagentActivitiesAndMerge(t *testing.T) {
 	)
 	if len(merged) != 1 || merged[0].Title != "Alpha" || merged[0].StatusText != "Running" || merged[0].Summary != "Done" || !merged[0].Completed || len(merged[0].ToolActivities) != 2 {
 		t.Fatalf("MergeSubagentActivities mismatch: %+v", merged)
+	}
+}
+
+// 실서버는 도구 식별값을 한 겹 더 감싸 보낸다: f8 { 1: { 1: namespace, 2: tool_name } }.
+func TestDecodeRemyToolCallWrappedIdentity(t *testing.T) {
+	remy := NewBuilder()
+	for _, tool := range [][3]string{
+		{"client", "write_to_file", "call_1"},
+		{"google", "search", "call_2"},
+	} {
+		id := NewBuilder()
+		id.AppendString(1, tool[0])
+		id.AppendString(2, tool[1])
+		wrapped := NewBuilder()
+		wrapped.AppendMessage(1, id.Bytes())
+
+		call := NewBuilder()
+		call.AppendString(5, "도구")
+		call.AppendMessage(8, wrapped.Bytes())
+		call.AppendString(10, tool[2])
+		remy.AppendMessage(1, call.Bytes())
+	}
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	_, _, acts, _ := decodeStatusUpdateResponseDetail(status.Bytes())
+	if len(acts) != 2 {
+		t.Fatalf("도구 활동 2건 기대: %+v", acts)
+	}
+	if a := acts[0]; a.ID != "call_1" || a.Namespace != "client" || a.ToolName != "write_to_file" || !a.IsClientTool() {
+		t.Fatalf("client 도구 디코딩 불일치: %+v", a)
+	}
+	if a := acts[1]; a.ID != "call_2" || a.Namespace != "google" || a.ToolName != "search" || a.IsClientTool() {
+		t.Fatalf("서버 도구 디코딩 불일치: %+v", a)
+	}
+}
+
+func TestCanCheckArrivalNeedsCallIDThatReachesPC(t *testing.T) {
+	for _, tc := range []struct {
+		act  RemoteToolActivity
+		want bool
+	}{
+		{RemoteToolActivity{ID: "call_1", Namespace: "client", ToolName: "view_file"}, true},
+		{RemoteToolActivity{ID: "", Namespace: "client", ToolName: "view_file"}, false},
+		{RemoteToolActivity{ID: "call_1", Namespace: "google", ToolName: "search"}, false},
+		// 서버가 PC로 보낼 때 ID를 비우는 도구
+		{RemoteToolActivity{ID: "call_1", Namespace: "client", ToolName: "list_mcp"}, false},
+		{RemoteToolActivity{ID: "call_1", Namespace: "client", ToolName: "execute_mcp"}, false},
+	} {
+		if got := tc.act.CanCheckArrival(); got != tc.want {
+			t.Errorf("CanCheckArrival(%+v) = %v, want %v", tc.act, got, tc.want)
+		}
 	}
 }
