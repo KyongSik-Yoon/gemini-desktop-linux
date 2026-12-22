@@ -38,7 +38,7 @@ type subagentCards struct {
 	mu        sync.Mutex
 	list      []*subagentCard        // 연 순서
 	live      map[string]*cardStream // 부모 대화 → 지금 앱으로 나가는 답
-	temporary map[string]struct{}    // 앱에서 시작한 임시 대화
+	temporary map[string]struct{}    // 이 PC에서 시작한 임시 대화
 }
 
 type subagentCard struct {
@@ -342,6 +342,12 @@ func (cs *cardStream) close() []proto.SubagentActivity {
 	return subs
 }
 
+func (c *subagentCards) markTemporary(convID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.temporary[convID] = struct{}{}
+}
+
 // OpenSubagentCard는 도우미를 부를 때마다 부모의 이번 턴에 카드를 연다.
 func (s *Server) OpenSubagentCard(parentConvID, childConvID, title string, restart bool) {
 	s.cards.open(parentConvID, childConvID, title, restart)
@@ -350,7 +356,7 @@ func (s *Server) OpenSubagentCard(parentConvID, childConvID, title string, resta
 // UpdateSubagentCard는 도우미의 새 소식을 카드에 적는다.
 func (s *Server) UpdateSubagentCard(act proto.SubagentActivity) { s.cards.update(act) }
 
-// IsTemporaryConversation은 앱이 임시 대화로 시작한 대화인지 알려 준다.
+// IsTemporaryConversation은 이 PC에서 임시 대화로 시작한 대화인지 알려 준다. 휴대폰에서 시작한 임시 대화는 알 수 없다.
 func (s *Server) IsTemporaryConversation(convID string) bool {
 	s.cards.mu.Lock()
 	defer s.cards.mu.Unlock()

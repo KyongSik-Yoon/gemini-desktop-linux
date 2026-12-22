@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1464,7 +1466,7 @@ func TestBridgeServerLocalSessionProactiveAndFallback(t *testing.T) {
 		srv.daemonSocketPath = ""
 
 		var ensured []string
-		srv.ensureLocalSession = func(_ context.Context, routingKey string) bool {
+		srv.ensureLocalSession = func(_ context.Context, routingKey string, _ bool) bool {
 			ensured = append(ensured, routingKey)
 			return true
 		}
@@ -1503,7 +1505,7 @@ func TestBridgeServerLocalSessionProactiveAndFallback(t *testing.T) {
 		srv := NewBridgeServer(fb, func() (*config.Config, error) { return cfg, nil })
 		srv.daemonSocketPath = ""
 		srv.checkLocalDaemon = func(_ context.Context) bool { return true }
-		srv.ensureLocalSession = func(_ context.Context, routingKey string) bool {
+		srv.ensureLocalSession = func(_ context.Context, routingKey string, _ bool) bool {
 			select {
 			case ensuredCh <- routingKey:
 			default:
@@ -1579,4 +1581,48 @@ func TestBridgeServerLocalSessionProactiveAndFallback(t *testing.T) {
 			t.Fatalf("킬스위치 적용 실패: %+v", fb.lastParams)
 		}
 	})
+}
+
+func TestBridgeTellsTheDaemonAboutATemporaryChat(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies := make(chan string, 1)
+	daemon := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/remote/sessions/ensure" {
+			body, _ := io.ReadAll(r.Body)
+			bodies <- string(body)
+		}
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})}
+	go func() { _ = daemon.Serve(ln) }()
+	defer daemon.Close()
+
+	for _, temporary := range []bool{true, false} {
+		told := ""
+		fb := &fakeBridgeBackend{
+			streamFn: func(_ context.Context, _ proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+				_ = onChunk(proto.ChatStreamChunk{Type: "identifiers", ConversationID: "c_new"})
+				select {
+				case told = <-bodies:
+				case <-time.After(3 * time.Second):
+				}
+				return &proto.ChatStreamChunk{Type: "done", Text: "ok", ConversationID: "c_new"}, nil
+			},
+		}
+		srv := NewBridgeServer(fb, func() (*config.Config, error) {
+			return &config.Config{DeviceID: "dev-local", DeviceName: "linux-box"}, nil
+		})
+		srv.daemonSocketPath = sock
+		srv.checkLocalDaemon = func(context.Context) bool { return true }
+		resp := runBridgeRPC(t, srv, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"비밀","temporary":%v}}}`, temporary))
+		if resp.Error != nil {
+			t.Fatalf("run 오류: %+v", resp.Error)
+		}
+		if want := fmt.Sprintf(`{"routing_key":"c_new","temporary":%v}`, temporary); told != want {
+			t.Fatalf("데몬이 들은 말: got=%q want=%q", told, want)
+		}
+	}
 }

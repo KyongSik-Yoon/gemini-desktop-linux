@@ -854,6 +854,10 @@ func TestHandleEnsureRemoteSession(t *testing.T) {
 	if len(gotKeys) != 1 || gotKeys[0] != "c_ensure_1" {
 		t.Fatalf("EnsureProactiveSession 호출 기록 불일치: %+v", gotKeys)
 	}
+	srv.httpSrv.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/remote/sessions/ensure", strings.NewReader(`{"routing_key":"c_temp","temporary":true}`)))
+	if !srv.IsTemporaryConversation("c_temp") || srv.IsTemporaryConversation("c_ensure_1") {
+		t.Fatal("임시 대화라고 알려 준 대화만 임시여야 함")
+	}
 }
 
 func TestHandleChatAbortStopsParentAndLocalAgents(t *testing.T) {
