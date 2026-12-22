@@ -8466,6 +8466,41 @@ mod url_safety_tests {
     }
 
     #[test]
+    fn search_settings_and_debug_close_only_from_outside_the_card() {
+        let (mut app, _) = App::new(true);
+        app.daemon_connected = true;
+        app.daemon_connecting = false;
+        app.window_width = 1230.0;
+        app.window_height = 900.0;
+        app.messages.push(ChatMessage::user("hi".into(), Vec::new()));
+        app.messages.push(ChatMessage::model("Here.".into(), String::new(), "Gemini".into()));
+
+        // 카드는 가운데에 놓이므로 왼쪽·오른쪽 끝은 카드 너비로 정해진다.
+        for (name, card_width) in [("search", 560.0), ("settings", 580.0), ("debug", 520.0)] {
+            app.search_modal_open = name == "search";
+            app.settings_modal_open = name == "settings";
+            app.debug_info_msg_idx = (name == "debug").then_some(1);
+            let closes = |x: f32| {
+                click_messages(&app, iced::Point::new(x, 450.0)).iter().any(|m| {
+                    matches!(
+                        m,
+                        Message::CloseSearchModal
+                            | Message::CloseSettingsModal
+                            | Message::CloseDebugInfo
+                    )
+                })
+            };
+            let (left, right) = (615.0 - card_width / 2.0, 615.0 + card_width / 2.0);
+            for x in [left + 6.0, left + 40.0, 615.0, right - 40.0, right - 6.0] {
+                assert!(!closes(x), "{name}: 카드 안({x}, 450)을 눌렀는데 닫힘");
+            }
+            for x in [60.0, left - 6.0, right + 6.0] {
+                assert!(closes(x), "{name}: 카드 바깥({x}, 450)을 누르면 닫혀야 함");
+            }
+        }
+    }
+
+    #[test]
     fn chat_selection_clears_when_layout_changes() {
         use super::{ConversationTurn, ListTurnsResponse};
 

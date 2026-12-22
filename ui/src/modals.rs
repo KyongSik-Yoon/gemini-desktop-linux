@@ -250,7 +250,8 @@ impl App {
                 ..container::Style::default()
             });
 
-        stack![backdrop, container(card).center(Fill)]
+        // 카드 안을 눌렀을 때 뒤 배경이 눌려 닫히지 않게 한다.
+        stack![backdrop, container(iced::widget::opaque(card)).center(Fill)]
             .width(Fill)
             .height(Fill)
             .into()
@@ -1863,7 +1864,8 @@ impl App {
                 ..container::Style::default()
             });
 
-        stack![backdrop, container(card).center(Fill)]
+        // 카드 안을 눌렀을 때 뒤 배경이 눌려 닫히지 않게 한다.
+        stack![backdrop, container(iced::widget::opaque(card)).center(Fill)]
             .width(Fill)
             .height(Fill)
             .into()
@@ -2401,7 +2403,8 @@ impl App {
                 ..container::Style::default()
             });
 
-        stack![backdrop, container(card).center(Fill)]
+        // 카드 안을 눌렀을 때 뒤 배경이 눌려 닫히지 않게 한다.
+        stack![backdrop, container(iced::widget::opaque(card)).center(Fill)]
             .width(Fill)
             .height(Fill)
             .into()
