@@ -759,6 +759,14 @@ type fakeRemoteController struct {
 	guard        *computeruse.Guard
 	warm         []bool
 	chromeKey    string
+	stopAgentsFn func(parentConvID string) error
+}
+
+func (f *fakeRemoteController) StopLocalAgents(_ context.Context, parentConvID string) error {
+	if f.stopAgentsFn != nil {
+		return f.stopAgentsFn(parentConvID)
+	}
+	return nil
 }
 
 func (f *fakeRemoteController) RemoteStatus() RemoteStatusSnapshot {
@@ -845,6 +853,48 @@ func TestHandleEnsureRemoteSession(t *testing.T) {
 	ctrl.mu.Unlock()
 	if len(gotKeys) != 1 || gotKeys[0] != "c_ensure_1" {
 		t.Fatalf("EnsureProactiveSession 호출 기록 불일치: %+v", gotKeys)
+	}
+}
+
+func TestHandleChatAbortStopsParentAndLocalAgents(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		agentErr  error
+		grpcState string
+		wantCode  int
+	}{
+		{"둘 다 멈춤", nil, "0", http.StatusOK},
+		{"도우미를 못 멈춤", errors.New("도우미가 말을 듣지 않음"), "0", http.StatusBadGateway},
+		{"부모를 못 멈춤", nil, "13", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var parentAborts atomic.Int32
+			cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == robin.PathAbortGeneration {
+					parentAborts.Add(1)
+				}
+				hdr := http.Header{"Content-Type": {"application/grpc"}, "Grpc-Status": {tc.grpcState}}
+				return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(bytes.NewReader(robin.FrameGRPC(nil)))}, nil
+			}), nil)
+			srv := NewServer(&config.Config{DeviceID: "TEST-DEV-ABORT"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+			var stopped []string
+			srv.SetRemoteController(&fakeRemoteController{stopAgentsFn: func(parent string) error {
+				stopped = append(stopped, parent)
+				return tc.agentErr
+			}})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/abort", strings.NewReader(`{"conversation_id":"c_p","request_id":"r_p"}`))
+			rec := httptest.NewRecorder()
+			srv.handleChatAbort(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("상태 코드: got=%d want=%d body=%s", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			if tc.agentErr != nil && !strings.Contains(rec.Body.String(), tc.agentErr.Error()) {
+				t.Fatalf("왜 못 멈췄는지 알려야 함: %s", rec.Body.String())
+			}
+			if parentAborts.Load() != 1 || len(stopped) != 1 || stopped[0] != "c_p" {
+				t.Fatalf("부모와 도우미를 모두 멈춰야 함: parent=%d agents=%v", parentAborts.Load(), stopped)
+			}
+		})
 	}
 }
 

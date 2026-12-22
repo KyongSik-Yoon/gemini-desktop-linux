@@ -1155,7 +1155,15 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	if !s.requireRobinClient(w) {
 		return
 	}
-	if err := s.robinCli.AbortGeneration(r.Context(), req.ConversationID, req.RequestID); err != nil {
+	// 부모와 도우미를 함께 멈춘다. 한쪽이 실패해도 다른 쪽은 멈춰야 한다.
+	var wg sync.WaitGroup
+	var helperErr error
+	if s.remoteCtrl != nil {
+		wg.Go(func() { helperErr = s.remoteCtrl.StopLocalAgents(r.Context(), req.ConversationID) })
+	}
+	err := s.robinCli.AbortGeneration(r.Context(), req.ConversationID, req.RequestID)
+	wg.Wait()
+	if err := errors.Join(err, helperErr); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}

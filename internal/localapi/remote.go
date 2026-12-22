@@ -48,6 +48,8 @@ type RemoteController interface {
 	RemoveConnectedFolder(ctx context.Context, dir string) error
 	AnnotateToolActivities(convID string, acts []proto.RemoteToolActivity)
 	EnsureProactiveSession(routingKey string) bool
+	// StopLocalAgents는 이 대화가 시킨 로컬 도우미를 모두 멈춘다.
+	StopLocalAgents(ctx context.Context, parentConvID string) error
 	ComputerUse() *computeruse.Guard
 	UpdateComputerUse(ctx context.Context, patch computeruse.SettingsPatch) error
 	RunFastComputerUse(ctx context.Context, prompt string, onText func(all string) error) (string, error)

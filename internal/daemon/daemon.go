@@ -44,6 +44,7 @@ type Daemon struct {
 	reportPresenceFn       func(ctx context.Context) error
 	streamQueryFn          func(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error)
 	listTurnsFn            func(ctx context.Context, conversationID string, pageSize int32, pageToken string) (*proto.ListConversationTurnsResult, error)
+	abortTurnFn            func(ctx context.Context, conversationID, requestID string) error
 	initialRetryDelays     []time.Duration
 	presenceInterval       time.Duration
 	registerInterval       time.Duration
@@ -63,6 +64,10 @@ type Daemon struct {
 	subagentRecorderMu sync.RWMutex
 	subagentRecorder   func(parentConvID, childConvID, title string)
 	subagentChecker    func(convID string) bool
+
+	localAgentMu   sync.Mutex
+	localAgents    map[*localAgentRun]struct{} // 지금 도는 도우미
+	stoppedParents map[string]time.Time        // 부모 대화 → 마지막으로 멈춘 때
 
 	cfgMu          sync.RWMutex
 	serveCtxMu     sync.RWMutex
@@ -530,6 +535,18 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 		},
 		OnToolEvent: func(ev robin.ToolExecEvent) {
 			d.recordToolEvent(ev)
+			if ev.Phase == "turn_completed" {
+				d.stopLocalAgentsIfAborted(routingKey)
+			}
+		},
+		OnTurnEndedEarly: func() {
+			go func() {
+				ctx, cancel := context.WithTimeout(parentCtx, localAgentStopTimeout)
+				defer cancel()
+				if err := d.StopLocalAgents(ctx, routingKey); err != nil {
+					fmt.Printf("[daemon] %v\n", err)
+				}
+			}()
 		},
 		RefreshCh: entry.refreshCh,
 	}

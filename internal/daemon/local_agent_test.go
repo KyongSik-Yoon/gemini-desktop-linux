@@ -140,14 +140,24 @@ func TestRecoverLocalAgentTurnRetriesTransientError(t *testing.T) {
 func TestRunLocalAgentTaskEmptyStreamEndTimesOutAsStillRunning(t *testing.T) {
 	d := newTestLocalAgentDaemon(t, nil)
 
+	var streams atomic.Int32
 	d.streamQueryFn = func(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+		streams.Add(1)
 		_ = onChunk(proto.ChatStreamChunk{ConversationID: "c_sub_slow", StatusText: "running shell"})
 		return &proto.ChatStreamChunk{ConversationID: "c_sub_slow"}, nil
 	}
+	var finished atomic.Bool
 	d.listTurnsFn = func(ctx context.Context, conversationID string, pageSize int32, pageToken string) (*proto.ListConversationTurnsResult, error) {
-		return &proto.ListConversationTurnsResult{
-			Turns: []proto.ConversationTurn{{RequestID: "req_1", StatusText: "still running"}},
-		}, nil
+		turn := proto.ConversationTurn{RequestID: "req_1", StatusText: "still running"}
+		if finished.Load() {
+			turn = proto.ConversationTurn{
+				RequestID:         "req_1",
+				ResponseID:        "resp_1",
+				ModelText:         "done after timeout",
+				CompletenessState: proto.CompletenessComplete,
+			}
+		}
+		return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{turn}}, nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
@@ -163,22 +173,7 @@ func TestRunLocalAgentTaskEmptyStreamEndTimesOutAsStillRunning(t *testing.T) {
 		t.Fatalf("expected timed_out and still_running, got %+v", res)
 	}
 
-	streamCalled := false
-	d.streamQueryFn = func(ctx context.Context, params proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
-		streamCalled = true
-		return nil, nil
-	}
-	d.listTurnsFn = func(ctx context.Context, conversationID string, pageSize int32, pageToken string) (*proto.ListConversationTurnsResult, error) {
-		return &proto.ListConversationTurnsResult{
-			Turns: []proto.ConversationTurn{{
-				RequestID:         "req_1",
-				ResponseID:        "resp_1",
-				ModelText:         "done after timeout",
-				CompletenessState: proto.CompletenessComplete,
-			}},
-		}, nil
-	}
-
+	finished.Store(true)
 	collectCtx, collectCancel := context.WithTimeout(context.Background(), time.Second)
 	defer collectCancel()
 	collected, err := d.runLocalAgentTask(collectCtx, tools.LocalAgentRequest{
@@ -188,7 +183,7 @@ func TestRunLocalAgentTaskEmptyStreamEndTimesOutAsStillRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect error: %v", err)
 	}
-	if streamCalled {
+	if streams.Load() != 1 {
 		t.Fatal("collect-only call must not start a new StreamQuery")
 	}
 	if collected.Text != "done after timeout" || collected.TimedOut || collected.StillRunning {

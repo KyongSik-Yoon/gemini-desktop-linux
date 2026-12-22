@@ -350,6 +350,15 @@ func IsPermanentError(err error) bool {
 	return false
 }
 
+// IsNotFoundError는 서버가 그런 것이 없다고 답한 오류인지 알려 준다.
+func IsNotFoundError(err error) bool {
+	var gerr *grpcStatusError
+	if errors.As(err, &gerr) {
+		return gerr.status == "5"
+	}
+	return err != nil && strings.Contains(err.Error(), "status=5")
+}
+
 func (e *grpcStatusError) Error() string {
 	prefix := e.prefix
 	if prefix == "" {
