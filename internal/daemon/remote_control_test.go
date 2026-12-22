@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,6 +141,66 @@ func TestSetRemoteEnabledConsistencyAndRollback(t *testing.T) {
 	}
 	if !cfg.IsRemoteEnabled() {
 		t.Fatal("config.json 저장 실패 시 메모리 RemoteEnabled가 기존 값(true)으로 롤백되어야 함")
+	}
+}
+
+// 스스로 도는 등록이 진행 중일 때 끄면, 늦게 도착한 등록이 방금 뺀 기기를 되살리면 안 된다.
+func TestDisableDuringRegisterLeavesDeviceUnregistered(t *testing.T) {
+	for name, register := range map[string]func(*Daemon, context.Context){
+		"주기 등록": (*Daemon).runPeriodicRegisterOnce,
+		"시작 등록": (*Daemon).registerWithBackoff,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			cfg := &config.Config{DeviceID: "DEV-TEST"}
+			cfg.SetRemoteEnabled(true)
+
+			var onServer atomic.Bool // 서버 목록에 이 기기가 있는지
+			var regCalls atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			d := &Daemon{
+				cfg:            cfg,
+				activeSessions: make(map[string]*sessionEntry),
+				subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+				registerDeviceFn: func(ctx context.Context) (*proto.RegisterDeviceResult, error) {
+					if regCalls.Add(1) == 1 {
+						close(started)
+					}
+					<-release
+					onServer.Store(true)
+					return &proto.RegisterDeviceResult{TargetSurface: 9}, nil
+				},
+				unregisterDeviceFn: func(ctx context.Context) error {
+					onServer.Store(false)
+					return nil
+				},
+				reportPresenceFn: func(ctx context.Context) error { return nil },
+			}
+
+			registered := make(chan struct{})
+			go func() {
+				register(d, context.Background())
+				close(registered)
+			}()
+			<-started
+
+			disabled := make(chan error, 1)
+			go func() { disabled <- d.SetRemoteEnabled(context.Background(), false) }()
+			time.Sleep(20 * time.Millisecond) // 끄기가 등록을 앞지를 틈을 준다
+			close(release)
+			<-registered
+			if err := <-disabled; err != nil {
+				t.Fatalf("SetRemoteEnabled(false) 실패: %v", err)
+			}
+			if onServer.Load() {
+				t.Fatal("원격 제어를 껐는데 기기가 서버 목록에 되살아남")
+			}
+
+			register(d, context.Background())
+			if got := regCalls.Load(); got != 1 {
+				t.Fatalf("꺼진 상태에서 RegisterDevice가 호출됨: got=%d want=1", got)
+			}
+		})
 	}
 }
 
