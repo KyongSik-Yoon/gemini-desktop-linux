@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **Checked Against Gemini 1.159.5.1849**: Compared with 1.159.4.1815, the new macOS release has the same service paths, feature modes, tool names, and Korean and English interface text, so nothing needed to be ported. ([#19](https://github.com/KyongSik-Yoon/gemini-desktop-linux/issues/19))
+
 ## [v0.9.1] - 2026-12-21
 
 
