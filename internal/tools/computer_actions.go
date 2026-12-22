@@ -90,6 +90,9 @@ func DisplayToolName(name string, args map[string]any) string {
 	if _, ok := webActionsArgs(name, args); ok {
 		return chrome.Tool
 	}
+	if IsLocalAgentDelegateCall(name, args) {
+		return localAgentDelegateTool
+	}
 	return strings.TrimPrefix(name, "client:")
 }
 

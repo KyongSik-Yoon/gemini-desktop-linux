@@ -1940,6 +1940,16 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "アプリ名を検索",
             "搜索应用",
         ),
+        "서브에이전트" => (
+            "Subagents",
+            "サブエージェント",
+            "子智能体",
+        ),
+        "작업 중" => (
+            "Working",
+            "作業中",
+            "进行中",
+        ),
 
         _ => return None,
     };

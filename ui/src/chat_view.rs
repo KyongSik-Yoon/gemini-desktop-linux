@@ -2031,6 +2031,191 @@ impl App {
                     }
                 }
 
+                if !msg.subagents.is_empty() {
+                    let bg_composer = pal.bg_composer;
+                    let sub_count = msg.subagents.len();
+                    let any_running = is_streaming_here && msg.subagents.iter().any(|s| !s.completed);
+                    let header_label = match loc {
+                        crate::i18n::Locale::Ko => format!("서브에이전트 {sub_count}개"),
+                        crate::i18n::Locale::En => format!("Subagents ({sub_count})"),
+                        crate::i18n::Locale::Ja => format!("サブエージェント {sub_count}件"),
+                        crate::i18n::Locale::Zh => format!("子智能体 ({sub_count})"),
+                    };
+                    let header_status_icon: Element<'_, Message> = if any_running {
+                        container(space::horizontal())
+                            .width(Length::Fixed(8.0))
+                            .height(Length::Fixed(8.0))
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(accent)),
+                                border: Border {
+                                    radius: 4.0.into(),
+                                    ..Border::default()
+                                },
+                                ..container::Style::default()
+                            })
+                            .into()
+                    } else {
+                        Icon::Check.view(12.0, success).into()
+                    };
+                    let mut sub_section = column![
+                        row![
+                            header_status_icon,
+                            text(header_label)
+                                .size(12.0)
+                                .font(font_medium())
+                                .color(text_secondary),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(6)
+                    .width(Fill);
+
+                    for (sub_idx, sub) in msg.subagents.iter().enumerate() {
+                        let expanded = msg.expanded_subagents.contains(&sub_idx);
+                        let sub_title = if !sub.title.is_empty() {
+                            sub.title.as_str()
+                        } else {
+                            t(loc, "서브에이전트")
+                        };
+                        let subtitle = if sub.completed && !sub.summary.is_empty() {
+                            sub.summary.as_str()
+                        } else if !sub.status_text.is_empty() {
+                            sub.status_text.as_str()
+                        } else if !sub.completed {
+                            t(loc, "작업 중")
+                        } else {
+                            ""
+                        };
+                        let card_status_icon: Element<'_, Message> = if sub.completed {
+                            Icon::Check.view(12.0, success).into()
+                        } else {
+                            container(space::horizontal())
+                                .width(Length::Fixed(8.0))
+                                .height(Length::Fixed(8.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(accent)),
+                                    border: Border {
+                                        radius: 4.0.into(),
+                                        ..Border::default()
+                                    },
+                                    ..container::Style::default()
+                                })
+                                .into()
+                        };
+                        let chevron = if expanded {
+                            Icon::ChevronUp.view(14.0, text_muted)
+                        } else {
+                            Icon::ChevronDown.view(14.0, text_muted)
+                        };
+                        let mut title_col = column![
+                            text(sub_title)
+                                .size(12.5)
+                                .font(font_medium())
+                                .color(text_primary),
+                        ]
+                        .spacing(2)
+                        .width(Fill);
+                        if !subtitle.is_empty() {
+                            title_col = title_col.push(
+                                text(truncate_single_line(subtitle, 72))
+                                    .size(12.0)
+                                    .color(text_secondary),
+                            );
+                        }
+                        let card_header = button(
+                            row![card_status_icon, title_col, chevron]
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .width(Fill),
+                        )
+                        .on_press(Message::ToggleSubagentCard(idx, sub_idx))
+                        .padding([8, 12])
+                        .width(Fill)
+                        .style(move |_, status| {
+                            ghost_btn_style(status, bg_hover, text_primary, 10.0)
+                        });
+
+                        let mut card_col = column![card_header].spacing(6).width(Fill);
+                        if expanded {
+                            let mut body = column![].spacing(6).width(Fill);
+                            if !sub.thought_summary.is_empty() {
+                                body = body.push(
+                                    text(&sub.thought_summary)
+                                        .size(12.0)
+                                        .color(text_secondary)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                );
+                            }
+                            if !sub.tool_activities.is_empty() {
+                                for act in &sub.tool_activities {
+                                    let act_name = if !act.name.is_empty() {
+                                        act.name.as_str()
+                                    } else if !act.tool_name.is_empty() {
+                                        act.tool_name.as_str()
+                                    } else {
+                                        t(loc, "원격 도구 실행")
+                                    };
+                                    let act_detail = if !act.explanation.is_empty() {
+                                        act.explanation.as_str()
+                                    } else if !act.summary.is_empty() {
+                                        act.summary.as_str()
+                                    } else {
+                                        act.action.as_str()
+                                    };
+                                    let mut act_row = row![
+                                        Icon::Check.view(12.0, success),
+                                        text(act_name)
+                                            .size(12.0)
+                                            .font(font_medium())
+                                            .color(text_primary),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center);
+                                    if !act_detail.is_empty() {
+                                        act_row = act_row.push(
+                                            text(truncate_single_line(act_detail, 58))
+                                                .size(12.0)
+                                                .color(text_secondary),
+                                        );
+                                    }
+                                    body = body.push(act_row);
+                                }
+                            }
+                            if !sub.summary.is_empty() {
+                                body = body.push(
+                                    text(&sub.summary)
+                                        .size(12.0)
+                                        .color(text_primary)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                );
+                            }
+                            card_col = card_col.push(
+                                container(body)
+                                    .padding(Padding {
+                                        top: 0.0,
+                                        right: 12.0,
+                                        bottom: 10.0,
+                                        left: 12.0,
+                                    })
+                                    .width(Fill),
+                            );
+                        }
+
+                        let card = container(card_col).width(Fill).style(move |_| container::Style {
+                            background: Some(Background::Color(bg_composer)),
+                            border: Border {
+                                radius: 12.0.into(),
+                                width: 1.0,
+                                color: border_subtle,
+                            },
+                            ..container::Style::default()
+                        });
+                        sub_section = sub_section.push(card);
+                    }
+                    content = content.push(sub_section);
+                }
+
                 if msg.thoughts_expanded && !msg.thoughts.is_empty() {
                     let sel_color = Color::from_rgba(
                         pal.accent.r,

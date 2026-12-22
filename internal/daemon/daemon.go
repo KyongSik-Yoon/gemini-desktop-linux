@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -55,6 +56,9 @@ type Daemon struct {
 	// showQuickBar는 작은 창을 띄운다. Serve 전(시험)에는 nil이라 아무것도 띄우지 않는다.
 	showQuickBar func()
 	screenBusy   atomic.Bool
+
+	subagentRecorderMu sync.RWMutex
+	subagentRecorder   func(parentConvID, childConvID, title string)
 
 	cfgMu          sync.RWMutex
 	serveCtxMu     sync.RWMutex
@@ -131,6 +135,7 @@ func New(cfg *config.Config, authMgr *auth.Manager) *Daemon {
 	}
 	executor.ComputerUse().SetA11y(cua.A11ySwitch{})
 	executor.ComputerUse().SetOnChange(d.computerUseChanged)
+	executor.SetLocalAgentRunner(d.runLocalAgentTask)
 	executor.SetOnFoldersChanged(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -343,6 +348,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if sockPath, err := config.SocketPath(); err == nil {
 		apiSrv := localapi.NewServer(d.cfg, d.robinCli, sockPath)
 		apiSrv.SetRemoteController(d)
+		d.setSubagentRecorder(apiSrv.RecordSubagent)
 		go func() {
 			if err := apiSrv.Serve(ctx); err != nil && ctx.Err() == nil {
 				fmt.Printf("[daemon] 로컬 IPC 서버 경고: %v\n", err)
@@ -479,6 +485,100 @@ func (d *Daemon) EnsureProactiveSession(routingKey string) bool {
 		d.runSessionLoop(parentCtx, sessionCtx, routingKey, entry, "", true)
 	}()
 	return true
+}
+
+func (d *Daemon) setSubagentRecorder(fn func(parentConvID, childConvID, title string)) {
+	d.subagentRecorderMu.Lock()
+	d.subagentRecorder = fn
+	d.subagentRecorderMu.Unlock()
+}
+
+func (d *Daemon) recordSubagent(parentConvID, childConvID, title string) {
+	d.subagentRecorderMu.RLock()
+	fn := d.subagentRecorder
+	d.subagentRecorderMu.RUnlock()
+	if fn != nil {
+		fn(parentConvID, childConvID, title)
+	}
+}
+
+func (d *Daemon) runLocalAgentTask(ctx context.Context, req tools.LocalAgentRequest) (tools.LocalAgentResult, error) {
+	d.cfgMu.RLock()
+	remoteEnabled := d.cfg.IsRemoteEnabled()
+	deviceID := strings.TrimSpace(d.cfg.DeviceID)
+	deviceName := d.cfg.DeviceName
+	d.cfgMu.RUnlock()
+
+	if !remoteEnabled {
+		return tools.LocalAgentResult{}, fmt.Errorf("remote control is disabled")
+	}
+	if deviceID == "" {
+		return tools.LocalAgentResult{}, fmt.Errorf("device id is not configured")
+	}
+	if d.robinCli == nil {
+		return tools.LocalAgentResult{}, fmt.Errorf("robin client is unavailable")
+	}
+	params := proto.ChatQueryParams{
+		ConversationID:       strings.TrimSpace(req.ConversationID),
+		Text:                 req.Prompt,
+		AgentTask:            true,
+		TargetDeviceID:       deviceID,
+		TargetDeviceName:     deviceName,
+		TargetIsLocalSession: true,
+	}
+	proactiveStarted := false
+	recordedConvID := ""
+	lastConvID := params.ConversationID
+	lastText := ""
+	lastStatusText := ""
+	attachChild := func(cid string) {
+		cid = strings.TrimSpace(cid)
+		if cid == "" {
+			return
+		}
+		lastConvID = cid
+		if d.executor != nil {
+			d.executor.MarkDelegatedSession(cid)
+		}
+		if !proactiveStarted {
+			proactiveStarted = true
+			d.EnsureProactiveSession(cid)
+		}
+		if recordedConvID != cid {
+			recordedConvID = cid
+			d.recordSubagent(req.ParentSessionID, cid, req.Title)
+		}
+	}
+	if params.ConversationID != "" {
+		attachChild(params.ConversationID)
+	}
+	final, err := d.robinCli.StreamQuery(ctx, params, func(chunk proto.ChatStreamChunk) error {
+		attachChild(chunk.ConversationID)
+		if chunk.Text != "" {
+			lastText = chunk.Text
+		}
+		if chunk.StatusText != "" {
+			lastStatusText = chunk.StatusText
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && lastConvID != "" {
+			return tools.LocalAgentResult{
+				ConversationID: lastConvID,
+				Text:           lastText,
+				StatusText:     lastStatusText,
+				TimedOut:       true,
+			}, nil
+		}
+		return tools.LocalAgentResult{}, err
+	}
+	attachChild(final.ConversationID)
+	return tools.LocalAgentResult{
+		ConversationID: final.ConversationID,
+		Text:           final.Text,
+		StatusText:     final.StatusText,
+	}, nil
 }
 
 func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKey string, entry *sessionEntry, initialToken string, proactive bool) {

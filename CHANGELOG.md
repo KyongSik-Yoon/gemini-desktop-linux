@@ -9,6 +9,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 ### Features
 
 - **Native Text Selection in Chat and Canvas**: Drag across chat bubbles, thoughts, markdown responses, code blocks, tables, and canvas previews to select text and copy it with `Ctrl+C`.
+- **Local Subagent Delegation and Inline Subagent Cards**: Agent tasks can delegate parallel local subtasks through the built-in `local_agent` (`delegate_task`) tool with host file and shell access, concurrency limits, and recursion protection. Subagent status, thoughts, tool calls, and summaries render inline in the parent chat while hiding spawned subagent conversations from the sidebar.
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 

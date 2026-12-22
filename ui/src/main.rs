@@ -39,8 +39,8 @@ use ipc::{
     NotebooksResponse, RecommendedSchedule, RegisteredDevice, RemoteEvent, RemoteSkill,
     RemoteStatusSnapshot, RemoteToolActivity, ResponseSegmentBreak, ScheduleRunResult,
     ScheduledTask, SchedulesResponse, SearchHit, SearchResponse, ShareResponse, StreamEvent,
-    TurnArtifact, TurnAttachment, UIPreferences, UsageInfo, UserProfile, VegaTaskActionRequest,
-    VegaTaskActionResponse, VegaTaskRun,
+    SubagentActivity, TurnArtifact, TurnAttachment, UIPreferences, UsageInfo, UserProfile,
+    VegaTaskActionRequest, VegaTaskActionResponse, VegaTaskRun,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -230,6 +230,8 @@ pub(crate) struct ChatMessage {
     pub(crate) response_id: String,
     pub(crate) status_text: String,
     pub(crate) tool_activities: Vec<RemoteToolActivity>,
+    pub(crate) subagents: Vec<SubagentActivity>,
+    pub(crate) expanded_subagents: HashSet<usize>,
     /// 사용자가 명시적으로 선택한 도구 활동 카드 펼침 상태(`None`이면 기본 동작: 실행 중 펼침, 그 외 접힘).
     pub(crate) tools_expanded: Option<bool>,
     pub(crate) target_device_name: String,
@@ -264,6 +266,8 @@ impl ChatMessage {
             response_id: String::new(),
             status_text: String::new(),
             tool_activities: Vec::new(),
+            subagents: Vec::new(),
+            expanded_subagents: HashSet::new(),
             tools_expanded: None,
             target_device_name: String::new(),
             attachments,
@@ -298,6 +302,8 @@ impl ChatMessage {
             response_id: String::new(),
             status_text: String::new(),
             tool_activities: Vec::new(),
+            subagents: Vec::new(),
+            expanded_subagents: HashSet::new(),
             tools_expanded: None,
             target_device_name: String::new(),
             attachments: Vec::new(),
@@ -355,6 +361,54 @@ impl ChatMessage {
             }
         } else {
             false
+        }
+    }
+}
+
+fn merge_subagents(dst: &mut Vec<SubagentActivity>, incoming: &[SubagentActivity]) {
+    for item in incoming {
+        let existing = dst.iter_mut().find(|cur| {
+            if !item.conversation_id.is_empty() {
+                cur.conversation_id == item.conversation_id
+            } else {
+                !item.title.is_empty() && cur.title == item.title
+            }
+        });
+        if let Some(cur) = existing {
+            if !item.conversation_id.is_empty() {
+                cur.conversation_id = item.conversation_id.clone();
+            }
+            if !item.title.is_empty() {
+                cur.title = item.title.clone();
+            }
+            if !item.status_text.is_empty() {
+                cur.status_text = item.status_text.clone();
+            }
+            if !item.summary.is_empty() {
+                cur.summary = item.summary.clone();
+            }
+            if !item.thought_summary.is_empty() {
+                cur.thought_summary = item.thought_summary.clone();
+            }
+            cur.completed = cur.completed || item.completed;
+            if item.state != 0 {
+                cur.state = item.state;
+            }
+            for act in &item.tool_activities {
+                let tool_exists = cur.tool_activities.iter_mut().find(|existing_act| {
+                    (!act.id.is_empty() && existing_act.id == act.id)
+                        || (act.id.is_empty()
+                            && existing_act.name == act.name
+                            && existing_act.explanation == act.explanation)
+                });
+                if let Some(existing_act) = tool_exists {
+                    *existing_act = act.clone();
+                } else {
+                    cur.tool_activities.push(act.clone());
+                }
+            }
+        } else {
+            dst.push(item.clone());
         }
     }
 }
@@ -870,6 +924,7 @@ pub(crate) enum Message {
     ToggleTemporary,
     ToggleMessageThoughts(usize),
     ToggleMessageTools(usize),
+    ToggleSubagentCard(usize, usize),
     OpenCanvasPreview(usize, usize),
     ShowCanvasInChat,
     ToggleCanvasRaw,
@@ -3481,6 +3536,7 @@ impl App {
                 };
 
                 let mut model_ordinal = 0usize;
+                let mut subagents_to_prune: Vec<SubagentActivity> = Vec::new();
                 for t in &turns {
                     if !t.user_text.is_empty() || !t.user_attachments.is_empty() {
                         let names: Vec<String> = t
@@ -3497,6 +3553,7 @@ impl App {
                     if !t.model_text.is_empty()
                         || !t.thoughts.is_empty()
                         || !t.tool_activities.is_empty()
+                        || !t.subagents.is_empty()
                         || !t.generated_images.is_empty()
                         || !t.artifacts.is_empty()
                         || t.follow_up.is_some()
@@ -3516,6 +3573,10 @@ impl App {
                         m.response_id = t.response_id.clone();
                         m.status_text = t.status_text.clone();
                         m.tool_activities = t.tool_activities.clone();
+                        m.subagents = t.subagents.clone();
+                        if !t.subagents.is_empty() {
+                            subagents_to_prune.extend(t.subagents.iter().cloned());
+                        }
                         m.generated_images = t.generated_images.clone();
                         m.set_artifacts(t.artifacts.clone());
                         m.follow_up = t.follow_up.clone();
@@ -3535,6 +3596,9 @@ impl App {
                         model_ordinal += 1;
                         self.messages.push(m);
                     }
+                }
+                if !subagents_to_prune.is_empty() {
+                    self.prune_subagent_conversations(&subagents_to_prune);
                 }
                 if let Some(last) = turns.last() {
                     self.parent_request_id = last.request_id.clone();
@@ -4583,6 +4647,17 @@ impl App {
                 if let Some(msg) = self.messages.get_mut(idx) {
                     let currently_expanded = msg.tools_expanded.unwrap_or(live_tool_running);
                     msg.tools_expanded = Some(!currently_expanded);
+                    self.text_selection.clear();
+                }
+                Task::none()
+            }
+            Message::ToggleSubagentCard(msg_idx, sub_idx) => {
+                if let Some(msg) = self.messages.get_mut(msg_idx)
+                    && sub_idx < msg.subagents.len()
+                {
+                    if !msg.expanded_subagents.remove(&sub_idx) {
+                        msg.expanded_subagents.insert(sub_idx);
+                    }
                     self.text_selection.clear();
                 }
                 Task::none()
@@ -5678,7 +5753,28 @@ impl App {
                     last.tool_activities.push(act.clone());
                 }
             }
+            if !ch.subagents.is_empty() {
+                merge_subagents(&mut last.subagents, &ch.subagents);
+            }
         }
+        if !ch.subagents.is_empty() {
+            self.prune_subagent_conversations(&ch.subagents);
+        }
+    }
+
+    fn prune_subagent_conversations(&mut self, subagents: &[SubagentActivity]) {
+        if subagents.is_empty() || self.conversations.is_empty() {
+            return;
+        }
+        let active_id = self.active_conv_id.as_deref();
+        self.conversations.retain(|conv| {
+            if active_id == Some(conv.conversation_id.as_str()) {
+                return true;
+            }
+            !subagents.iter().any(|sub| {
+                !sub.conversation_id.is_empty() && sub.conversation_id == conv.conversation_id
+            })
+        });
     }
 
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
@@ -6425,6 +6521,7 @@ mod url_safety_tests {
             thoughts_delta: String::new(),
             status_text: String::new(),
             tool_activities: Vec::new(),
+            subagents: Vec::new(),
             artifacts: Vec::new(),
             follow_up: None,
             elicitations: None,
@@ -8501,6 +8598,7 @@ mod url_safety_tests {
                     user_attachments: Vec::new(),
                     tool_activities: Vec::new(),
                     generated_images: Vec::new(),
+                    subagents: Vec::new(),
                     artifacts: Vec::new(),
                     follow_up: None,
                     elicitations: None,
@@ -8515,5 +8613,116 @@ mod url_safety_tests {
             !app.text_selection.has_selection(),
             "reloading turns must clear chat selection"
         );
+    }
+
+    #[test]
+    fn subagent_stream_merges_in_place_and_prunes_sidebar_conversations() {
+        use crate::ipc::{ConversationSummary, RemoteToolActivity, SubagentActivity};
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("parent_conv".into());
+        app.conversations = vec![
+            ConversationSummary {
+                conversation_id: "parent_conv".into(),
+                title: "Parent".into(),
+                ..Default::default()
+            },
+            ConversationSummary {
+                conversation_id: "sub_conv_1".into(),
+                title: "Spawned Subagent".into(),
+                ..Default::default()
+            },
+            ConversationSummary {
+                conversation_id: "other_conv".into(),
+                title: "Other".into(),
+                ..Default::default()
+            },
+        ];
+        app.messages.push(ChatMessage::user("hi".into(), Vec::new()));
+        app.messages
+            .push(ChatMessage::model(String::new(), String::new(), String::new()));
+
+        let mut ch1 = dummy_chunk("", "");
+        ch1.subagents = vec![SubagentActivity {
+            conversation_id: "sub_conv_1".into(),
+            title: "Researcher".into(),
+            status_text: "Searching".into(),
+            tool_activities: vec![RemoteToolActivity {
+                id: "t1".into(),
+                name: "search".into(),
+                explanation: "query 1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let _ = app.update(Message::StreamReceived(0, StreamEvent::Chunk(Box::new(ch1))));
+
+        assert_eq!(app.messages[1].subagents.len(), 1);
+        assert_eq!(app.messages[1].subagents[0].status_text, "Searching");
+        assert!(!app.messages[1].subagents[0].completed);
+        assert_eq!(
+            app.conversations
+                .iter()
+                .map(|c| c.conversation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["parent_conv", "other_conv"]
+        );
+
+        let mut ch2 = dummy_chunk("", "");
+        ch2.subagents = vec![SubagentActivity {
+            conversation_id: "sub_conv_1".into(),
+            summary: "Done reading 3 files".into(),
+            completed: true,
+            state: 2,
+            tool_activities: vec![
+                RemoteToolActivity {
+                    id: "t1".into(),
+                    name: "search".into(),
+                    explanation: "query 1 updated".into(),
+                    ..Default::default()
+                },
+                RemoteToolActivity {
+                    id: "t2".into(),
+                    name: "read".into(),
+                    explanation: "file A".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        let _ = app.update(Message::StreamReceived(0, StreamEvent::Done(Box::new(ch2))));
+
+        let sub = &app.messages[1].subagents[0];
+        assert_eq!(app.messages[1].subagents.len(), 1);
+        assert_eq!(sub.title, "Researcher");
+        assert_eq!(sub.status_text, "Searching");
+        assert_eq!(sub.summary, "Done reading 3 files");
+        assert!(sub.completed);
+        assert_eq!(sub.state, 2);
+        assert_eq!(sub.tool_activities.len(), 2);
+        assert_eq!(sub.tool_activities[0].explanation, "query 1 updated");
+    }
+
+    #[test]
+    fn toggle_subagent_card_toggles_expansion_state() {
+        use crate::ipc::SubagentActivity;
+
+        let (mut app, _) = App::new(true);
+        let mut msg = ChatMessage::model("ok".into(), String::new(), String::new());
+        msg.subagents.push(SubagentActivity {
+            conversation_id: "sub_1".into(),
+            title: "Worker".into(),
+            ..Default::default()
+        });
+        app.messages.push(msg);
+
+        assert!(!app.messages[0].expanded_subagents.contains(&0));
+        let _ = app.update(Message::ToggleSubagentCard(0, 0));
+        assert!(app.messages[0].expanded_subagents.contains(&0));
+        let _ = app.update(Message::ToggleSubagentCard(0, 0));
+        assert!(!app.messages[0].expanded_subagents.contains(&0));
+
+        let _ = app.update(Message::ToggleSubagentCard(0, 5));
+        assert!(!app.messages[0].expanded_subagents.contains(&5));
     }
 }

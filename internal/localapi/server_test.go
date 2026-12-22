@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -773,7 +774,7 @@ func (f *fakeRemoteController) SubscribeRemoteEvents() (<-chan robin.ToolExecEve
 }
 
 func (f *fakeRemoteController) SetRemoteEnabled(ctx context.Context, enabled bool) error { return nil }
-func (f *fakeRemoteController) SyncRegistration(ctx context.Context) error              { return nil }
+func (f *fakeRemoteController) SyncRegistration(ctx context.Context) error               { return nil }
 func (f *fakeRemoteController) AddConnectedFolder(ctx context.Context, dir string) error {
 	return nil
 }
@@ -1259,5 +1260,141 @@ func TestHandleChatStreamRecoversFromMidStreamEOFViaTurns(t *testing.T) {
 	}
 	if doneChunk == nil || doneChunk.Text != "복구된 최종 답변" || doneChunk.ResponseID != "rc_final" || !doneChunk.TreeCompleted {
 		t.Fatalf("조기 EOF 턴 복구 결과 불일치: %+v", doneChunk)
+	}
+}
+
+func TestSubagentsPersistenceAndFiltering(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *WorkspaceStore {
+		st := &WorkspaceStore{dir: dir, runningScheds: make(map[string]bool)}
+		st.load()
+		return st
+	}
+
+	st := open()
+	st.RecordSubagents("c_parent", []proto.SubagentActivity{
+		{ConversationID: "c_parent", Title: "Self"},
+		{ConversationID: "c_sub_1", Title: "Subagent 1"},
+		{ConversationID: "", Title: "Untitled"},
+	})
+	if st.IsSubagentConversation("c_parent") {
+		t.Fatal("parent conversation must not be recorded as subagent")
+	}
+	if !st.IsSubagentConversation("c_sub_1") {
+		t.Fatal("subagent conversation should be recorded")
+	}
+	st2 := open()
+	if !st2.IsSubagentConversation("c_sub_1") {
+		t.Fatal("subagent mapping should persist across reopen")
+	}
+
+	many := make([]proto.SubagentActivity, 0, maxStoredSubagents+10)
+	for i := 0; i < maxStoredSubagents+10; i++ {
+		many = append(many, proto.SubagentActivity{
+			ConversationID: fmt.Sprintf("c_cap_%04d", i),
+			Title:          "Worker",
+		})
+	}
+	st.RecordSubagents("c_parent", many)
+	if len(st.subagentParents) > maxStoredSubagents {
+		t.Fatalf("subagentParents len=%d exceeds cap %d", len(st.subagentParents), maxStoredSubagents)
+	}
+	if !st.IsSubagentConversation(fmt.Sprintf("c_cap_%04d", maxStoredSubagents+9)) {
+		t.Fatal("newest subagent should remain tracked after eviction")
+	}
+
+	subInner := proto.NewBuilder()
+	subInner.AppendString(10, "Done")
+	subInner.AppendInt32(14, 1)
+	subMsg := proto.NewBuilder()
+	subMsg.AppendString(1, "Worker")
+	subMsg.AppendString(2, "c_sub_turn")
+	subMsg.AppendMessage(3, subInner.Bytes())
+	remy := proto.NewBuilder()
+	remy.AppendMessage(11, subMsg.Bytes())
+	status := proto.NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	savedResp := proto.NewBuilder()
+	savedResp.AppendMessage(5, status.Bytes())
+	ids := proto.NewBuilder()
+	ids.AppendString(1, "c_parent")
+	ids.AppendString(2, "r_1")
+	turn := proto.NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+	turnsResp := proto.NewBuilder()
+	turnsResp.AppendMessage(1, turn.Bytes())
+
+	convParent := proto.NewBuilder()
+	convParent.AppendString(1, "c_parent")
+	convParent.AppendString(2, "Parent chat")
+	convSub := proto.NewBuilder()
+	convSub.AppendString(1, "c_sub_turn")
+	convSub.AppendString(2, "Sub chat")
+	listResp := proto.NewBuilder()
+	listResp.AppendMessage(1, convParent.Bytes())
+	listResp.AppendMessage(1, convSub.Bytes())
+
+	cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "application/grpc")
+		hdr.Set("Grpc-Status", "0")
+		var payload []byte
+		switch req.URL.Path {
+		case robin.PathListConversationTurns:
+			payload = robin.FrameGRPC(turnsResp.Bytes())
+		case robin.PathListConversations:
+			payload = robin.FrameGRPC(listResp.Bytes())
+		default:
+			payload = robin.FrameGRPC(nil)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     hdr,
+			Body:       io.NopCloser(bytes.NewReader(payload)),
+		}, nil
+	}), nil)
+
+	srv := NewServer(&config.Config{DeviceID: "TEST-DEV-SUB"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+	srv.store = st2
+
+	reqTurns := httptest.NewRequest(http.MethodGet, "/v1/conversations/c_parent/turns", nil)
+	reqTurns.SetPathValue("id", "c_parent")
+	recTurns := httptest.NewRecorder()
+	srv.handleListTurns(recTurns, reqTurns)
+	if recTurns.Code != http.StatusOK {
+		t.Fatalf("handleListTurns failed: status=%d body=%s", recTurns.Code, recTurns.Body.String())
+	}
+	if !srv.store.IsSubagentConversation("c_sub_turn") {
+		t.Fatal("handleListTurns should record subagent conversation id")
+	}
+
+	reqList := httptest.NewRequest(http.MethodGet, "/v1/conversations", nil)
+	recList := httptest.NewRecorder()
+	srv.handleListConversations(recList, reqList)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("handleListConversations failed: status=%d body=%s", recList.Code, recList.Body.String())
+	}
+	var filtered proto.ListConversationsResult
+	if err := json.Unmarshal(recList.Body.Bytes(), &filtered); err != nil {
+		t.Fatalf("unmarshal filtered conversations failed: %v", err)
+	}
+	if len(filtered.Conversations) != 1 || filtered.Conversations[0].ConversationID != "c_parent" {
+		t.Fatalf("expected only parent conversation, got=%+v", filtered.Conversations)
+	}
+
+	reqAll := httptest.NewRequest(http.MethodGet, "/v1/conversations?include_subagents=1", nil)
+	recAll := httptest.NewRecorder()
+	srv.handleListConversations(recAll, reqAll)
+	if recAll.Code != http.StatusOK {
+		t.Fatalf("handleListConversations include_subagents failed: status=%d body=%s", recAll.Code, recAll.Body.String())
+	}
+	var all proto.ListConversationsResult
+	if err := json.Unmarshal(recAll.Body.Bytes(), &all); err != nil {
+		t.Fatalf("unmarshal all conversations failed: %v", err)
+	}
+	if len(all.Conversations) != 2 {
+		t.Fatalf("expected 2 conversations with include_subagents=1, got=%+v", all.Conversations)
 	}
 }

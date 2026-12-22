@@ -117,14 +117,21 @@ type bgProcess struct {
 
 // Executor는 macOS Gemini.app의 DesktopToolServiceImpl 전체 도구를 리눅스에서 실행한다.
 type Executor struct {
-	cfg              *config.Config
-	authMgr          *auth.Manager
-	uploader         *scotty.Uploader
-	mcpReg           *mcp.Registry
-	httpClient       *http.Client
-	onFoldersChanged func()
-	computerUse      *computeruse.Guard
-	chrome           *chrome.Controller
+	cfg               *config.Config
+	authMgr           *auth.Manager
+	uploader          *scotty.Uploader
+	mcpReg            *mcp.Registry
+	httpClient        *http.Client
+	onFoldersChanged  func()
+	computerUse       *computeruse.Guard
+	chrome            *chrome.Controller
+	localAgentRunner  LocalAgentRunner
+	localAgentSem     chan struct{}
+	localAgentTimeout time.Duration
+
+	delegatedMu       sync.Mutex
+	delegatedSessions map[string]struct{}
+	delegatedOrder    []string
 
 	procMu        sync.Mutex
 	procs         map[string]*bgProcess
@@ -180,12 +187,13 @@ func (e *Executor) runningProcsLocked() int {
 
 func NewExecutor(cfg *config.Config, authMgr *auth.Manager, uploader *scotty.Uploader, mcpReg *mcp.Registry) *Executor {
 	return &Executor{
-		cfg:        cfg,
-		authMgr:    authMgr,
-		uploader:   uploader,
-		mcpReg:     mcpReg,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
-		procs:      make(map[string]*bgProcess),
+		cfg:           cfg,
+		authMgr:       authMgr,
+		uploader:      uploader,
+		mcpReg:        mcpReg,
+		httpClient:    &http.Client{Timeout: 60 * time.Second},
+		procs:         make(map[string]*bgProcess),
+		localAgentSem: make(chan struct{}, maxConcurrentLocalAgents),
 
 		computerUse: computeruse.NewGuard(cfg, NotifyDesktop),
 	}
@@ -391,10 +399,10 @@ func (e *Executor) Declarations() []proto.FunctionDecl {
 				Type:     proto.TypeObject,
 				Required: []string{"path"},
 				Properties: map[string]*proto.SchemaDef{
-					"path":           {Type: proto.TypeString, Description: "Directory path"},
-					"DirectoryPath":  {Type: proto.TypeString, Description: "Directory path"},
-					"recursive":      {Type: proto.TypeBoolean, Description: "List recursively"},
-					"max_depth":      {Type: proto.TypeInteger, Description: "Maximum recursion depth"},
+					"path":          {Type: proto.TypeString, Description: "Directory path"},
+					"DirectoryPath": {Type: proto.TypeString, Description: "Directory path"},
+					"recursive":     {Type: proto.TypeBoolean, Description: "List recursively"},
+					"max_depth":     {Type: proto.TypeInteger, Description: "Maximum recursion depth"},
 				},
 			},
 		},
@@ -576,6 +584,8 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 		out, attachments, uiState, err = runComputerActions(ctx, actions, skipPostScreenshot, e.stepFor(call.SessionID), e.awaitFront, nil)
 	} else if web, ok := webActionsArgs(cleanName, call.Args); ok {
 		out, err = e.runWebActions(ctx, call.SessionID, web)
+	} else if localArgs, ok := localAgentArgs(cleanName, call.Args); ok {
+		out, err = e.runLocalAgent(ctx, call.SessionID, localArgs)
 	} else if cleanName == "ui_control" || cua.IsGranularTool(cleanName) {
 		out, attachments, uiState, err = e.runComputerUse(ctx, call.SessionID, cleanName, call.Args, skipPostScreenshot)
 	} else {
@@ -651,6 +661,9 @@ func (e *Executor) dispatch(ctx context.Context, name string, args map[string]an
 			}
 			if e.computerUse.AdvertiseWeb() {
 				servers = append(servers, webServerEntry())
+			}
+			if e.localAgentRunner != nil {
+				servers = append(servers, localAgentServerEntry())
 			}
 			list["mcp_servers"] = servers
 		}
@@ -1409,7 +1422,6 @@ func (e *Executor) toolFindByName(args map[string]any) (map[string]any, error) {
 	return map[string]any{"matches": matches, "truncated": truncated}, nil
 }
 
-
 func (e *Executor) toolFindFolders(args map[string]any) (map[string]any, error) {
 	query := strings.ToLower(strArg(args, "query", "FolderPattern"))
 	maxDepth := intArg(args, 3, "max_depth")
@@ -1498,6 +1510,12 @@ func (e *Executor) skillDirs() []string {
 
 func (e *Executor) toolListSkills() (map[string]any, error) {
 	var skills []map[string]any
+	if e.localAgentRunner != nil {
+		skills = append(skills, map[string]any{
+			"name": localAgentSkillName,
+			"path": "builtin:" + localAgentSkillName,
+		})
+	}
 	for _, base := range e.skillDirs() {
 		entries, err := os.ReadDir(base)
 		if err != nil {
@@ -1534,6 +1552,13 @@ func (e *Executor) toolReadSkill(args map[string]any) (map[string]any, error) {
 	if !isSafeSkillName(name) {
 		return nil, fmt.Errorf("유효하지 않은 스킬 이름입니다: %q", name)
 	}
+	if e.localAgentRunner != nil && name == localAgentSkillName {
+		return map[string]any{
+			"name":    localAgentSkillName,
+			"content": localAgentSkillContent(),
+			"path":    "builtin:" + localAgentSkillName,
+		}, nil
+	}
 	for _, base := range e.skillDirs() {
 		baseAbs, err := filepath.Abs(base)
 		if err != nil {
@@ -1567,10 +1592,10 @@ func (e *Executor) toolReadSkill(args map[string]any) (map[string]any, error) {
 }
 
 const (
-	maxSkillDeclsCount   = 24
-	maxSkillReadBytes    = 8 * 1024
-	maxSkillDescBytes    = 240
-	maxSkillTotalBytes   = 8 * 1024
+	maxSkillDeclsCount = 24
+	maxSkillReadBytes  = 8 * 1024
+	maxSkillDescBytes  = 240
+	maxSkillTotalBytes = 8 * 1024
 )
 
 // CollectSkillDeclarations는 로컬 스킬 디렉터리의 SKILL.md 메타데이터를 안전하게 수집해
@@ -1583,6 +1608,15 @@ func (e *Executor) CollectSkillDeclarations() []proto.SkillDeclarationInfo {
 		seen       = make(map[string]bool)
 		totalBytes int
 	)
+	if e.localAgentRunner != nil {
+		decl := localAgentSkillDecl()
+		entrySize := len(decl.SkillNamespace) + len(decl.Name) + len(decl.Description)
+		if len(out) < maxSkillDeclsCount && totalBytes+entrySize <= maxSkillTotalBytes {
+			totalBytes += entrySize
+			seen[localAgentSkillName] = true
+			out = append(out, decl)
+		}
+	}
 	for idx, base := range e.skillDirs() {
 		namespace := "user"
 		if idx > 0 {

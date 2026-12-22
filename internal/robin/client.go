@@ -876,7 +876,7 @@ func canParallelizeToolBatch(calls []proto.RemoteFunctionCall) bool {
 		return false
 	}
 	for _, fc := range calls {
-		if !isParallelSafeReadOnlyTool(fc.Name) {
+		if !isParallelSafeReadOnlyTool(fc.Name) && !tools.IsLocalAgentDelegateCall(fc.Name, fc.Args) {
 			return false
 		}
 	}

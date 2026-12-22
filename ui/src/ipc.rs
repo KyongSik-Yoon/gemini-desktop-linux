@@ -810,6 +810,8 @@ pub struct ConversationTurn {
     #[serde(default)]
     pub tool_activities: Vec<RemoteToolActivity>,
     #[serde(default)]
+    pub subagents: Vec<SubagentActivity>,
+    #[serde(default)]
     pub generated_images: Vec<GeneratedImage>,
     #[serde(default)]
     pub artifacts: Vec<TurnArtifact>,
@@ -909,6 +911,26 @@ pub struct RemoteToolActivity {
     pub policy_blocked: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+pub struct SubagentActivity {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status_text: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub thought_summary: String,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub state: i32,
+    #[serde(default)]
+    pub tool_activities: Vec<RemoteToolActivity>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatStreamChunk {
@@ -932,6 +954,8 @@ pub struct ChatStreamChunk {
     pub status_text: String,
     #[serde(default)]
     pub tool_activities: Vec<RemoteToolActivity>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentActivity>,
     #[serde(default)]
     pub artifacts: Vec<TurnArtifact>,
     #[serde(default)]
@@ -2529,5 +2553,52 @@ mod tests {
         };
         let encoded = serde_json::to_string(&req).expect("ChatStreamRequest 직렬화");
         assert!(encoded.contains("\"agent_direct_message\":true"));
+    }
+
+    #[test]
+    fn subagent_activity_deserializes_and_defaults_when_omitted() {
+        let turn: ConversationTurn = serde_json::from_str(
+            r#"{
+                "subagents": [{
+                    "conversation_id": "sub_1",
+                    "title": "Researcher",
+                    "status_text": "Searching",
+                    "summary": "Found 3 docs",
+                    "thought_summary": "Comparing sources",
+                    "completed": true,
+                    "state": 2,
+                    "tool_activities": [{"id": "t1", "name": "search", "explanation": "web query"}]
+                }]
+            }"#,
+        )
+        .expect("ConversationTurn with subagents");
+        assert_eq!(turn.subagents.len(), 1);
+        assert_eq!(turn.subagents[0].conversation_id, "sub_1");
+        assert_eq!(turn.subagents[0].title, "Researcher");
+        assert!(turn.subagents[0].completed);
+        assert_eq!(turn.subagents[0].state, 2);
+        assert_eq!(turn.subagents[0].tool_activities.len(), 1);
+
+        let chunk: ChatStreamChunk = serde_json::from_str(
+            r#"{
+                "subagents": [{
+                    "conversation_id": "sub_2",
+                    "title": "Coder",
+                    "status_text": "Editing"
+                }]
+            }"#,
+        )
+        .expect("ChatStreamChunk with subagents");
+        assert_eq!(chunk.subagents.len(), 1);
+        assert_eq!(chunk.subagents[0].conversation_id, "sub_2");
+        assert!(!chunk.subagents[0].completed);
+
+        let legacy_turn: ConversationTurn =
+            serde_json::from_str(r#"{}"#).expect("legacy ConversationTurn");
+        assert!(legacy_turn.subagents.is_empty());
+
+        let legacy_chunk: ChatStreamChunk =
+            serde_json::from_str(r#"{}"#).expect("legacy ChatStreamChunk");
+        assert!(legacy_chunk.subagents.is_empty());
     }
 }

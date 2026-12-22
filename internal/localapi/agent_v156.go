@@ -38,6 +38,15 @@ func (s *Server) handleGetAgentMonothread(w http.ResponseWriter, r *http.Request
 			TopicClusters: []proto.MonothreadTopicCluster{},
 		}
 	}
+	parentConvID := res.ConversationID
+	if parentConvID == "" {
+		parentConvID = convID
+	}
+	for i := range res.Turns {
+		if len(res.Turns[i].Subagents) > 0 {
+			s.store.RecordSubagents(parentConvID, res.Turns[i].Subagents)
+		}
+	}
 	if s.remoteCtrl != nil && res.ConversationID != "" {
 		for i := range res.Turns {
 			if len(res.Turns[i].ToolActivities) > 0 {

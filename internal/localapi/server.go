@@ -196,6 +196,20 @@ func (s *Server) requireRobinClient(w http.ResponseWriter) bool {
 	return true
 }
 
+func (s *Server) RecordSubagent(parentConvID, childConvID, title string) {
+	if s == nil || s.store == nil {
+		return
+	}
+	childConvID = strings.TrimSpace(childConvID)
+	if childConvID == "" {
+		return
+	}
+	s.store.RecordSubagents(parentConvID, []proto.SubagentActivity{{
+		ConversationID: childConvID,
+		Title:          title,
+	}})
+}
+
 func sanitizeImageContentType(ct string) string {
 	mediaType := strings.TrimSpace(ct)
 	if idx := strings.Index(mediaType, ";"); idx >= 0 {
@@ -349,6 +363,15 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	}
 	// 첫 대화 목록 로드 시 백그라운드로 미디어 캐시를 예열해 대화 클릭 시 동기 블로킹을 줄인다.
 	s.warmMediaCacheAsync()
+	if r.URL.Query().Get("include_subagents") != "1" {
+		filtered := res.Conversations[:0]
+		for _, c := range res.Conversations {
+			if !s.store.IsSubagentConversation(c.ConversationID) {
+				filtered = append(filtered, c)
+			}
+		}
+		res.Conversations = filtered
+	}
 	prefs := s.store.GetPreferences()
 	if len(prefs.UnreadOverrides) > 0 {
 		for i := range res.Conversations {
@@ -871,6 +894,11 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
+	for i := range res.Turns {
+		if len(res.Turns[i].Subagents) > 0 {
+			s.store.RecordSubagents(convID, res.Turns[i].Subagents)
+		}
+	}
 	if s.remoteCtrl != nil {
 		for i := range res.Turns {
 			// 아직 실행 중인 턴의 대기 중 호출을 오탐하지 않도록 완료된 턴만 주석 처리한다.
@@ -1216,6 +1244,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			proactiveStarted = true
 			s.remoteCtrl.EnsureProactiveSession(chunk.ConversationID)
 		}
+		if len(chunk.Subagents) > 0 {
+			parentID := strings.TrimSpace(chunk.ConversationID)
+			if parentID == "" {
+				parentID = strings.TrimSpace(params.ConversationID)
+			}
+			s.store.RecordSubagents(parentID, chunk.Subagents)
+		}
 		wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
 		return writeSSE("chunk", wire)
 	})
@@ -1279,6 +1314,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 		s.store.AddLibraryEntries(entries)
 	}
+	if len(final.Subagents) > 0 {
+		parentID := strings.TrimSpace(final.ConversationID)
+		if parentID == "" {
+			parentID = strings.TrimSpace(params.ConversationID)
+		}
+		s.store.RecordSubagents(parentID, final.Subagents)
+	}
 	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 {
 		targetConvID := strings.TrimSpace(final.ConversationID)
 		if targetConvID == "" {
@@ -1320,6 +1362,7 @@ func (s *Server) recoverChatTurnAfterEOF(
 			len(turn.Artifacts) > 0 ||
 			len(turn.GeneratedImages) > 0 ||
 			len(turn.ToolActivities) > 0 ||
+			len(turn.Subagents) > 0 ||
 			turn.FollowUp != nil ||
 			turn.Elicitations != nil
 		if !hasPayload {
@@ -1409,6 +1452,9 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	}
 	if len(turn.ToolActivities) > 0 {
 		out.ToolActivities = turn.ToolActivities
+	}
+	if len(turn.Subagents) > 0 {
+		out.Subagents = proto.MergeSubagentActivities(out.Subagents, turn.Subagents)
 	}
 	if len(turn.Artifacts) > 0 {
 		out.Artifacts = turn.Artifacts
