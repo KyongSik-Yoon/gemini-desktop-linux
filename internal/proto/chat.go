@@ -303,25 +303,6 @@ type ElicitationsGroup struct {
 	Items   []ElicitationItem `json:"items"`
 }
 
-type AskQuestionOption struct {
-	Label       string `json:"label"`
-	Description string `json:"description,omitempty"`
-	Value       string `json:"value"`
-}
-
-type AskQuestionItem struct {
-	Prompt          string              `json:"prompt"`
-	MultiSelect     bool                `json:"multi_select,omitempty"`
-	AllowCustomText bool                `json:"allow_custom_text,omitempty"`
-	Options         []AskQuestionOption `json:"options,omitempty"`
-}
-
-type AskQuestionPrompt struct {
-	CallID    string            `json:"call_id,omitempty"`
-	Title     string            `json:"title,omitempty"`
-	Questions []AskQuestionItem `json:"questions,omitempty"`
-}
-
 // ConversationTurn은 대화방 내 단일 질문-응답 턴이다.
 type ConversationTurn struct {
 	ConversationID   string               `json:"conversation_id"`
@@ -518,7 +499,6 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			}
 			t.FollowUp = chosen.FollowUp
 			t.Elicitations = chosen.Elicitations
-			t.AskQuestion = ExtractAskQuestion(t.ToolActivities, t.AwaitingInput, t.ModelText)
 		case 5: // Timestamp
 			t.TimestampUnix = decodeTimestampSeconds(f.Bytes)
 		case 17: // 예약 실행 메타데이터 (f1 == 1)
@@ -1394,6 +1374,7 @@ type ChatStreamChunk struct {
 	FollowUp          *FollowUpPrompt      `json:"follow_up,omitempty"`
 	Elicitations      *ElicitationsGroup   `json:"elicitations,omitempty"`
 	AwaitingInput     bool                 `json:"awaiting_input,omitempty"`
+	HasRemyState      bool                 `json:"-"` // AwaitingInput이 이 청크에 실려 왔는가
 	AskQuestion       *AskQuestionPrompt   `json:"ask_question,omitempty"`
 	TargetDeviceName  string               `json:"target_device_name,omitempty"`
 	Title             string                  `json:"title,omitempty"`
@@ -1504,7 +1485,7 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 					chunk.Title = string(tf.Bytes)
 				}
 			}
-		case 6, 8: // status_update_response (StatusUpdateResponse)
+		case 6: // status_update_response (StatusUpdateResponse)
 			if f.WireType == WireBytes {
 				statusText, activities, subs := decodeStatusUpdateResponse(f.Bytes)
 				if statusText != "" {
@@ -1517,7 +1498,7 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 					chunk.Subagents = MergeSubagentActivities(chunk.Subagents, subs)
 				}
 				if waiting, known := decodeAwaitingInput(f.Bytes); known {
-					chunk.AwaitingInput = waiting
+					chunk.AwaitingInput, chunk.HasRemyState = waiting, true
 				}
 			}
 		case 9: // is_message_tree_completed
@@ -1541,10 +1522,6 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			}
 		}
 	}
-	if len(chunk.ToolActivities) > 1 {
-		chunk.ToolActivities = dedupToolActivities(chunk.ToolActivities)
-	}
-	chunk.AskQuestion = ExtractAskQuestion(chunk.ToolActivities, chunk.AwaitingInput, chunk.Text)
 	return chunk
 }
 
@@ -1904,261 +1881,6 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 		statusText = cleanToolStatusText(statusText, activities[0].Name)
 	}
 	return statusText, goalTitle, dedupToolActivities(activities), dedupSubagentActivities(subagents)
-}
-
-var (
-	askNumberedLineRe = regexp.MustCompile(`^\s*\d+[.)]\s+(.+)$`)
-	askBulletLineRe   = regexp.MustCompile(`^\s*(?:[-*•]|[A-Za-z][.)])\s+(.+)$`)
-	askMultiSelectCue = []string{
-		"select all",
-		"multi-select",
-		"multiple",
-		"choose any",
-		"which features",
-		"select one or more",
-		"one or more",
-		"all that apply",
-		"복수 선택",
-		"여러 개",
-		"모두 선택",
-	}
-)
-
-func stripAskHeadingMarker(s string) string {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "#") {
-		return s
-	}
-	rest := strings.TrimLeft(s, "#")
-	if rest == s || rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
-		return s
-	}
-	return strings.TrimSpace(rest)
-}
-
-func stripAskEmphasisMarkers(s string) string {
-	s = strings.TrimSpace(s)
-	for {
-		changed := false
-		for _, marker := range []string{"**", "__", "*", "_"} {
-			if len(s) > len(marker)*2 && strings.HasPrefix(s, marker) && strings.HasSuffix(s, marker) {
-				inner := strings.TrimSpace(s[len(marker) : len(s)-len(marker)])
-				if inner != "" && !strings.Contains(inner, marker) {
-					s = inner
-					changed = true
-					break
-				}
-			}
-		}
-		if !changed {
-			return s
-		}
-	}
-}
-
-func cleanAskQuestionText(s string) string {
-	s = stripAskHeadingMarker(s)
-	for _, marker := range []string{"**", "__"} {
-		s = strings.ReplaceAll(s, marker, "")
-	}
-	return strings.TrimSpace(stripAskEmphasisMarkers(s))
-}
-
-func matchAskNumberedLine(raw string) (string, bool) {
-	for _, candidate := range []string{stripAskHeadingMarker(raw), cleanAskQuestionText(raw)} {
-		m := askNumberedLineRe.FindStringSubmatch(candidate)
-		if len(m) < 2 {
-			continue
-		}
-		prompt := cleanAskQuestionText(m[1])
-		if prompt != "" {
-			return prompt, true
-		}
-	}
-	return "", false
-}
-
-func parseAskQuestionOption(raw string) AskQuestionOption {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return AskQuestionOption{}
-	}
-	if outer := stripAskEmphasisMarkers(s); outer != "" {
-		s = outer
-	}
-	bestIdx := -1
-	bestLen := 0
-	for _, sep := range []string{" — ", " - "} {
-		if idx := strings.Index(s, sep); idx > 0 && (bestIdx < 0 || idx < bestIdx) {
-			bestIdx = idx
-			bestLen = len(sep)
-		}
-	}
-	if idx := strings.Index(s, ": "); idx > 0 {
-		left := cleanAskQuestionText(s[:idx])
-		if left != "" && !strings.ContainsAny(left, ".?!") && (bestIdx < 0 || idx < bestIdx) {
-			bestIdx = idx
-			bestLen = 2
-		}
-	}
-	if bestIdx >= 0 {
-		left := cleanAskQuestionText(s[:bestIdx])
-		right := cleanAskQuestionText(s[bestIdx+bestLen:])
-		if left != "" && right != "" {
-			return AskQuestionOption{
-				Label:       left,
-				Description: right,
-				Value:       left,
-			}
-		}
-	}
-	label := cleanAskQuestionText(s)
-	return AskQuestionOption{
-		Label: label,
-		Value: label,
-	}
-}
-
-func isMultiSelectPrompt(prompt string) bool {
-	lower := strings.ToLower(prompt)
-	for _, cue := range askMultiSelectCue {
-		if strings.Contains(lower, cue) {
-			return true
-		}
-	}
-	return false
-}
-
-func ExtractAskQuestion(activities []RemoteToolActivity, awaitingInput bool, text string) *AskQuestionPrompt {
-	var act *RemoteToolActivity
-	for i := range activities {
-		a := &activities[i]
-		if a.Name == "ask_question" || a.ToolName == "ask_question" || a.Namespace == "ask_question" {
-			act = a
-			break
-		}
-	}
-	if act == nil || strings.TrimSpace(text) == "" {
-		return nil
-	}
-
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-	var parsed []AskQuestionItem
-
-	for i := 0; i < len(lines); {
-		prompt, ok := matchAskNumberedLine(lines[i])
-		if !ok {
-			i++
-			continue
-		}
-		j := i + 1
-		var options []AskQuestionOption
-		for j < len(lines) {
-			trimmed := strings.TrimSpace(lines[j])
-			if trimmed == "" {
-				if len(options) > 0 {
-					break
-				}
-				j++
-				continue
-			}
-			bm := askBulletLineRe.FindStringSubmatch(lines[j])
-			if len(bm) < 2 {
-				break
-			}
-			opt := parseAskQuestionOption(bm[1])
-			if opt.Label != "" {
-				options = append(options, opt)
-			}
-			j++
-		}
-		if prompt != "" && len(options) >= 2 {
-			parsed = append(parsed, AskQuestionItem{
-				Prompt:          prompt,
-				MultiSelect:     isMultiSelectPrompt(prompt),
-				AllowCustomText: true,
-				Options:         options,
-			})
-			i = j
-			continue
-		}
-		i++
-	}
-
-	if len(parsed) == 0 {
-		var currentPrompt string
-		for i := 0; i < len(lines); {
-			trimmed := strings.TrimSpace(lines[i])
-			if trimmed == "" {
-				i++
-				continue
-			}
-			if bm := askBulletLineRe.FindStringSubmatch(lines[i]); len(bm) >= 2 {
-				var options []AskQuestionOption
-				j := i
-				for j < len(lines) {
-					m := askBulletLineRe.FindStringSubmatch(lines[j])
-					if len(m) < 2 {
-						break
-					}
-					opt := parseAskQuestionOption(m[1])
-					if opt.Label != "" {
-						options = append(options, opt)
-					}
-					j++
-				}
-				if currentPrompt != "" && len(options) >= 2 {
-					parsed = append(parsed, AskQuestionItem{
-						Prompt:          currentPrompt,
-						MultiSelect:     isMultiSelectPrompt(currentPrompt),
-						AllowCustomText: true,
-						Options:         options,
-					})
-					currentPrompt = ""
-				}
-				i = j
-				continue
-			}
-			if _, ok := matchAskNumberedLine(lines[i]); ok {
-				var options []AskQuestionOption
-				j := i
-				for j < len(lines) {
-					optText, ok := matchAskNumberedLine(lines[j])
-					if !ok {
-						break
-					}
-					opt := parseAskQuestionOption(optText)
-					if opt.Label != "" {
-						options = append(options, opt)
-					}
-					j++
-				}
-				if currentPrompt != "" && len(options) >= 2 {
-					parsed = append(parsed, AskQuestionItem{
-						Prompt:          currentPrompt,
-						MultiSelect:     isMultiSelectPrompt(currentPrompt),
-						AllowCustomText: true,
-						Options:         options,
-					})
-					currentPrompt = ""
-				}
-				i = j
-				continue
-			}
-			currentPrompt = cleanAskQuestionText(trimmed)
-			i++
-		}
-	}
-
-	if len(parsed) == 0 {
-		return nil
-	}
-
-	return &AskQuestionPrompt{
-		CallID:    act.ID,
-		Title:     act.Explanation,
-		Questions: parsed,
-	}
 }
 
 // decodeAwaitingInput은 remy_processing_state(13) 안의 상태(5.1)가 "답변 대기"(2)인지 본다.

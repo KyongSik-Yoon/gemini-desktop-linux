@@ -110,7 +110,7 @@ var (
 		2:  true, // ResponseIdentifiers
 		4:  true, // TitleUpdate
 		6:  true, // status_update_response (StatusUpdateResponse)
-		8:  true,
+		8:  true, // 6번으로 이미 받은 상태들을 마지막에 모아 한 번 더 보낸 것
 		9:  true, // is_message_tree_completed
 		25: true, // bard_mode_id
 		30: true, // model_attribution_name

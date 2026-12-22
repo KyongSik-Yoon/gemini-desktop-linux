@@ -102,7 +102,7 @@ type WorkspaceStore struct {
 	prefs           UIPreferences
 	subagentParents map[string]string
 	subagentOrder   []string
-	askQuestions    []StoredAskQuestion
+	askQuestions    []storedAskQuestion
 	runningScheds   map[string]bool
 }
 
