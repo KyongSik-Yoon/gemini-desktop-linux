@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"bytes"
 	"testing"
 )
 
@@ -329,5 +330,21 @@ func TestDecodeStructAndValueDepthLimit(t *testing.T) {
 	}
 	if listDepth > maxStructDepth {
 		t.Fatalf("ListValue 재귀 깊이 제한(%d)을 초과함: depth=%d", maxStructDepth, listDepth)
+	}
+}
+
+// 서버는 모르는 칸을 버리고 성공으로 답한다. 칸 번호가 틀려도 오류가 나지 않고
+// 기기만 목록에 남으므로, 요청 모양을 바이트로 고정해 둔다.
+func TestEncodeUnregisterDeviceRequest(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	want := append([]byte{
+		0x0a, 0x02, 0x20, 0x15, // 1: request_metadata
+		0x10, 0x09, // 2: target_surface = GEMINI_MACOS (9)
+		0x1a, 0x26, 0x12, 0x24, // 3: device_id { 2: 기기 UUID (36바이트) }
+	}, id...)
+
+	got := EncodeUnregisterDeviceRequest([]byte{0x20, 0x15}, id)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("UnregisterDevice 요청 불일치:\n got %x\nwant %x", got, want)
 	}
 }
