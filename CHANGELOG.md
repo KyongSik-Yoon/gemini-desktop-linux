@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **File Edits From Gemini No Longer Hit the Wrong Place**: When Gemini works on your files, creating a file no longer silently replaces one that already exists, a replacement stays inside the lines Gemini named, and "replace all" replaces every match. Editing several places in one step used to report success without changing anything; it now works, and if any part cannot be applied, the file is left untouched and Gemini is told why.
+
 ## [v0.9.1] - 2026-12-21
 
 
