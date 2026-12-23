@@ -988,6 +988,7 @@ impl App {
         };
 
         let mention_open = self.mention_query.is_some();
+        let mention_has_choices = self.mention_has_choices();
         let editor = text_editor(&self.composer)
             .id("composer-input")
             .placeholder(placeholder)
@@ -1002,6 +1003,9 @@ impl App {
                     )
                 {
                     return None;
+                }
+                if mention_has_choices && let Some(message) = crate::mention::key_message(&key_press) {
+                    return Some(text_editor::Binding::Custom(message));
                 }
                 if matches!(
                     key_press.key.as_ref(),

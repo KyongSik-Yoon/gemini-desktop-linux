@@ -10,6 +10,7 @@ mod icons;
 mod ipc;
 mod loading;
 mod markdown_view;
+mod mention;
 mod modals;
 mod pages;
 mod popovers;
@@ -650,6 +651,10 @@ pub(crate) struct App {
     pub(crate) personalize_tab: String,
     pub(crate) personalize_search: String,
     pub(crate) mention_query: Option<String>,
+    /// 멘션 창에서 고른 줄.
+    pub(crate) mention_selected: usize,
+    /// 멘션 창이 뜨거나 밀린 뒤 마우스 신호를 한 번 받았는가. 그다음 신호부터 마우스로 고른다.
+    pub(crate) mention_hover_armed: bool,
 
     // Gems / 노트북 / 예약 / 라이브러리
     pub(crate) bots: Vec<BotSummary>,
@@ -891,6 +896,9 @@ pub(crate) enum Message {
     SelectFeatureMode(i32),
     ClearFeatureMode,
     InsertMention(String),
+    MoveMention(isize),
+    HoverMention(usize),
+    PickMention,
     CloseMentionMenu,
 
     // 대화 선택 · 관리 · 공유 · 읽지않음 · 피드백
@@ -1158,6 +1166,8 @@ impl App {
             personalize_tab: "explore".into(),
             personalize_search: String::new(),
             mention_query: None,
+            mention_selected: 0,
+            mention_hover_armed: false,
             bots: Vec::new(),
             bots_loading: true,
             active_bot_id: None,
@@ -3377,6 +3387,12 @@ impl App {
                 }
                 Task::none()
             }
+            Message::MoveMention(step) => self.move_mention(step),
+            Message::HoverMention(idx) => {
+                self.hover_mention(idx);
+                Task::none()
+            }
+            Message::PickMention => self.pick_mention(),
             Message::CloseMentionMenu => {
                 self.mention_query = None;
                 Task::none()
@@ -5132,7 +5148,7 @@ impl App {
                     ));
                     let current = self.composer.text();
                     self.composer_has_text = !current.trim().is_empty();
-                    self.mention_query = extract_mention_query(&current);
+                    return self.refresh_mention(&current);
                 }
                 Task::none()
             }
@@ -5183,7 +5199,7 @@ impl App {
                 if is_edit {
                     let current = self.composer.text();
                     self.composer_has_text = !current.trim().is_empty();
-                    self.mention_query = extract_mention_query(&current);
+                    return self.refresh_mention(&current);
                 }
                 Task::none()
             }

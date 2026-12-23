@@ -321,6 +321,12 @@ fn 팝오버_스냅샷() {
         let mut app = sample_app(mode);
         app.device_menu_open = true;
         shoot(&app, &format!("popover-device-menu-{tag}"));
+        for (name, in_chat, selected) in [("welcome", false, 0), ("chat", true, 4), ("last", true, 8)] {
+            let mut app = mention_app(mode, in_chat);
+            app.mention_query = Some(String::new());
+            app.mention_selected = selected;
+            shoot(&app, &format!("popover-mention-{name}-{tag}"));
+        }
     }
 }
 
@@ -868,6 +874,163 @@ fn 멘션_창을_esc_로_닫아도_입력창_포커스가_남는다() {
         let (_, typed) = send(&mut app, cache, typing("a"));
         assert!(typed, "Esc 뒤에도 입력됨 (대화 안: {in_chat})");
         assert_eq!(app.composer.text().trim_end(), "@a");
+    }
+}
+
+/// 기본 항목 6개에 MCP 서버 3개를 더해, 멘션 목록이 창보다 길다.
+fn mention_app(mode: ThemeMode, in_chat: bool) -> App {
+    let mut app = sample_app(mode);
+    app.locale = Locale::En;
+    if in_chat {
+        sample_chat(&mut app);
+    }
+    app.remote_status.mcp_servers = ["Git", "Obsidian", "Blender"]
+        .map(|name| de(json!({"server_id": name, "display_name": name})))
+        .into();
+    app
+}
+
+/// 입력창을 누르고 `@` 를 친 뒤, 키보드와 마우스로 멘션을 고른다.
+#[test]
+fn 멘션을_키보드와_마우스로_고른다() {
+    use iced_test::core::{clipboard, keyboard::key::Named, mouse, renderer::Headless};
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+    use iced_test::simulator::{click, tap_key, typewrite};
+
+    let size = Size::new(WINDOW.0, WINDOW.1);
+    let mut renderer = iced_test::futures::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        font_regular(),
+        14.0.into(),
+        Some("tiny-skia"),
+    ))
+    .expect("렌더러");
+    let center = |app: &App, target: &'static str| {
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        let mut sim = Simulator::with_size(settings, size, app.view(window::Id::unique()));
+        if target == "composer-input" {
+            sim.find(iced_test::selector::id(target)).expect("입력창").bounds().center()
+        } else {
+            sim.find(target).expect(target).bounds().center()
+        }
+    };
+    for in_chat in [false, true] {
+        let mut app = mention_app(ThemeMode::Light, in_chat);
+        let input = center(&app, "composer-input");
+        let mut cache = Some(Cache::default());
+        let mut send = |app: &mut App, at: iced::Point, events: Vec<iced::Event>| {
+            // 이벤트마다 화면을 다시 만들어 실제 앱처럼 바로 반영한다.
+            for event in events {
+                let mut messages = Vec::new();
+                let mut ui = UserInterface::build(app.view(window::Id::unique()), size, cache.take().expect("캐시"), &mut renderer);
+                let _ = ui.update(&[event], mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut messages);
+                cache = Some(ui.into_cache());
+                for message in messages {
+                    let _ = app.update(message);
+                }
+            }
+        };
+        let key = |k: Named| tap_key(k, None).collect::<Vec<_>>();
+        let moved = |at: iced::Point| vec![iced::Event::Mouse(mouse::Event::CursorMoved { position: at })];
+        let body = |app: &App| app.composer.text().trim_end_matches('\n').to_string();
+
+        // 아래로 두 칸 내려가 Enter: 보내지 않고 멘션만 넣는다.
+        send(&mut app, input, click().collect());
+        send(&mut app, input, typewrite("@").collect());
+        assert_eq!(app.mention_selected, 0);
+        send(&mut app, input, key(Named::ArrowDown));
+        send(&mut app, input, key(Named::ArrowDown));
+        let sent = app.messages.len();
+        send(&mut app, input, key(Named::Enter));
+        assert_eq!(body(&app), "@Gmail ");
+        assert!(app.mention_query.is_none() && app.messages.len() == sent);
+
+        // 맨 위에서 위로 가면 7개 뒤에 숨어 있던 맨 끝 항목이다. Tab 으로도 고른다.
+        send(&mut app, input, typewrite("@").collect());
+        send(&mut app, input, key(Named::ArrowUp));
+        send(&mut app, input, key(Named::Tab));
+        assert_eq!(body(&app), "@Gmail @Blender ");
+
+        // 찾는 말이 바뀌면 맨 위부터 다시 고른다.
+        send(&mut app, input, typewrite("@").collect());
+        send(&mut app, input, key(Named::ArrowDown));
+        send(&mut app, input, typewrite("obs").collect());
+        assert_eq!(app.mention_selected, 0);
+        send(&mut app, input, key(Named::Enter));
+        assert_eq!(body(&app), "@Gmail @Blender @Obsidian ");
+
+        // 마우스 밑에 창이 뜬 것만으로는 고르지 않고, 움직이면 고른다. 눌러 넣은 뒤에도 이어서 친다.
+        app.composer = iced::widget::text_editor::Content::new();
+        send(&mut app, input, typewrite("@").collect());
+        let calendar = center(&app, "@Google Calendar");
+        send(&mut app, calendar, moved(calendar));
+        assert_eq!(app.mention_selected, 0, "가만히 있는 마우스");
+        let nudged = calendar + iced::Vector::new(1.0, 0.0);
+        send(&mut app, nudged, moved(nudged));
+        assert_eq!(app.mention_selected, 3, "움직인 마우스");
+        send(&mut app, nudged, click().collect());
+        send(&mut app, nudged, typewrite("a").collect());
+        assert_eq!(body(&app), "@Google Calendar a", "눌러 고른 뒤 (대화 안: {in_chat})");
+
+        // 맞는 항목이 없으면 Enter 는 평소처럼 보낸다.
+        app.composer = iced::widget::text_editor::Content::new();
+        send(&mut app, input, typewrite("@zzz").collect());
+        assert!(app.mention_query.is_some() && !app.mention_has_choices());
+        app.is_streaming = false;
+        send(&mut app, input, key(Named::Enter));
+        assert!(app.messages.iter().any(|m| m.raw_text == "@zzz"));
+    }
+}
+
+/// 목록이 창보다 길어도, 위아래 키로 고른 줄은 늘 보인다.
+#[test]
+fn 멘션_목록은_고른_줄을_따라_밀린다() {
+    use iced_test::core::{renderer::Headless, widget::Operation, widget::operation};
+    use iced_test::futures::futures::{StreamExt, executor::block_on};
+    use iced_test::runtime::{Action, task, user_interface::{Cache, UserInterface}};
+    use iced_test::selector::Selector;
+
+    let mut renderer = block_on(<iced::Renderer as Headless>::new(font_regular(), 14.0.into(), Some("tiny-skia"))).expect("렌더러");
+    let names = [
+        "Computer Use", "Google Drive", "Gmail", "Google Calendar", "YouTube", "user-instructions", "Git", "Obsidian", "Blender",
+    ];
+    for (in_chat, height) in [(true, WINDOW.1), (true, 520.0), (false, 520.0)] {
+        let size = Size::new(WINDOW.0, height);
+        let mut app = mention_app(ThemeMode::Light, in_chat);
+        app.window_height = height;
+        app.mention_query = Some(String::new());
+        let mut cache = Cache::default();
+        for step in [1; 9].into_iter().chain([-1; 9]) {
+            let scroll = app.update(crate::Message::MoveMention(step));
+            let mut ui = UserInterface::build(app.view(window::Id::unique()), size, cache, &mut renderer);
+            let actions = task::into_stream(scroll).map(|s| block_on(s.collect::<Vec<_>>())).unwrap_or_default();
+            for action in actions {
+                if let Action::Widget(mut op) = action {
+                    ui.operate(&renderer, op.as_mut());
+                }
+            }
+            let name = format!("@{}", names[app.mention_selected]);
+            let mut find = Selector::find(name.as_str());
+            ui.operate(&renderer, &mut operation::black_box(&mut find));
+            let operation::Outcome::Some(Some(row)) = find.finish() else { panic!("{name} 없음") };
+            let seen = row.visible_bounds().unwrap_or_default();
+            assert!((seen.height - row.bounds().height).abs() < 0.5, "{name} 가려짐 (대화 안: {in_chat}, 높이 {height})");
+            cache = ui.into_cache();
+        }
+    }
+}
+
+/// 설명이 길어도 오른쪽 종류 글자가 목록 밖으로 나가지 않는다.
+#[test]
+fn 멘션_종류_글자가_칸_안에_있다() {
+    for locale in [Locale::Ko, Locale::En, Locale::Ja, Locale::Zh] {
+        let mut app = mention_app(ThemeMode::Light, true);
+        app.locale = locale;
+        app.mention_query = Some("YouTube".into());
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        let mut sim = Simulator::with_size(settings, Size::new(WINDOW.0, WINDOW.1), app.view(window::Id::unique()));
+        let list = sim.find(iced_test::selector::id("mention-list")).expect("목록").bounds();
+        let badge = sim.find(crate::i18n::t(locale, "커넥터")).expect("종류").bounds();
+        assert!(badge.x + badge.width <= list.x + list.width - 9.0, "{badge:?} / {list:?}");
     }
 }
 

@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Features
+
+- **Pick from the @ List with the Keyboard**: When the `@` list is open, press Up or Down to move and Enter or Tab to insert the highlighted item. The list now scrolls, so every connected MCP server is in it; before, only the first seven items were shown. Each item also has its own icon, and long descriptions no longer push the label on the right out of the list.
+
 ### Fixes & Polish
 
 - **Keep Typing After Closing the @ List**: Pressing Esc to close the list that opens when you type `@` no longer takes the cursor out of the message box.
