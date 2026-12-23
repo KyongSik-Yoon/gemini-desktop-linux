@@ -6,6 +6,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ## [Unreleased]
 
+<!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
+
+## [v0.10.0] - 2026-12-23
+
 ### Features
 
 - **Question Cards**: When Gemini asks you something before it starts a task, the question appears as a card above the message box. Pick one or more options, type your own answer, or both, then press **Send answer**. Several questions are shown one at a time. The card is still there after you refresh the chat or restart the app, and stays in the conversation with your answer.
