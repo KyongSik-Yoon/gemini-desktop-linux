@@ -1349,6 +1349,21 @@ fn action_card_click_and_state_guards() {
         assert!(sim.find("Action card").is_err());
     }
 
+    let mut streaming_only = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut streaming_only, true);
+    streaming_only.is_streaming = true;
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            streaming_only.view(window::Id::unique()),
+        );
+        assert!(sim.find("Waiting for your reply").is_err());
+        assert!(sim.find("Action card").is_err());
+        assert!(sim.find("Allow").is_err());
+        assert!(sim.find("Cancel").is_err());
+    }
+
     let mut err_app = sample_app(ThemeMode::Dark);
     sample_action_card_chat(&mut err_app, true);
     err_app.is_streaming = true;

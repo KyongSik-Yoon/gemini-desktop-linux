@@ -8067,6 +8067,17 @@ mod url_safety_tests {
         app.apply_chunk(&done_ch, true);
         assert!(!app.messages[1].awaiting_input);
 
+        app.messages[1].awaiting_input = true;
+        app.is_streaming = true;
+        let msg_count_before = app.messages.len();
+        let _ = app.update(Message::SubmitActionCardReply(1, "Allow".into()));
+        assert!(app.messages[1].awaiting_input);
+        assert_eq!(app.messages.len(), msg_count_before);
+
+        app.is_streaming = false;
+        let _ = app.update(Message::SubmitActionCardReply(1, "Allow".into()));
+        assert!(!app.messages[1].awaiting_input);
+
         app.is_streaming = true;
         app.stream_started_at = Some(std::time::Instant::now());
         app.cancel_active_stream();
