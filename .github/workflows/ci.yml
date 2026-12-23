@@ -14,6 +14,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
       - name: Static perf-regression guard
         run: ./scripts/perf-guard.sh
+      - name: Release notes script
+        run: sh scripts/release-notes-test.sh
 
   go-daemon:
     runs-on: ubuntu-latest
