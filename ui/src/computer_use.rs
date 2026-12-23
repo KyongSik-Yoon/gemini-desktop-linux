@@ -311,6 +311,7 @@ impl App {
             return;
         }
         self.computer_use.attached = true;
+        self.end_lasting_feature_mode();
         self.composer_mode = ComposerMode::Task;
         if !self.remote_status.device_id.is_empty() {
             self.selected_device_id = Some(self.remote_status.device_id.clone());
@@ -1135,6 +1136,15 @@ mod tests {
         assert_eq!(app.messages[0].raw_text, "@Computer Use 계산기 열어줘");
         assert_eq!(app.selected_device_id.as_deref(), Some("dev-a"));
         assert!(!app.computer_use.attached, "칩은 한 번 보내면 떨어진다");
+    }
+
+    #[test]
+    fn 컴퓨터_사용을_부르면_가이드_학습이_꺼진다() {
+        let mut app = app(json!({"enabled": true, "eligibility": "yes"}));
+        app.selected_feature_mode = crate::FEATURE_MODE_GUIDED_LEARNING;
+        let _ = app.update(Message::ComputerUse(Msg::Pick));
+        assert!(app.computer_use.attached);
+        assert_eq!(app.selected_feature_mode, 0);
     }
 
     #[test]

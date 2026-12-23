@@ -8,6 +8,15 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Features
+
+- **Pick from the @ List with the Keyboard**: When the `@` list is open, press Up or Down to move and Enter or Tab to insert the highlighted item. The list now scrolls, so every connected MCP server is in it; before, only the first seven items were shown. Each item also has its own icon, and long descriptions no longer push the label on the right out of the list.
+
+### Fixes & Polish
+
+- **Keep Typing After Closing the @ List**: Pressing Esc to close the list that opens when you type `@` no longer takes the cursor out of the message box.
+- **Guided Learning and Canvas Stay On**: Guided Learning and Canvas now stay on for the whole chat instead of turning off after one message. Press the X on the chip to turn the tool off. It also turns off when you open another chat or switch to a task on your PC.
+
 ## [v0.10.0] - 2026-12-23
 
 ### Features

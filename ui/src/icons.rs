@@ -95,6 +95,8 @@ pub enum Icon {
     ArrowDown,
     Cursor,
     ChevronLeft,
+    Mail,
+    Calendar,
 }
 
 impl Icon {
@@ -164,6 +166,10 @@ impl Icon {
             // 우측 쉐브론
             Self::ChevronRight => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>"#,
             Self::ChevronLeft => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 6 9 12 15 18"/></svg>"#,
+            // 메일 (봉투)
+            Self::Mail => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polyline points="4 7.5 12 13 20 7.5"/></svg>"#,
+            // 달력
+            Self::Calendar => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><line x1="3.5" y1="10" x2="20.5" y2="10"/><line x1="8" y1="3" x2="8" y2="6.5"/><line x1="16" y1="3" x2="16" y2="6.5"/></svg>"#,
             // 임시 채팅 (원본 우측 상단 점선 말풍선 + 연필)
             Self::TempChat => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path stroke-dasharray="2.8 2.6" d="M20.5 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L3 20.5l1.4-5.1A8.5 8.5 0 1 1 20.5 11.5z"/><path d="M9.5 14.5l4.8-4.8a1.2 1.2 0 0 1 1.7 1.7l-4.8 4.8-2.2.5.5-2.2z"/></svg>"#,
             // 첨부 파일
@@ -207,7 +213,7 @@ impl Icon {
         }
     }
 
-    const ALL: [Self; 53] = [
+    const ALL: [Self; 55] = [
         Self::Sparkle,
         Self::SidebarToggle,
         Self::NewChat,
@@ -261,10 +267,12 @@ impl Icon {
         Self::ArrowDown,
         Self::Cursor,
         Self::ChevronLeft,
+        Self::Mail,
+        Self::Calendar,
     ];
 
     fn cached_handle(self) -> svg::Handle {
-        static HANDLES: OnceLock<[svg::Handle; 53]> = OnceLock::new();
+        static HANDLES: OnceLock<[svg::Handle; 55]> = OnceLock::new();
         let table = HANDLES.get_or_init(|| Self::ALL.map(|icon| svg::Handle::from_memory(icon.raw_svg())));
         table[self as usize].clone()
     }

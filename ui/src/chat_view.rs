@@ -987,11 +987,26 @@ impl App {
             t(loc, "Gemini에게 물어보기").to_string()
         };
 
+        let mention_open = self.mention_query.is_some();
+        let mention_has_choices = self.mention_has_choices();
         let editor = text_editor(&self.composer)
             .id("composer-input")
             .placeholder(placeholder)
             .on_action(Message::EditorAction)
-            .key_binding(|key_press| {
+            .key_binding(move |key_press| {
+                // iced 는 Esc 를 받으면 포커스를 버린다. 멘션 창은 전역 Esc 처리(`RuntimeEvent`)가 닫으므로
+                // 여기서는 아무것도 하지 않아, 창을 닫은 뒤에도 이어서 칠 수 있게 한다.
+                if mention_open
+                    && matches!(
+                        key_press.key.as_ref(),
+                        keyboard::Key::Named(keyboard::key::Named::Escape)
+                    )
+                {
+                    return None;
+                }
+                if mention_has_choices && let Some(message) = crate::mention::key_message(&key_press) {
+                    return Some(text_editor::Binding::Custom(message));
+                }
                 if matches!(
                     key_press.key.as_ref(),
                     keyboard::Key::Named(keyboard::key::Named::Enter)

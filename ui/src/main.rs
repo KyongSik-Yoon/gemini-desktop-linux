@@ -10,6 +10,7 @@ mod icons;
 mod ipc;
 mod loading;
 mod markdown_view;
+mod mention;
 mod modals;
 mod pages;
 mod popovers;
@@ -113,6 +114,11 @@ pub(crate) const FEATURE_MODE_GUIDED_LEARNING: i32 = 24;
 pub(crate) const THINKING_LOW: i32 = 1;
 pub(crate) const THINKING_HIGH: i32 = 2;
 pub(crate) const THINKING_MEDIUM: i32 = 4;
+
+/// 묻고 고치며 이어 가는 도구라 같은 채팅에서 계속 켜 두는가. 나머지는 한 번 보내면 꺼진다.
+fn feature_mode_stays_on(mode: i32) -> bool {
+    matches!(mode, FEATURE_MODE_GUIDED_LEARNING | FEATURE_MODE_CANVAS)
+}
 
 pub(crate) fn feature_mode_label(mode: i32) -> Option<&'static str> {
     match mode {
@@ -645,6 +651,10 @@ pub(crate) struct App {
     pub(crate) personalize_tab: String,
     pub(crate) personalize_search: String,
     pub(crate) mention_query: Option<String>,
+    /// 멘션 창에서 고른 줄.
+    pub(crate) mention_selected: usize,
+    /// 멘션 창이 뜨거나 밀린 뒤 마우스 신호를 한 번 받았는가. 그다음 신호부터 마우스로 고른다.
+    pub(crate) mention_hover_armed: bool,
 
     // Gems / 노트북 / 예약 / 라이브러리
     pub(crate) bots: Vec<BotSummary>,
@@ -886,6 +896,9 @@ pub(crate) enum Message {
     SelectFeatureMode(i32),
     ClearFeatureMode,
     InsertMention(String),
+    MoveMention(isize),
+    HoverMention(usize),
+    PickMention,
     CloseMentionMenu,
 
     // 대화 선택 · 관리 · 공유 · 읽지않음 · 피드백
@@ -1153,6 +1166,8 @@ impl App {
             personalize_tab: "explore".into(),
             personalize_search: String::new(),
             mention_query: None,
+            mention_selected: 0,
+            mention_hover_armed: false,
             bots: Vec::new(),
             bots_loading: true,
             active_bot_id: None,
@@ -1426,8 +1441,16 @@ impl App {
         self.composer_mode = ComposerMode::Chat;
     }
 
+    /// 계속 켜 둔 도구를 끈다. 다른 채팅이나 PC 작업으로 넘어갈 때 부른다.
+    pub(crate) fn end_lasting_feature_mode(&mut self) {
+        if feature_mode_stays_on(self.selected_feature_mode) {
+            self.selected_feature_mode = 0;
+        }
+    }
+
     fn reset_chat_state(&mut self, clear_bot: bool) {
         self.cancel_active_stream();
+        self.end_lasting_feature_mode();
         self.active_section = ActiveSection::Chat;
         if clear_bot {
             self.active_bot_id = None;
@@ -3364,6 +3387,12 @@ impl App {
                 }
                 Task::none()
             }
+            Message::MoveMention(step) => self.move_mention(step),
+            Message::HoverMention(idx) => {
+                self.hover_mention(idx);
+                Task::none()
+            }
+            Message::PickMention => self.pick_mention(),
             Message::CloseMentionMenu => {
                 self.mention_query = None;
                 Task::none()
@@ -4757,6 +4786,9 @@ impl App {
             // --- 입력창 · 화면 공유 · 마이크 · 스트리밍 ---
             Message::SetComposerMode(mode) => {
                 if self.composer_mode != mode {
+                    if mode == ComposerMode::Task {
+                        self.end_lasting_feature_mode();
+                    }
                     self.composer_mode = mode;
                     self.welcome_glow_cache.clear();
                 }
@@ -5116,7 +5148,7 @@ impl App {
                     ));
                     let current = self.composer.text();
                     self.composer_has_text = !current.trim().is_empty();
-                    self.mention_query = extract_mention_query(&current);
+                    return self.refresh_mention(&current);
                 }
                 Task::none()
             }
@@ -5167,7 +5199,7 @@ impl App {
                 if is_edit {
                     let current = self.composer.text();
                     self.composer_has_text = !current.trim().is_empty();
-                    self.mention_query = extract_mention_query(&current);
+                    return self.refresh_mention(&current);
                 }
                 Task::none()
             }
@@ -5629,7 +5661,11 @@ impl App {
             Some(m) => (m.mode_category, m.id.clone(), m.supports_thinking),
             None => (0, String::new(), false),
         };
-        let feature_mode = std::mem::take(&mut self.selected_feature_mode);
+        let feature_mode = self.selected_feature_mode;
+        // PC 작업에서는 이 값이 PC 도구 모드를 대신해 버리므로 남기지 않는다.
+        if !feature_mode_stays_on(feature_mode) || use_remote_device {
+            self.selected_feature_mode = 0;
+        }
         let thinking_level = if supports_thinking {
             self.thinking_level
         } else {
@@ -6744,7 +6780,9 @@ fn usage_bucket_sort_key(b: &ipc::UsageBucket) -> i32 {
 #[cfg(test)]
 mod url_safety_tests {
     use super::{
-        App, ChatMessage, ChatStreamChunk, ChatViewport, ComposerMode, FEATURE_MODE_CANVAS, Locale,
+        App, ChatMessage, ChatStreamChunk, ChatViewport, ComposerMode, FEATURE_MODE_CANVAS, FEATURE_MODE_DEEP_RESEARCH,
+        FEATURE_MODE_FLASHCARDS, FEATURE_MODE_GUIDED_LEARNING, FEATURE_MODE_IMAGE, FEATURE_MODE_MUSIC,
+        FEATURE_MODE_QUIZ, FEATURE_MODE_VIDEO, Locale,
         Message, RemoteEvent, SIDEBAR_DEFAULT_WIDTH,
         SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, StreamEvent, UIPreferences, capture, civil_from_days,
         clamp_sidebar_width, format_turn_timestamp, ipc::ToolExecEvent, is_safe_external_url,
@@ -6876,6 +6914,54 @@ mod url_safety_tests {
         let _ = app.update(Message::AddNotebookUrlSource);
         assert!(app.editing_notebook.sources.contains(&"https://example.com".to_string()));
         assert!(app.notebook_url_draft.is_empty());
+    }
+
+    #[test]
+    fn 가이드_학습과_캔버스만_같은_채팅에서_계속_켜져_있다() {
+        for mode in [FEATURE_MODE_GUIDED_LEARNING, FEATURE_MODE_CANVAS] {
+            let sent = || {
+                let (mut app, _) = App::new(true);
+                let _ = app.update(Message::SelectFeatureMode(mode));
+                let _ = app.dispatch_prompt("첫 질문".into(), Vec::new());
+                app
+            };
+            let mut app = sent();
+            let _ = app.dispatch_prompt("둘째 질문".into(), Vec::new());
+            assert_eq!(app.selected_feature_mode, mode);
+
+            for leave in [
+                Message::ClearFeatureMode,
+                Message::NewChat,
+                Message::SelectConversation("c_2".into(), "다른 대화".into()),
+                Message::SetComposerMode(ComposerMode::Task),
+            ] {
+                let mut app = sent();
+                let name = format!("{mode}: {leave:?}");
+                let _ = app.update(leave);
+                assert_eq!(app.selected_feature_mode, 0, "{name}");
+            }
+
+            // PC 작업에서 고르면 한 번만 쓴다.
+            let (mut app, _) = App::new(true);
+            app.composer_mode = ComposerMode::Task;
+            let _ = app.update(Message::SelectFeatureMode(mode));
+            let _ = app.dispatch_prompt("PC 작업".into(), Vec::new());
+            assert_eq!(app.selected_feature_mode, 0, "{mode}: PC 작업");
+        }
+
+        for mode in [
+            FEATURE_MODE_DEEP_RESEARCH,
+            FEATURE_MODE_IMAGE,
+            FEATURE_MODE_VIDEO,
+            FEATURE_MODE_MUSIC,
+            FEATURE_MODE_QUIZ,
+            FEATURE_MODE_FLASHCARDS,
+        ] {
+            let (mut app, _) = App::new(true);
+            let _ = app.update(Message::SelectFeatureMode(mode));
+            let _ = app.dispatch_prompt("만들어 줘".into(), Vec::new());
+            assert_eq!(app.selected_feature_mode, 0, "{mode}: 한 번만");
+        }
     }
 
     #[test]
