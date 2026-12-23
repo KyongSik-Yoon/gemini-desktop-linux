@@ -149,8 +149,17 @@ fn group_card_style(bg: Color, border_col: Color) -> container::Style {
 
 pub(crate) const TOP_BAR_HEIGHT: f32 = 2.0;
 
+/// 진행선 자리. 쉴 때도 비워 두어, 켜지고 꺼질 때 아래 내용이 밀리지 않는다.
+pub(crate) fn top_bar_slot(pal: &AppTheme, phase: f32, loading: bool) -> Element<'static, Message> {
+    if loading {
+        top_bar(pal, phase)
+    } else {
+        space::vertical().height(Length::Fixed(TOP_BAR_HEIGHT)).into()
+    }
+}
+
 /// 헤더 바로 아래에 붙는 2px 흐르는 인디터미네이트 진행선.
-pub(crate) fn top_bar(pal: &AppTheme, phase: f32) -> Element<'static, Message> {
+fn top_bar(pal: &AppTheme, phase: f32) -> Element<'static, Message> {
     let p = phase.rem_euclid(1.0);
     let center = -0.25 + p * 1.50;
     let half_w = 0.24;

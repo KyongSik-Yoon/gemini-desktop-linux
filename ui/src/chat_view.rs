@@ -342,15 +342,12 @@ impl App {
         // 상단 진행선·드래그 배너·오류 배너·임시 채팅 배너를 단일 고정 슬롯(top_banners, child 1)에
         // 모아 두어, 새로고침(refreshing_conversation)이나 배너 토글 시 main_content(child 2)의
         // iced 위젯 트리 인덱스가 밀리며 CHAT_SCROLL_ID 스크롤 오프셋이 맨 위(0)로 초기화되지 않게 한다.
-        // 진행선 자리는 늘 비워 둔다. 켜지고 꺼질 때 본문이 위아래로 밀리지 않는다.
-        let progress_line: Element<'_, Message> = if self.is_main_content_loading() {
-            crate::loading::top_bar(pal, self.loading_phase)
-        } else {
-            space::vertical()
-                .height(Length::Fixed(crate::loading::TOP_BAR_HEIGHT))
-                .into()
-        };
-        let mut top_banners = column![progress_line].width(Fill);
+        let mut top_banners = column![crate::loading::top_bar_slot(
+            pal,
+            self.loading_phase,
+            self.is_main_content_loading()
+        )]
+        .width(Fill);
 
         if self.active_section == ActiveSection::Chat
             && self.active_conv_is_monothread
