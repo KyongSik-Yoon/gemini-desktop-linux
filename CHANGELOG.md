@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **Keep Typing After Closing the @ List**: Pressing Esc to close the list that opens when you type `@` no longer takes the cursor out of the message box.
+
 ## [v0.10.0] - 2026-12-23
 
 ### Features

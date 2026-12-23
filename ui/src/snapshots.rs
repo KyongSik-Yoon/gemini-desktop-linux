@@ -813,6 +813,64 @@ fn 첨부가_붙고_빠져도_입력창_포커스가_남는다() {
     }
 }
 
+/// `@` 로 연 멘션 창을 Esc 로 닫으면 창만 닫히고, 입력창에서 이어서 칠 수 있다.
+#[test]
+fn 멘션_창을_esc_로_닫아도_입력창_포커스가_남는다() {
+    use iced_test::core::{clipboard, keyboard::key::Named, mouse, renderer::Headless};
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    let size = Size::new(WINDOW.0, WINDOW.1);
+    let mut renderer = iced_test::futures::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        font_regular(),
+        14.0.into(),
+        Some("tiny-skia"),
+    ))
+    .expect("렌더러");
+    for in_chat in [false, true] {
+        let mut app = sample_app(ThemeMode::Light);
+        if in_chat {
+            sample_chat(&mut app);
+        }
+        let input = {
+            let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+            let mut sim = Simulator::with_size(settings, size, app.view(window::Id::unique()));
+            sim.find(iced_test::selector::id("composer-input")).expect("입력창").bounds()
+        };
+        let cursor = mouse::Cursor::Available(input.center());
+        // 위젯이 낸 메시지를 앱에 돌려주고, 글자가 입력됐는지 알려 준다.
+        let mut send = |app: &mut App, cache: Cache, events: Vec<iced::Event>| {
+            let mut messages = Vec::new();
+            let mut ui = UserInterface::build(app.view(window::Id::unique()), size, cache, &mut renderer);
+            let _ = ui.update(&events, cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+            let cache = ui.into_cache();
+            let typed = messages.iter().any(|m| matches!(m, crate::Message::EditorAction(iced::widget::text_editor::Action::Edit(_))));
+            for message in messages {
+                let _ = app.update(message);
+            }
+            (cache, typed)
+        };
+        let typing = |text: &str| iced_test::simulator::typewrite(text).collect::<Vec<_>>();
+
+        let (cache, _) = send(&mut app, Cache::default(), iced_test::simulator::click().collect());
+        let (cache, _) = send(&mut app, cache, typing("@"));
+        assert!(app.mention_query.is_some(), "멘션 창이 열림 (대화 안: {in_chat})");
+        // 답을 받는 중이어도 이 Esc 는 창만 닫고 답을 멈추지 않는다.
+        app.is_streaming = true;
+
+        let esc: Vec<iced::Event> = iced_test::simulator::tap_key(Named::Escape, None).collect();
+        let (cache, _) = send(&mut app, cache, esc.clone());
+        // 실제 앱에서는 같은 키가 전역 구독으로도 들어온다.
+        for event in esc {
+            let _ = app.update(crate::Message::RuntimeEvent(event));
+        }
+        assert!(app.mention_query.is_none(), "멘션 창이 닫힘 (대화 안: {in_chat})");
+        assert!(app.is_streaming, "답이 멈추지 않음 (대화 안: {in_chat})");
+        let (_, typed) = send(&mut app, cache, typing("a"));
+        assert!(typed, "Esc 뒤에도 입력됨 (대화 안: {in_chat})");
+        assert_eq!(app.composer.text().trim_end(), "@a");
+    }
+}
+
 /// 검색 창에서 다시 찾는 동안에도 결과 목록은 제자리다.
 #[test]
 fn 검색_진행선이_켜지고_꺼져도_결과는_제자리다() {
