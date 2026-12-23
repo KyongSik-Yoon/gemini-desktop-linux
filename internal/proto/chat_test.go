@@ -588,6 +588,52 @@ func TestEncodeAcceptTermsOfServiceRequest(t *testing.T) {
 	}
 }
 
+func TestEncodeChatRequestMetadataIncludesFileCapabilities(t *testing.T) {
+	extractCaps := func(meta []byte) map[int32]bool {
+		got := map[int32]bool{}
+		fields, err := ParseFields(meta)
+		if err != nil {
+			t.Fatalf("parse metadata failed: %v", err)
+		}
+		for _, f := range fields {
+			if f.Num != 6 || f.WireType != WireBytes {
+				continue
+			}
+			capFields, err := ParseFields(f.Bytes)
+			if err != nil {
+				t.Fatalf("parse client_capabilities failed: %v", err)
+			}
+			for _, cf := range capFields {
+				if cf.Num == 2 && cf.WireType == WireVarint {
+					got[int32(cf.Varint)] = true
+				}
+			}
+		}
+		return got
+	}
+
+	meta := EncodeChatRequestMetadata("en-US", "Asia/Manila", "test-device-id")
+	caps := extractCaps(meta)
+	for _, want := range []int32{68, 97} {
+		if !caps[want] {
+			t.Fatalf("EncodeChatRequestMetadata missing capability %d: got=%v", want, caps)
+		}
+	}
+
+	turnReq := EncodeGetConversationTurnRequest(meta, HiddenResponse{
+		ConversationID: "c_1",
+		RequestID:      "r_1",
+		ResponseID:     "rc_1",
+	})
+	turnMeta := firstBytesField(turnReq, 6)
+	turnCaps := extractCaps(turnMeta)
+	for _, want := range []int32{68, 97, capabilityOriginalMarkup} {
+		if !turnCaps[want] {
+			t.Fatalf("EncodeGetConversationTurnRequest missing capability %d: got=%v", want, turnCaps)
+		}
+	}
+}
+
 func TestDecodeGetUserStatusResponseTosRequired(t *testing.T) {
 	tosReq := NewBuilder()
 	tosReq.AppendInt32(1, UserStatusTosRequired)

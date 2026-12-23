@@ -76,7 +76,8 @@ const (
 	extContinuationIdentifiersRs uint32 = 1014
 )
 
-// EncodeChatRequestMetadata는 RobinService 대화/스트리밍 RPC용 RequestMetadata를 인코딩한다.
+var defaultChatCapabilities = [...]int32{68, 97}
+
 func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 	if locale == "" {
 		locale = "ko-KR"
@@ -93,6 +94,11 @@ func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 		logMeta.AppendString(17, strings.ToUpper(deviceID))
 	}
 
+	caps := NewBuilder()
+	for _, id := range defaultChatCapabilities {
+		caps.AppendInt32(2, id)
+	}
+
 	tz := NewBuilder()
 	tz.AppendString(1, timeZone)
 
@@ -101,6 +107,7 @@ func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 	b.AppendMessage(3, logMeta.Bytes())
 	b.AppendInt32(4, ClientTypeMacOS)
 	b.AppendInt32(5, UISourceFullScreen)
+	b.AppendMessage(6, caps.Bytes())
 	b.AppendString(7, locale)
 	b.AppendMessage(19, tz.Bytes())
 	return b.Bytes()
