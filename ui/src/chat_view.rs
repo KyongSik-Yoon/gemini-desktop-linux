@@ -988,6 +988,7 @@ impl App {
         };
 
         let editor = text_editor(&self.composer)
+            .id("composer-input")
             .placeholder(placeholder)
             .on_action(Message::EditorAction)
             .key_binding(|key_press| {
@@ -1025,9 +1026,9 @@ impl App {
                 selection: bg_active,
             });
 
-        let mut card_col = column![].spacing(6).width(Fill);
-
-        // 첨부 파일 칩 표시
+        // 첨부 파일 칩 표시. 칩이 없을 때도 자리를 둔다. 입력창의 순서가 바뀌면
+        // iced 가 새 위젯으로 보고 포커스를 버린다.
+        let mut attachments = column![].width(Fill);
         if !self.attached_files.is_empty() {
             let chips: Vec<Element<'_, Message>> = self
                 .attached_files
@@ -1073,10 +1074,11 @@ impl App {
             for chunk in chunk_elements(chips, 3) {
                 chip_rows = chip_rows.push(row(chunk).spacing(6).align_y(Alignment::Center));
             }
-            card_col = card_col.push(chip_rows);
+            attachments = attachments.push(container(chip_rows).padding(Padding {
+                bottom: 6.0,
+                ..Padding::ZERO
+            }));
         }
-
-        card_col = card_col.push(editor);
 
         // 좌측 하단: + 도구/첨부 팝오버 토글 + [화면 공유] 필 버튼
         let plus_icon = if self.tools_menu_open {
@@ -1406,7 +1408,7 @@ impl App {
         .spacing(6)
         .align_y(Alignment::End);
 
-        card_col = card_col.push(toolbar);
+        let card_col = column![attachments, column![editor, toolbar].spacing(6)].width(Fill);
 
         let shadow_alpha = if pal.is_dark { 0.34 } else { 0.065 };
         container(card_col)
