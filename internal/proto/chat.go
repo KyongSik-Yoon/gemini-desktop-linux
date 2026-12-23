@@ -307,8 +307,16 @@ type ElicitationsGroup struct {
 }
 
 type ActionCard struct {
-	ID  string `json:"id"`
-	URL string `json:"url,omitempty"`
+	ID           string `json:"id"`
+	URL          string `json:"url,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Description  string `json:"description,omitempty"`
+	DetailsLabel string `json:"details_label,omitempty"`
+	DetailsBody  string `json:"details_body,omitempty"`
+	AllowLabel   string `json:"allow_label,omitempty"`
+	AllowReply   string `json:"allow_reply,omitempty"`
+	CancelLabel  string `json:"cancel_label,omitempty"`
+	CancelReply  string `json:"cancel_reply,omitempty"`
 }
 
 // ConversationTurn은 대화방 내 단일 질문-응답 턴이다.
@@ -989,6 +997,7 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) decodedModelResponse {
 	var out decodedModelResponse
 	var displayText, cleanText string
+	var extCards []ActionCard
 	fields, _ := ParseFields(data)
 	for _, f := range fields {
 		switch f.Num {
@@ -1021,6 +1030,9 @@ func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) 
 			if f.WireType == WireBytes {
 				if art, ok := decodeTurnArtifact(f.Bytes); ok {
 					out.Artifacts = append(out.Artifacts, art)
+				}
+				if decodedCards := decodeActionCardExtensions(f.Bytes); len(decodedCards) > 0 {
+					extCards = append(extCards, decodedCards...)
 				}
 			}
 		case 19:
@@ -1073,10 +1085,236 @@ func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) 
 		_, displayCards := extractActionCards(displayText)
 		cards = displayCards
 	}
+	cards = mergeDecodedActionCards(cards, extCards)
 	if len(cards) > 0 {
 		out.ActionCards = cards
 	}
 	return out
+}
+
+func MergeActionCardMetadata(prev, next []ActionCard) []ActionCard {
+	if len(next) == 0 || len(prev) == 0 {
+		return next
+	}
+	out := append([]ActionCard(nil), next...)
+	for i := range out {
+		if out[i].ID == "" {
+			continue
+		}
+		for _, old := range prev {
+			if old.ID == out[i].ID {
+				mergeActionCardFields(&out[i], old)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func mergeDecodedActionCards(base, extra []ActionCard) []ActionCard {
+	if len(extra) == 0 {
+		return base
+	}
+	out := append([]ActionCard(nil), base...)
+	for _, item := range extra {
+		if item.ID == "" && item.Title == "" && item.Description == "" {
+			continue
+		}
+		merged := false
+		for i := range out {
+			if item.ID != "" && out[i].ID == item.ID {
+				mergeActionCardFields(&out[i], item)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func mergeActionCardFields(dst *ActionCard, src ActionCard) {
+	if dst.URL == "" && src.URL != "" {
+		dst.URL = src.URL
+	}
+	if dst.Title == "" && src.Title != "" {
+		dst.Title = src.Title
+	}
+	if dst.Description == "" && src.Description != "" {
+		dst.Description = src.Description
+	}
+	if dst.DetailsLabel == "" && src.DetailsLabel != "" {
+		dst.DetailsLabel = src.DetailsLabel
+	}
+	if dst.DetailsBody == "" && src.DetailsBody != "" {
+		dst.DetailsBody = src.DetailsBody
+	}
+	if dst.AllowLabel == "" && src.AllowLabel != "" {
+		dst.AllowLabel = src.AllowLabel
+	}
+	if dst.AllowReply == "" && src.AllowReply != "" {
+		dst.AllowReply = src.AllowReply
+	}
+	if dst.CancelLabel == "" && src.CancelLabel != "" {
+		dst.CancelLabel = src.CancelLabel
+	}
+	if dst.CancelReply == "" && src.CancelReply != "" {
+		dst.CancelReply = src.CancelReply
+	}
+}
+
+func decodeActionCardExtensions(data []byte) []ActionCard {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return nil
+	}
+	var cards []ActionCard
+	for _, f := range fields {
+		if f.Num != 35 || f.WireType != WireBytes {
+			continue
+		}
+		if card, ok := decodeActionCardContent(f.Bytes); ok {
+			cards = append(cards, card)
+		}
+	}
+	return cards
+}
+
+func decodeActionCardContent(data []byte) (ActionCard, bool) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return ActionCard{}, false
+	}
+	var card ActionCard
+	for _, f := range fields {
+		switch f.Num {
+		case 1:
+			if f.WireType == WireBytes && card.URL == "" {
+				urlStr := strings.TrimSpace(string(f.Bytes))
+				if sub := actionCardPlaceholderRe.FindStringSubmatch(urlStr); len(sub) >= 5 {
+					if sub[2] != "" {
+						card.URL = strings.TrimSpace(sub[1])
+						card.ID = strings.TrimSpace(sub[2])
+					} else if sub[4] != "" {
+						card.URL = strings.TrimSpace(sub[3])
+						card.ID = strings.TrimSpace(sub[4])
+					}
+				}
+			}
+		case 2:
+			if f.WireType == WireBytes {
+				extFields, _ := ParseFields(f.Bytes)
+				for _, ef := range extFields {
+					if ef.Num == 154 && ef.WireType == WireBytes {
+						decodeToolConfirmationCard(ef.Bytes, &card)
+					}
+				}
+			}
+		}
+	}
+	if card.ID == "" && card.Title == "" && card.Description == "" {
+		return ActionCard{}, false
+	}
+	return card, true
+}
+
+func decodeToolConfirmationCard(data []byte, card *ActionCard) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return
+	}
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 2:
+			if card.Title == "" {
+				card.Title = strings.TrimSpace(string(f.Bytes))
+			}
+		case 3:
+			if card.Description == "" {
+				card.Description = strings.TrimSpace(string(f.Bytes))
+			}
+		case 7:
+			label, reply := decodeActionCardButton(f.Bytes)
+			if card.AllowLabel == "" && label != "" {
+				card.AllowLabel = label
+			}
+			if card.AllowReply == "" && reply != "" {
+				card.AllowReply = reply
+			}
+		case 9:
+			label, reply := decodeActionCardButton(f.Bytes)
+			if card.CancelLabel == "" && label != "" {
+				card.CancelLabel = label
+			}
+			if card.CancelReply == "" && reply != "" {
+				card.CancelReply = reply
+			}
+		case 12:
+			label, body := decodeActionCardDetails(f.Bytes)
+			if card.DetailsLabel == "" && label != "" {
+				card.DetailsLabel = label
+			}
+			if card.DetailsBody == "" && body != "" {
+				card.DetailsBody = body
+			}
+		}
+	}
+}
+
+func decodeActionCardButton(data []byte) (string, string) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return "", ""
+	}
+	var label, reply string
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 1:
+			if label == "" {
+				label = strings.TrimSpace(string(f.Bytes))
+			}
+		case 2:
+			actFields, _ := ParseFields(f.Bytes)
+			for _, af := range actFields {
+				if af.Num == 4 && af.WireType == WireBytes && reply == "" {
+					reply = strings.TrimSpace(string(af.Bytes))
+				}
+			}
+		}
+	}
+	return label, reply
+}
+
+func decodeActionCardDetails(data []byte) (string, string) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return "", ""
+	}
+	var label, body string
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 2:
+			if label == "" {
+				label = strings.TrimSpace(string(f.Bytes))
+			}
+		case 3:
+			if body == "" {
+				body = strings.TrimSpace(string(f.Bytes))
+			}
+		}
+	}
+	return label, body
 }
 
 const actionCardURLPath = "googleusercontent.com/action_card_content/"

@@ -761,7 +761,7 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				}
 				if ch.Text != "" || len(ch.ActionCards) > 0 {
 					// 글은 늘 처음부터 다시 오므로 거기서 찾은 카드도 전부다. 덜 온 글에서 잘못 찾은 카드를 남기지 않는다.
-					final.ActionCards = ch.ActionCards
+					final.ActionCards = proto.MergeActionCardMetadata(final.ActionCards, ch.ActionCards)
 				}
 				if ch.FollowUp != nil {
 					final.FollowUp = ch.FollowUp

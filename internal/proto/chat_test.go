@@ -923,6 +923,130 @@ func TestDecodeActionCardAndAwaitingInputAndNestedRemyToolIdentity(t *testing.T)
 	}
 }
 
+func buildConfirmationCard154Fixture() []byte {
+	allowAction := NewBuilder()
+	allowAction.AppendString(4, "Allow")
+	allowBtn := NewBuilder()
+	allowBtn.AppendString(1, "Allow")
+	allowBtn.AppendMessage(2, allowAction.Bytes())
+	allowBtn.AppendString(10, "Allowed")
+
+	cancelAction := NewBuilder()
+	cancelAction.AppendString(4, "Cancel")
+	cancelBtn := NewBuilder()
+	cancelBtn.AppendString(1, "Cancel")
+	cancelBtn.AppendMessage(2, cancelAction.Bytes())
+	cancelBtn.AppendString(10, "Canceled")
+
+	details := NewBuilder()
+	details.AppendString(1, "terminal")
+	details.AppendString(2, "Details")
+	details.AppendString(3, `{"prompt":"Run live test"}`)
+
+	confirm := NewBuilder()
+	confirm.AppendString(2, "Run delegate_task?")
+	confirm.AppendString(3, "Allow Gemini to run delegate_task on your machine?")
+	confirm.AppendMessage(7, allowBtn.Bytes())
+	confirm.AppendMessage(9, cancelBtn.Bytes())
+	confirm.AppendInt32(10, 1)
+	confirm.AppendMessage(12, details.Bytes())
+
+	extMap := NewBuilder()
+	extMap.AppendMessage(154, confirm.Bytes())
+
+	cardContent := NewBuilder()
+	cardContent.AppendString(1, "http://googleusercontent.com/action_card_content/11030807301645194019")
+	cardContent.AppendMessage(2, extMap.Bytes())
+
+	richExt := NewBuilder()
+	richExt.AppendMessage(35, cardContent.Bytes())
+	return richExt.Bytes()
+}
+
+func TestDecodeActionCardConfirmationExtension154(t *testing.T) {
+	richExt := buildConfirmationCard154Fixture()
+
+	dt := NewBuilder()
+	dt.AppendString(1, "\n\nhttp://googleusercontent.com/action_card_content/11030807301645194019")
+
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_47b664fc480af658")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendMessage(13, richExt)
+	mr.AppendInt32(19, CompletenessComplete)
+
+	pauseState := NewBuilder()
+	pauseState.AppendInt32(1, 2)
+	remy := NewBuilder()
+	remy.AppendMessage(5, pauseState.Bytes())
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, status.Bytes())
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_confirm_test")
+	ids.AppendString(2, "r_confirm_test")
+
+	turn := NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("decode turns failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	cards := decoded.Turns[0].ActionCards
+	if len(cards) != 1 {
+		t.Fatalf("expected 1 action card, got %+v", cards)
+	}
+	c := cards[0]
+	if c.ID != "11030807301645194019" ||
+		c.Title != "Run delegate_task?" ||
+		c.Description != "Allow Gemini to run delegate_task on your machine?" ||
+		c.DetailsLabel != "Details" ||
+		c.DetailsBody != `{"prompt":"Run live test"}` ||
+		c.AllowLabel != "Allow" ||
+		c.AllowReply != "Allow" ||
+		c.CancelLabel != "Cancel" ||
+		c.CancelReply != "Cancel" {
+		t.Fatalf("unexpected decoded confirmation card: %+v", c)
+	}
+
+	merged := MergeActionCardMetadata(cards, []ActionCard{{
+		ID:  "11030807301645194019",
+		URL: "http://googleusercontent.com/action_card_content/11030807301645194019",
+	}})
+	if len(merged) != 1 || merged[0].Title != "Run delegate_task?" || merged[0].AllowReply != "Allow" {
+		t.Fatalf("MergeActionCardMetadata lost decoded fields: %+v", merged)
+	}
+	if cleared := MergeActionCardMetadata(cards, nil); len(cleared) != 0 {
+		t.Fatalf("MergeActionCardMetadata should not revive removed cards: %+v", cleared)
+	}
+}
+
+func FuzzDecodeActionCardExtensions(f *testing.F) {
+	f.Add(buildConfirmationCard154Fixture())
+	f.Add([]byte{})
+	f.Add([]byte{0x9a, 0x02, 0x00})
+	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		cards := decodeActionCardExtensions(data)
+		for _, c := range cards {
+			if c.ID == "" && c.Title == "" && c.Description == "" {
+				t.Fatalf("returned empty ActionCard: %+v", c)
+			}
+		}
+		_ = MergeActionCardMetadata(cards, cards)
+	})
+}
+
 func TestExtractActionCardsPreservesCodeBlocks(t *testing.T) {
 	raw := "예시:\n```\nhttp://googleusercontent.com/action_card_content/999\n```\n"
 	cleaned, cards := extractActionCards(raw)

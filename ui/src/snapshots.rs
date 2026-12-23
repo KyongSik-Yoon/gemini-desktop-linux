@@ -1215,10 +1215,58 @@ fn action_card_click_and_state_guards() {
             app.view(window::Id::unique()),
         );
         assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("Cancel").is_ok());
+        assert!(sim.find("Allow").is_ok());
         assert!(sim.find("Approval required").is_err());
         assert!(sim.find("Approve & continue").is_err());
-        assert!(sim.find("Cancel").is_err());
         assert!(sim.find("2 pending tool calls").is_err());
+        sim.click("Allow").expect("click Allow");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, reply) if reply == "Allow")));
+    }
+
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        sim.click("Cancel").expect("click Cancel");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, reply) if reply == "Cancel")));
+    }
+
+    let mut confirm_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut confirm_app, true);
+    confirm_app.messages[1].action_cards = de(json!([{
+        "id": "11030807301645194019",
+        "title": "Run delegate_task?",
+        "description": "Allow Gemini to run delegate_task on your machine?",
+        "details_label": "Details",
+        "details_body": "{\"prompt\":\"Capture live test\"}",
+        "allow_label": "Allow",
+        "allow_reply": "Allow",
+        "cancel_label": "Cancel",
+        "cancel_reply": "Cancel"
+    }]));
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            confirm_app.view(window::Id::unique()),
+        );
+        assert!(sim.find("Run delegate_task?").is_ok());
+        assert!(sim.find("Allow Gemini to run delegate_task on your machine?").is_ok());
+        assert!(sim.find("{\"prompt\":\"Capture live test\"}").is_ok());
+        sim.click("Allow").expect("click decoded Allow");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, reply) if reply == "Allow")));
     }
 
     let mut question_only = sample_app(ThemeMode::Dark);
@@ -1244,6 +1292,7 @@ fn action_card_click_and_state_guards() {
         assert!(sim.find("Approval required").is_err());
         assert!(sim.find("Approve & continue").is_err());
         assert!(sim.find("Cancel").is_err());
+        assert!(sim.find("Allow").is_err());
     }
 
     let mut resolved = sample_app(ThemeMode::Dark);
@@ -1258,6 +1307,46 @@ fn action_card_click_and_state_guards() {
         assert!(sim.find("Action approval").is_err());
         assert!(sim.find("Approve & continue").is_err());
         assert!(sim.find("Cancel").is_err());
+        assert!(sim.find("Allow").is_err());
+    }
+
+    let mut streaming_subagent = sample_app(ThemeMode::Dark);
+    streaming_subagent.locale = Locale::En;
+    streaming_subagent.active_conv_id = Some("c_streaming_subagent".into());
+    streaming_subagent.is_streaming = true;
+    streaming_subagent
+        .messages
+        .push(ChatMessage::user("continue".into(), Vec::new()));
+    let mut sub_answer = ChatMessage::model(String::new(), String::new(), "Gemini 3 Pro".into());
+    sub_answer.awaiting_input = true;
+    sub_answer.action_cards = de(json!([{"id": "card_sub"}]));
+    sub_answer.subagents = de(json!([{
+        "conversation_id": "c_child",
+        "title": "Remove Windows support",
+        "status_text": "Isolating Linux files",
+        "completed": false
+    }]));
+    streaming_subagent.messages.push(sub_answer);
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            streaming_subagent.view(window::Id::unique()),
+        );
+        assert!(sim.find("Remove Windows support").is_ok());
+        assert!(sim.find("Waiting for your reply").is_err());
+        assert!(sim.find("Action card").is_err());
+    }
+    streaming_subagent.is_streaming = false;
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            streaming_subagent.view(window::Id::unique()),
+        );
+        assert!(sim.find("Remove Windows support").is_ok());
+        assert!(sim.find("Waiting for your reply").is_err());
+        assert!(sim.find("Action card").is_err());
     }
 
     let mut err_app = sample_app(ThemeMode::Dark);

@@ -939,6 +939,7 @@ pub(crate) enum Message {
     FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
     AskQuestion(ask_question::Action),
+    SubmitActionCardReply(usize, String),
     SendElicitation(usize, usize),
 
     // 노트북
@@ -5500,6 +5501,19 @@ impl App {
                 Task::none()
             }
             Message::AskQuestion(action) => self.update_ask_question(action),
+            Message::SubmitActionCardReply(msg_idx, reply) => {
+                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) {
+                    return Task::none();
+                }
+                if reply.trim().is_empty() {
+                    return Task::none();
+                }
+                let Some(msg) = self.messages.get_mut(msg_idx) else {
+                    return Task::none();
+                };
+                msg.awaiting_input = false;
+                self.dispatch_prompt(reply, Vec::new())
+            }
             Message::SendFollowUp(idx) => {
                 if self.is_streaming {
                     return Task::none();
@@ -5971,7 +5985,39 @@ impl App {
                 last.elicitations = ch.elicitations.clone();
             }
             if is_done || !ch.action_cards.is_empty() {
-                last.action_cards = ch.action_cards.clone();
+                let mut next_cards = ch.action_cards.clone();
+                for card in &mut next_cards {
+                    if let Some(prev) = last.action_cards.iter().find(|c| c.id == card.id) {
+                        if card.url.is_empty() && !prev.url.is_empty() {
+                            card.url = prev.url.clone();
+                        }
+                        if card.title.is_empty() && !prev.title.is_empty() {
+                            card.title = prev.title.clone();
+                        }
+                        if card.description.is_empty() && !prev.description.is_empty() {
+                            card.description = prev.description.clone();
+                        }
+                        if card.details_label.is_empty() && !prev.details_label.is_empty() {
+                            card.details_label = prev.details_label.clone();
+                        }
+                        if card.details_body.is_empty() && !prev.details_body.is_empty() {
+                            card.details_body = prev.details_body.clone();
+                        }
+                        if card.allow_label.is_empty() && !prev.allow_label.is_empty() {
+                            card.allow_label = prev.allow_label.clone();
+                        }
+                        if card.allow_reply.is_empty() && !prev.allow_reply.is_empty() {
+                            card.allow_reply = prev.allow_reply.clone();
+                        }
+                        if card.cancel_label.is_empty() && !prev.cancel_label.is_empty() {
+                            card.cancel_label = prev.cancel_label.clone();
+                        }
+                        if card.cancel_reply.is_empty() && !prev.cancel_reply.is_empty() {
+                            card.cancel_reply = prev.cancel_reply.clone();
+                        }
+                    }
+                }
+                last.action_cards = next_cards;
             }
             if is_done || ch.has_task_state {
                 last.awaiting_input = ch.awaiting_input;
@@ -7990,10 +8036,24 @@ mod url_safety_tests {
         ch.action_cards.push(crate::ipc::ActionCard {
             id: "card_2".into(),
             url: "https://googleusercontent.com/action_card_content/card_2".into(),
+            title: "Run delegate_task?".into(),
+            allow_reply: "Allow".into(),
+            ..Default::default()
         });
         app.apply_chunk(&ch, false);
         assert_eq!(app.messages[1].action_cards[0].id, "card_2");
+        assert_eq!(app.messages[1].action_cards[0].title, "Run delegate_task?");
         assert!(app.messages[1].awaiting_input);
+
+        let mut bare_ch = dummy_chunk("", "");
+        bare_ch.action_cards.push(crate::ipc::ActionCard {
+            id: "card_2".into(),
+            url: "https://googleusercontent.com/action_card_content/card_2".into(),
+            ..Default::default()
+        });
+        app.apply_chunk(&bare_ch, false);
+        assert_eq!(app.messages[1].action_cards[0].title, "Run delegate_task?");
+        assert_eq!(app.messages[1].action_cards[0].allow_reply, "Allow");
 
         // 상태를 싣지 않은 조각은 그대로 두고, 다시 일한다는 조각은 바로 반영한다.
         app.apply_chunk(&dummy_chunk("Which one?", ""), false);
