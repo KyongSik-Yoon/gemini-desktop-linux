@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +27,7 @@ const (
 	PathAcceptTermsOfService     = "/assistant.mobile.robin.RobinService/AcceptTermsOfService"
 	PathListConversations        = "/assistant.mobile.robin.RobinService/ListConversations"
 	PathListConversationTurns    = "/assistant.mobile.robin.RobinService/ListConversationTurns"
+	PathGetConversationTurn      = "/assistant.mobile.robin.RobinService/GetConversationTurn"
 	PathListBots                 = "/assistant.mobile.robin.RobinService/ListBots"
 	PathSearchConversations      = "/assistant.mobile.robin.RobinService/SearchConversationHistory"
 	PathProcessQuery             = "/assistant.mobile.robin.RobinService/ProcessQuery"
@@ -370,7 +372,75 @@ func (c *Client) ListConversationTurns(ctx context.Context, conversationID strin
 	if err != nil {
 		return nil, err
 	}
-	return proto.DecodeListConversationTurnsResponse(respBytes)
+	res, err := proto.DecodeListConversationTurnsResponse(respBytes)
+	if err != nil || len(res.Hidden) == 0 {
+		return res, err
+	}
+	revealed := c.revealHidden(ctx, res.Hidden)
+	if len(revealed) == 0 {
+		return res, nil
+	}
+	return proto.DecodeListConversationTurnsRevealed(respBytes, revealed)
+}
+
+const (
+	revealTimeout    = 5 * time.Second
+	maxRevealedCache = 256
+)
+
+// revealHidden은 카드 내용이 가려져 온 답만 하나씩 다시 읽는다. 다 된 답은 바뀌지 않으므로 한 번 읽은 것은 기억한다.
+// 다시 읽지 못한 답은 결과에서 빠지고, 가려진 채로 보인다.
+func (c *Client) revealHidden(ctx context.Context, hidden []proto.HiddenResponse) map[string]proto.RevealedText {
+	revealed := make(map[string]proto.RevealedText, len(hidden))
+	var missing []proto.HiddenResponse
+	c.revealedMu.Lock()
+	for _, h := range hidden {
+		if text, ok := c.revealed[h.ResponseID]; ok {
+			revealed[h.ResponseID] = text
+		} else {
+			missing = append(missing, h)
+		}
+	}
+	c.revealedMu.Unlock()
+	if len(missing) == 0 {
+		return revealed
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, revealTimeout)
+	defer cancel()
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, h := range missing {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			data, err := c.invokeUnary(ctx, PathGetConversationTurn, proto.EncodeGetConversationTurnRequest(c.buildChatMetadata(), h))
+			if err != nil {
+				log.Printf("[robin] 답의 카드 내용을 다시 읽지 못함: %v", err)
+				return
+			}
+			text, ok := proto.RevealTurn(data, h)
+			if !ok {
+				log.Printf("[robin] 답의 카드 내용이 본문과 맞지 않아 넣지 않음")
+				return
+			}
+			c.revealedMu.Lock()
+			defer c.revealedMu.Unlock()
+			if c.revealed == nil || len(c.revealed) >= maxRevealedCache {
+				c.revealed = make(map[string]proto.RevealedText)
+			}
+			c.revealed[h.ResponseID] = text
+			revealed[h.ResponseID] = text
+		}()
+	}
+	wg.Wait()
+	return revealed
 }
 
 // DeleteConversation은 지정한 대화방을 삭제한다.
