@@ -5522,7 +5522,7 @@ impl App {
     fn reply_target(&self) -> (String, String, String) {
         let conv_id = if !self.temporary_chat {
             self.active_conv_id.clone().unwrap_or_default()
-        } else if self.streaming_temporary && self.messages.last().is_some_and(|m| m.awaiting_input) {
+        } else if self.messages.last().is_some_and(|m| m.awaiting_input) {
             // 임시 대화는 메시지마다 새로 시작하지만, 물음에 대한 답은 물어본 대화로 가야 뜻이 통한다.
             // streaming_conv_id는 다음 메시지를 보내거나 중지할 때까지 마지막으로 답한 대화의 번호다.
             self.streaming_conv_id.clone()
