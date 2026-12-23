@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read # 릴리즈 노트에 적을 외부 기여자의 PR 을 찾는다
 
 concurrency:
   group: release
@@ -48,6 +49,7 @@ jobs:
         id: bump
         env:
           VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           V="${VERSION#v}"
           if git rev-parse -q --verify "refs/tags/v${V}" >/dev/null; then
@@ -55,6 +57,7 @@ jobs:
           fi
           sh scripts/bump-version.sh "$V"
           sh scripts/release-notes.sh promote "$V"
+          sh scripts/release-notes.sh credit "$V"
           echo "tag=v${V}" >> "$GITHUB_OUTPUT"
       - name: Perf guard, Go vet & test
         run: ./scripts/perf-guard.sh && go vet ./... && go test -race -count=1 ./...

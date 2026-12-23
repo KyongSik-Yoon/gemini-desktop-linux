@@ -1,12 +1,13 @@
 #!/bin/sh
 # 릴리즈 노트 관리 스크립트:
 #   sh scripts/release-notes.sh promote <version> [date] [changelog]
+#   sh scripts/release-notes.sh credit <version> [changelog] [prs.json]
 #   sh scripts/release-notes.sh extract <tag> [output_file] [changelog]
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cmd=${1:-}
-[ -n "$cmd" ] || { echo "사용: $0 <promote|extract> ..." >&2; exit 2; }
+[ -n "$cmd" ] || { echo "사용: $0 <promote|credit|extract> ..." >&2; exit 2; }
 shift
 
 repo_url() {
@@ -134,6 +135,106 @@ cmd_promote() {
   echo "Promoted [Unreleased] -> [${tag}] - ${date_str}"
 }
 
+# 지난 태그 뒤에 합쳐진 외부 기여자의 PR 을 찾아 해당 버전 섹션에 이름을 적는다.
+# - PR 이 새로 넣은 항목(굵은 제목으로 찾음)의 끝에 이름과 번호를 붙인다.
+# - 맞는 항목이 없어도 섹션 끝의 "### Contributors" 에는 모두 적는다.
+# prs.json 은 시험용이다. 없으면 gh 로 읽는다. 읽지 못하면 이름이 말없이 빠지지 않게 실패한다.
+cmd_credit() {
+  ver=${1:-}
+  changelog=${2:-"$root/CHANGELOG.md"}
+  prs=${3:-}
+  [ -n "$ver" ] || { echo "사용: $0 credit <version> [changelog] [prs.json]" >&2; exit 2; }
+  ver=${ver#v}
+  tag="v${ver}"
+  rurl=$(repo_url)
+  repo=${rurl#https://github.com/}
+  owner=${repo%%/*}
+  prev_tag=$(find_prev_tag "$tag")
+  end_ref=HEAD
+  if git -C "$root" rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; then end_ref="$tag"; fi
+
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  if [ -n "$prs" ]; then
+    cp "$prs" "$work/prs.json"
+  else
+    gh pr list -R "$repo" --state merged --limit 1000 --json number,author,mergeCommit > "$work/prs.json"
+  fi
+  git -C "$root" rev-list "${prev_tag:+$prev_tag..}$end_ref" > "$work/range"
+  jq -r --arg owner "$owner" '
+    sort_by(.number)[]
+    | select(.mergeCommit != null and (.author.is_bot | not) and .author.login != $owner)
+    | "\(.mergeCommit.oid) \(.number) \(.author.login)"' "$work/prs.json" > "$work/all"
+  awk 'NR == FNR { in_range[$1] = 1; next } $1 in in_range' "$work/range" "$work/all" > "$work/external"
+  if [ ! -s "$work/external" ]; then
+    echo "외부 기여자의 PR 이 없습니다 (${prev_tag:-처음}..${end_ref})."
+    return
+  fi
+  if ! grep -Fq "## [${tag}]" "$changelog"; then
+    echo "외부 기여자의 PR 이 있는데 CHANGELOG.md 에 [${tag}] 섹션이 없습니다. [Unreleased] 를 채워 주세요." >&2
+    exit 1
+  fi
+
+  # PR 마다 새로 생긴 항목의 제목. 있던 항목을 고친 것(- 와 + 에 모두 나옴)은 뺀다.
+  : > "$work/titles"
+  while read -r oid num login; do
+    git -C "$root" diff "${oid}^1" "$oid" -- CHANGELOG.md | awk -v num="$num" -v login="$login" '
+      match($0, /^[+-]- \*\*[^*]+\*\*/) {
+        title = substr($0, 2, RLENGTH - 1)
+        if (substr($0, 1, 1) == "+") added[title] = 1; else removed[title] = 1
+      }
+      END { for (t in added) if (!(t in removed)) printf "%s\t%s\t%s\n", num, login, t }
+    ' >> "$work/titles"
+  done < "$work/external"
+
+  awk -v tag="$tag" -v rurl="$rurl" '
+    function who(login) { return "[@" login "](https://github.com/" login ")" }
+    function pr(num) { return "[#" num "](" rurl "/pull/" num ")" }
+    function thanks(   i, n, words, count) {
+      if (written || has_contributors) return
+      written = 1
+      split("one two three four five six seven eight nine ten", words, " ")
+      print "### Contributors\n"
+      for (i = 1; i <= authors; i++) {
+        n = total[order[i]]
+        count = n <= 10 ? words[n] : n
+        print "Thank you to " who(order[i]) " for " count " pull request" (n > 1 ? "s" : "") \
+          " in this release: " list[order[i]] ".\n"
+      }
+    }
+    FILENAME == ARGV[1] {
+      if (!($3 in total)) order[++authors] = $3
+      list[$3] = list[$3] (total[$3]++ ? ", " : "") pr($2)
+      next
+    }
+    FILENAME == ARGV[2] {
+      split($0, f, "\t")
+      t_num[++titles] = f[1]; t_login[titles] = f[2]; t_text[titles] = f[3]
+      next
+    }
+    FILENAME == ARGV[3] && FNR == 1 { pass++ }
+    /^## \[/ || /^\[[^]]+\]: https?:\/\// {
+      if (in_sec && pass == 2) thanks()
+      in_sec = index($0, "## [" tag "]") == 1
+    }
+    pass == 1 {
+      if (in_sec && /^### Contributors/) has_contributors = 1
+      next
+    }
+    in_sec {
+      for (i = 1; i <= titles; i++)
+        if (index($0, t_text[i]) == 1 && !index($0, "/pull/" t_num[i] ")"))
+          $0 = $0 " By " who(t_login[i]) " (" pr(t_num[i]) ")."
+      blank = /^[[:space:]]*$/
+    }
+    { print }
+    END { if (in_sec) { if (!blank) print ""; thanks() } }
+  ' "$work/external" "$work/titles" "$changelog" "$changelog" > "$work/out"
+  cat "$work/out" > "$changelog"
+  echo "외부 기여자를 [${tag}] 에 적었습니다:"
+  awk '{ print "  @" $3 " #" $2 }' "$work/external"
+}
+
 cmd_extract() {
   raw_tag=${1:-}
   out=${2:-}
@@ -151,7 +252,8 @@ cmd_extract() {
 
   emit() {
     if [ -n "$body" ]; then
-      printf '%s\n' "$body"
+      # 릴리즈 페이지에서는 @이름 만 써야 GitHub 가 기여자로 알아본다.
+      printf '%s\n' "$body" | sed -E 's#\[(@[A-Za-z0-9-]+)\]\(https://github\.com/[A-Za-z0-9-]+\)#\1#g'
     else
       echo "## Changes"
       echo ""
@@ -192,9 +294,10 @@ cmd_extract() {
 
 case "$cmd" in
   promote) cmd_promote "$@" ;;
+  credit) cmd_credit "$@" ;;
   extract) cmd_extract "$@" ;;
   *)
-    echo "알 수 없는 명령: $cmd (promote 또는 extract 사용)" >&2
+    echo "알 수 없는 명령: $cmd (promote, credit, extract 중 하나)" >&2
     exit 2
     ;;
 esac
