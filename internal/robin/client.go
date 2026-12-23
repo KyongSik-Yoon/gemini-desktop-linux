@@ -146,6 +146,9 @@ type Client struct {
 	userStatusCache  ttlCallCache[*proto.UserStatusResult]
 	userProfileCache ttlCallCache[*UserProfile]
 	devicesCache     ttlCallCache[[]proto.RegisteredDeviceSummary]
+
+	revealedMu sync.Mutex
+	revealed   map[string]proto.RevealedText // 답 ID별, 카드 내용을 넣은 글
 }
 
 func NewClient(cfg *config.Config, authMgr *auth.Manager, executor *tools.Executor, mcpReg *mcp.Registry) *Client {
@@ -446,6 +449,7 @@ func isIdempotentReadRPC(rpcPath string) bool {
 	switch rpcPath {
 	case PathListConversations,
 		PathListConversationTurns,
+		PathGetConversationTurn,
 		PathSearchConversations,
 		PathListBots,
 		PathGetUserStatus,

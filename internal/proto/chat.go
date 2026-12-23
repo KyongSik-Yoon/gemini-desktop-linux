@@ -366,6 +366,8 @@ type CollapsedBrowserBlock struct {
 type ListConversationTurnsResult struct {
 	Turns         []ConversationTurn `json:"turns"`
 	NextPageToken string             `json:"next_page_token,omitempty"`
+	// Hidden은 내용이 가려져 온 답이다. 하나씩 다시 읽어 채운다(RevealTurn).
+	Hidden []HiddenResponse `json:"-"`
 }
 
 // EncodeListConversationTurnsRequest는 대화 턴 조회 요청을 인코딩한다.
@@ -383,6 +385,12 @@ func EncodeListConversationTurnsRequest(metadata []byte, conversationID string, 
 
 // DecodeListConversationTurnsResponse는 대화 턴 조회 응답을 디코딩한다.
 func DecodeListConversationTurnsResponse(data []byte) (*ListConversationTurnsResult, error) {
+	return DecodeListConversationTurnsRevealed(data, nil)
+}
+
+// DecodeListConversationTurnsRevealed는 revealed(답 ID별)에 있는 답을 그 글로 바꿔 디코딩한다.
+// 아직 가려진 답은 결과의 Hidden에 남는다.
+func DecodeListConversationTurnsRevealed(data []byte, revealed map[string]RevealedText) (*ListConversationTurnsResult, error) {
 	fields, err := ParseFields(data)
 	if err != nil {
 		return nil, err
@@ -396,9 +404,12 @@ func DecodeListConversationTurnsResponse(data []byte) (*ListConversationTurnsRes
 			if f.WireType != WireBytes {
 				continue
 			}
-			turn, err := decodeConversationTurn(f.Bytes)
+			turn, hidden, err := decodeConversationTurnRevealed(f.Bytes, revealed)
 			if err == nil {
 				res.Turns = append(res.Turns, turn)
+				if hidden != "" {
+					res.Hidden = append(res.Hidden, HiddenResponse{turn.ConversationID, turn.RequestID, turn.ResponseID, hidden})
+				}
 			}
 		case 2:
 			if f.WireType == WireBytes {
@@ -410,11 +421,18 @@ func DecodeListConversationTurnsResponse(data []byte) (*ListConversationTurnsRes
 }
 
 func decodeConversationTurn(data []byte) (ConversationTurn, error) {
+	turn, _, err := decodeConversationTurnRevealed(data, nil)
+	return turn, err
+}
+
+// decodeConversationTurnRevealed의 둘째 반환값은 고른 답이 가려져 있을 때 그 원본 표시 글이다.
+func decodeConversationTurnRevealed(data []byte, revealed map[string]RevealedText) (ConversationTurn, string, error) {
 	fields, err := ParseFields(data)
 	if err != nil {
-		return ConversationTurn{}, err
+		return ConversationTurn{}, "", err
 	}
 	var t ConversationTurn
+	var hidden string
 	var remyThoughts []string
 	for _, f := range fields {
 		switch f.Num {
@@ -457,7 +475,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 				switch s.Num {
 				case 1:
 					if s.WireType == WireBytes {
-						candidates = append(candidates, decodeModelResponse(s.Bytes))
+						candidates = append(candidates, decodeModelResponseRevealed(s.Bytes, revealed))
 					}
 				case 4:
 					selectedID = string(s.Bytes)
@@ -495,6 +513,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			}
 			chosen := pickModelResponse(candidates, selectedID)
 			t.ResponseID = chosen.ResponseID
+			hidden = chosen.hiddenDisplay
 			t.ModelText = chosen.Text
 			t.Thoughts = chosen.Thoughts
 			if t.Thoughts == "" && len(remyThoughts) > 0 {
@@ -540,7 +559,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 		// 사용자가 멈춘 턴도 서버에는 "답을 기다림"으로 남는다. 멈춘 일은 더 기다리지 않는다.
 		t.AwaitingInput = false
 	}
-	return t, nil
+	return t, hidden, nil
 }
 
 func decodeSavedUserAttachments(data []byte) []TurnAttachment {
@@ -641,6 +660,8 @@ type decodedModelResponse struct {
 	MemorySaved       bool
 	SegmentBreaks     []ResponseSegmentBreak
 	CollapsedBrowsers []CollapsedBrowserBlock
+	// hiddenDisplay는 다 된 답에 가려진 요소가 있을 때 자리표시가 든 원본 표시 글이다.
+	hiddenDisplay string
 }
 
 func parseXMLAttrs(raw string) map[string]string {
@@ -962,6 +983,10 @@ func stripFlattenedSuggestions(clean string, followUp *FollowUpPrompt, elicitati
 }
 
 func decodeModelResponse(data []byte) decodedModelResponse {
+	return decodeModelResponseRevealed(data, nil)
+}
+
+func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) decodedModelResponse {
 	var out decodedModelResponse
 	var displayText, cleanText string
 	fields, _ := ParseFields(data)
@@ -1005,13 +1030,21 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 		}
 	}
 
+	shown, isRevealed := revealed[out.ResponseID]
+	if isRevealed {
+		displayText, cleanText = shown.Display, shown.Clean
+	} else if out.CompletenessState == CompletenessComplete && strings.Contains(displayText, lmdxURLPath) {
+		out.hiddenDisplay = displayText
+	}
 	displayText, endsWithLMDX := stripLMDXPlaceholders(displayText)
 	allowIncompleteTail := out.CompletenessState != CompletenessComplete
 	strippedDisplay, followUp, elicitations, hadInteractive := extractInteractiveSuggestionsWithMode(displayText, allowIncompleteTail)
 	out.FollowUp = followUp
 	out.Elicitations = elicitations
 
-	if hadInteractive {
+	if isRevealed {
+		out.Text = cleanText
+	} else if hadInteractive {
 		if cleanText != "" {
 			if cleaned, ok := stripFlattenedSuggestions(cleanText, followUp, elicitations); ok {
 				out.Text = cleaned
@@ -1057,7 +1090,7 @@ func trimPartialPlaceholder(raw string) string {
 	}
 	rest := raw[loc[2]:]
 	if !strings.HasPrefix(actionCardURLPath, rest) && !strings.HasPrefix(rest, actionCardURLPath) &&
-		!strings.HasPrefix(lmdxURLPath, rest) {
+		!strings.HasPrefix(lmdxURLPath, rest) && !strings.HasPrefix(mapURLPath, rest) {
 		return raw
 	}
 	if overlapsAnyRange(loc[0], loc[1], markdownCodeRanges(raw)) {
