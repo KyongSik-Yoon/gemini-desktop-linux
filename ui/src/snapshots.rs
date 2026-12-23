@@ -159,6 +159,17 @@ fn sample_chat(app: &mut App) {
     app.messages.push(answer);
 }
 
+/// 짧은 답 아래에 "다음 단계" 제안 단추가 달린 대화.
+fn sample_next_steps_chat(app: &mut App) {
+    app.messages.push(ChatMessage::user("교토 여행 계획을 짜 줘".into(), Vec::new()));
+    let mut answer = ChatMessage::model("이동 직전에 지도에서 경로를 확인하세요.".into(), String::new(), "Gemini 3 Pro".into());
+    answer.elicitations = Some(de(json!({"message": "다음 단계", "items": [
+        {"label": "기온·폰토초 저녁 맛집 추천받기", "query": "기온·폰토초 저녁 맛집 추천받기"},
+        {"label": "아라시야마 주변 카페 찾아보기", "query": "아라시야마 주변 카페 찾아보기"}
+    ]})));
+    app.messages.push(answer);
+}
+
 fn shoot(app: &App, name: &str) {
     shoot_element(app, app.view(window::Id::unique()), name);
 }
@@ -212,6 +223,10 @@ fn 채팅_화면_스냅샷() {
         let mut app = sample_app(mode);
         sample_chat(&mut app);
         shoot(&app, &format!("chat-{tag}"));
+
+        let mut app = sample_app(mode);
+        sample_next_steps_chat(&mut app);
+        shoot(&app, &format!("chat-next-steps-{tag}"));
 
         let mut ac_app = sample_app(mode);
         sample_action_card_chat(&mut ac_app, true);

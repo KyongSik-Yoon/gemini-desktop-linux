@@ -1005,6 +1005,7 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 		}
 	}
 
+	displayText, endsWithLMDX := stripLMDXPlaceholders(displayText)
 	allowIncompleteTail := out.CompletenessState != CompletenessComplete
 	strippedDisplay, followUp, elicitations, hadInteractive := extractInteractiveSuggestionsWithMode(displayText, allowIncompleteTail)
 	out.FollowUp = followUp
@@ -1022,13 +1023,16 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 		}
 	} else if cleanText != "" {
 		out.Text = cleanText
+		if endsWithLMDX {
+			out.Text, out.Elicitations = liftFlattenedElicitations(cleanText, spanTagRe.ReplaceAllString(displayText, ""))
+		}
 	} else {
 		out.Text = spanTagRe.ReplaceAllString(displayText, "")
 	}
 
 	if out.CompletenessState == CompletenessPartial {
-		out.Text = trimPartialActionCard(out.Text)
-		displayText = trimPartialActionCard(displayText)
+		out.Text = trimPartialPlaceholder(out.Text)
+		displayText = trimPartialPlaceholder(displayText)
 	}
 	cleanedText, cards := extractActionCards(out.Text)
 	out.Text = cleanedText
@@ -1044,15 +1048,16 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 
 const actionCardURLPath = "googleusercontent.com/action_card_content/"
 
-// trimPartialActionCard는 받는 중인 글 끝에 걸린 카드 주소를 가린다. 주소가 덜 왔을 수 있어, 그대로 두면
+// trimPartialPlaceholder는 받는 중인 글 끝에 걸린 카드나 꾸밈 요소의 주소를 가린다. 주소가 덜 왔을 수 있어, 그대로 두면
 // 주소 조각이 화면에 비치고 잘린 번호로 엉뚱한 카드가 생긴다. 다음 조각이나 마지막 글에서 온전히 처리된다.
-func trimPartialActionCard(raw string) string {
+func trimPartialPlaceholder(raw string) string {
 	loc := trailingURLRe.FindStringSubmatchIndex(raw)
 	if loc == nil {
 		return raw
 	}
 	rest := raw[loc[2]:]
-	if !strings.HasPrefix(actionCardURLPath, rest) && !strings.HasPrefix(rest, actionCardURLPath) {
+	if !strings.HasPrefix(actionCardURLPath, rest) && !strings.HasPrefix(rest, actionCardURLPath) &&
+		!strings.HasPrefix(lmdxURLPath, rest) {
 		return raw
 	}
 	if overlapsAnyRange(loc[0], loc[1], markdownCodeRanges(raw)) {
