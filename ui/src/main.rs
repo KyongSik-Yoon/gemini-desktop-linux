@@ -5426,6 +5426,19 @@ impl App {
         }
     }
 
+    /// 다음 메시지를 이어 붙일 대화와 바로 앞 턴의 번호.
+    fn reply_target(&self) -> (String, String, String) {
+        let conv_id = if !self.temporary_chat {
+            self.active_conv_id.clone().unwrap_or_default()
+        } else if self.messages.last().is_some_and(|m| m.awaiting_input) {
+            // 임시 대화는 메시지마다 새로 시작하지만, 물음에 대한 답은 물어본 대화로 가야 뜻이 통한다.
+            self.streaming_conv_id.clone()
+        } else {
+            return Default::default();
+        };
+        (conv_id, self.parent_request_id.clone(), self.parent_response_id.clone())
+    }
+
     fn dispatch_prompt(&mut self, prompt: String, files: Vec<PathBuf>) -> Task<Message> {
         if let Some(handle) = self.stream_abort_handle.take() {
             handle.abort();
@@ -5442,6 +5455,7 @@ impl App {
         self.chat_scrolled_up = false;
         self.refreshing_conversation = false;
         self.preserve_scroll_on_turns_load = false;
+        let (conversation_id, parent_request_id, parent_response_id) = self.reply_target();
         self.is_streaming = true;
         self.streaming_conv_id.clear();
         self.streaming_req_id.clear();
@@ -5524,21 +5538,9 @@ impl App {
 
         let req = ChatStreamRequest {
             text: display_text,
-            conversation_id: if self.temporary_chat {
-                String::new()
-            } else {
-                self.active_conv_id.clone().unwrap_or_default()
-            },
-            parent_request_id: if self.temporary_chat {
-                String::new()
-            } else {
-                self.parent_request_id.clone()
-            },
-            parent_response_id: if self.temporary_chat {
-                String::new()
-            } else {
-                self.parent_response_id.clone()
-            },
+            conversation_id,
+            parent_request_id,
+            parent_response_id,
             temporary: self.temporary_chat,
             bot_id: self.active_bot_id.clone().unwrap_or_default(),
             project_id: self.active_project_id.clone().unwrap_or_default(),

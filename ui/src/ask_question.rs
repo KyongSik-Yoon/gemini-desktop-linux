@@ -693,4 +693,20 @@ mod tests {
         load(&mut app, json!([turn]));
         assert!(app.messages[1].ask.is_none() && app.view_ask_dock().is_none());
     }
+
+    #[test]
+    fn 임시_대화의_물음에는_물어본_대화로_답한다() {
+        let (mut app, _) = App::new(true);
+        app.temporary_chat = true;
+        let mut finish = |awaiting: bool| {
+            let _ = app.dispatch_prompt("안녕".into(), Vec::new());
+            let done = json!({"conversation_id": "c_t", "request_id": "r_t", "response_id": "rc_t", "text": "네?", "awaiting_input": awaiting});
+            let done = StreamEvent::Done(Box::new(serde_json::from_value(done).unwrap()));
+            let _ = app.update(Message::StreamReceived(app.stream_seq, done));
+            assert!(app.active_conv_id.is_none());
+            app.reply_target()
+        };
+        assert_eq!(finish(true), ("c_t".into(), "r_t".into(), "rc_t".into()));
+        assert_eq!(finish(false), Default::default(), "다른 메시지는 전처럼 새로 시작한다");
+    }
 }
