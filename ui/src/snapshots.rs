@@ -715,125 +715,76 @@ fn 좁은_창에서도_보내기_버튼이_눌리지_않는다() {
     }
 }
 
+/// `ask_question` 으로 물은 대화. `intro` 는 질문 앞에 쓴 글이다.
+fn asked_app(mode: ThemeMode, intro: &str, questions: serde_json::Value) -> App {
+    let question = "\n\n(질문)";
+    let mut app = sample_app(mode);
+    app.active_conv_id = Some("c-ask".into());
+    app.active_title = "교토 여행".into();
+    app.messages.push(ChatMessage::user("교토 여행 계획을 짜 줘".into(), Vec::new()));
+    let mut asked = ChatMessage::model(format!("{intro}{question}"), String::new(), "Gemini 3 Pro".into());
+    asked.awaiting_input = true;
+    asked.set_ask_question(&de(json!({"call_id": "call_1", "title": "여행 취향 확인", "text": question, "questions": questions})));
+    app.messages.push(asked);
+    app
+}
+
+#[test]
+fn 창이_낮고_질문이_길어도_보내기_단추가_보인다() {
+    let long = "산과 숲이 있는 자연에서 쉬고 근처 마을의 작은 식당과 찻집까지 천천히 걸어서 둘러보는 일정 ".repeat(3);
+    let questions = json!([{"prompt": long.repeat(2), "options": [long, long, long, long, long]}]);
+    let mut app = asked_app(ThemeMode::Light, "", questions);
+    (app.window_width, app.window_height) = (780.0, 520.0);
+    app.composer_has_text = true;
+    shoot_sized(app.view(window::Id::unique()), (780.0, 520.0), &app.cached_iced_theme, "ask-question-small");
+    let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+    let mut sim = Simulator::with_size(settings, Size::new(780.0, 520.0), app.view(window::Id::unique()));
+    for bounds in [
+        sim.find("Send answer").expect("답변 보내기 단추").bounds(),
+        sim.find(iced_test::selector::id("composer-send")).expect("입력창의 보내기 단추").bounds(),
+    ] {
+        assert!(bounds.height > 14.0 && bounds.y + bounds.height <= 520.0, "눌리거나 화면 밖으로 나감: {bounds:?}");
+    }
+}
+
 #[test]
 fn ask_question_스냅샷() {
+    use crate::Message;
+    use crate::ask_question::Action;
+
     if out_dir().is_none() {
         return;
     }
+    let questions = json!([
+        {"prompt": "언제 가고 싶으신가요?", "options": ["봄 (3월~5월)", "가을 (9월~11월)", "겨울 (12월~2월)"]},
+        {"prompt": "어떤 것을 좋아하시나요?", "options": ["절과 신사, 오래된 거리", "시장과 차, 가이세키 요리", "아라시야마 대나무 숲 산책", "나라나 우지 당일치기"]},
+    ]);
+    let intro = "교토는 794년부터 천 년 넘게 일본의 수도였습니다.\n\n1. **세계 유산이 17곳**\n   - 금각사와 니조성이 있습니다.\n2. **음식**\n   - 우지의 말차가 유명합니다.\n\n일정에 맞추려고 몇 가지 여쭤볼게요.";
     for (mode, tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-        let mut app = sample_app(mode);
-        app.active_conv_id = Some("c-ask".into());
-        app.active_title = "배포 대상 확인".into();
-        app.messages.push(ChatMessage::user(
-            "새 버전을 배포해 줘".into(),
-            Vec::new(),
-        ));
-        let mut q_msg = ChatMessage::model(
-            String::new(),
-            String::new(),
-            "Gemini 3 Pro".into(),
-        );
-        q_msg.awaiting_input = true;
-        q_msg.ask_question = Some(de(json!({
-            "call_id": "call-ask-1",
-            "title": "배포 옵션 선택",
-            "questions": [
-                {
-                    "prompt": "어느 환경에 배포할까요?",
-                    "multi_select": false,
-                    "allow_custom_text": false,
-                    "options": [
-                        {"label": "Staging", "description": "내부 검증 환경", "value": "staging"},
-                        {"label": "Production", "description": "실서비스 환경", "value": "production"},
-                        {"label": "Canary", "description": "일부 트래픽만 적용", "value": "canary"}
-                    ]
-                },
-                {
-                    "prompt": "함께 실행할 작업을 고르세요",
-                    "multi_select": true,
-                    "allow_custom_text": true,
-                    "options": [
-                        {"label": "마이그레이션 실행", "description": "DB 스키마 갱신", "value": "migrate"},
-                        {"label": "캐시 워밍업", "description": "주요 경로 사전 로드", "value": "warmup"},
-                        {"label": "슬랙 알림", "description": "배포 채널에 공지", "value": "notify"}
-                    ]
-                }
-            ]
-        })));
-        q_msg.ask_question_state = crate::AskQuestionUiState {
-            answers: vec![
-                crate::AskQuestionAnswerState {
-                    selected_options: vec![0],
-                    custom_text: String::new(),
-                },
-                crate::AskQuestionAnswerState {
-                    selected_options: vec![0],
-                    custom_text: String::new(),
-                },
-            ],
-            submitted: false,
-            active_question: 1,
-        };
-        let answered_prompt = q_msg.ask_question.clone();
-        let mut answered_state = q_msg.ask_question_state.clone();
-        answered_state.submitted = true;
-        app.messages.push(q_msg);
-        shoot(&app, &format!("ask-question-{tag}"));
+        let mut app = asked_app(mode, intro, questions.clone());
+        shoot(&app, &format!("ask-question-first-{tag}"));
+        for action in [
+            Action::Toggle(0, 1),
+            Action::Next,
+            Action::Toggle(1, 0),
+            Action::Toggle(1, 2),
+            Action::Custom(1, "밤에 하는 행사".into()),
+        ] {
+            let _ = app.update(Message::AskQuestion(action));
+        }
+        shoot(&app, &format!("ask-question-second-{tag}"));
 
-        let mut answered_app = sample_app(mode);
-        answered_app.locale = Locale::En;
-        answered_app.active_conv_id = Some("c-ask-answered".into());
-        answered_app.active_title = "Branch and PR flow".into();
-        answered_app.messages.push(ChatMessage::user(
-            "Merge the latest changes to main".into(),
-            Vec::new(),
-        ));
-        let mut answered_msg = ChatMessage::model(
-            String::new(),
-            String::new(),
-            "Gemini 3 Pro".into(),
-        );
-        answered_msg.ask_question = answered_prompt;
-        answered_msg.ask_question_state = answered_state;
-        let submitted_reply = crate::format_ask_question_submission(
-            answered_msg.ask_question.as_ref().unwrap(),
-            &answered_msg.ask_question_state,
-        )
-        .unwrap();
-        answered_app.messages.push(answered_msg);
-        answered_app.messages.push(ChatMessage::user(
-            submitted_reply,
-            Vec::new(),
-        ));
-        answered_app.messages.push(ChatMessage::model(
-            "Starting staging deployment with database migrations.".into(),
-            String::new(),
-            "Gemini 3 Pro".into(),
-        ));
-        shoot(&answered_app, &format!("ask-question-answered-{tag}"));
+        let _ = app.update(Message::AskQuestion(Action::Submit));
+        app.is_streaming = false;
+        app.messages.pop();
+        app.messages.push(ChatMessage::model("좋습니다. 가을 교토 일정을 짜 볼게요.".into(), String::new(), "Gemini 3 Pro".into()));
+        shoot(&app, &format!("ask-question-answered-{tag}"));
 
-        let mut app = sample_app(mode);
-        app.active_conv_id = Some("c-await".into());
-        app.active_title = "추가 확인 필요".into();
-        app.messages.push(ChatMessage::user(
-            "정리 스크립트를 실행해 줘".into(),
-            Vec::new(),
-        ));
-        let mut await_msg = ChatMessage::model(
-            String::new(),
-            String::new(),
-            "Gemini 3 Pro".into(),
-        );
-        await_msg.awaiting_input = true;
-        await_msg.tool_activities = de(json!([
-            {
-                "id": "a1",
-                "name": "ask_question",
-                "tool_name": "ask_question",
-                "explanation": "오래된 로그 파일을 삭제하기 전에 보관 기간(일)을 알려주세요."
-            }
-        ]));
-        app.messages.push(await_msg);
+        let mut app = asked_app(mode, "", json!([]));
+        let last = app.messages.last_mut().unwrap();
+        *last = ChatMessage::model(String::new(), String::new(), "Gemini 3 Pro".into());
+        last.awaiting_input = true;
+        last.tool_activities = de(json!([{"id": "a1", "name": "ask_question", "tool_name": "ask_question", "explanation": "여행 취향 확인"}]));
         shoot(&app, &format!("awaiting-input-{tag}"));
     }
 }

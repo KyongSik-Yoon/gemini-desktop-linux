@@ -133,9 +133,9 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "질문" => ("Question", "質問", "问题"),
         "이전" => ("Back", "戻る", "上一步"),
         "다음" => ("Next", "次へ", "下一步"),
-        "복수 선택 가능" => ("Multiple selections allowed", "複数選択可能", "可多选"),
-        "Gemini가 답변을 기다리고 있습니다" => ("Gemini is waiting for your clarification", "Geminiが回答を待っています", "Gemini 正在等待您的补充说明"),
-        "아래 입력창에 답장해 계속하세요." => ("Reply below to continue.", "下の入力欄から返信して続行してください。", "请在下方回复以继续。"),
+        "여러 개를 고를 수 있습니다." => ("You can choose more than one.", "複数選択できます。", "可以选择多项。"),
+        "Gemini가 답변을 기다리고 있습니다" => ("Gemini is waiting for your reply", "Geminiが回答を待っています", "Gemini 正在等待您的补充说明"),
+        "아래 입력창에 답장해 계속하세요." => ("Reply below to continue.", "下の入力欄から返信して続行してください。", "请在下方输入框中回复以继续。"),
         // 공통 · 테마 · 언어 · 필터 · 기능 모드
         "시스템" => ("System", "システム", "系统"),
         "라이트" => ("Light", "ライト", "浅色"),

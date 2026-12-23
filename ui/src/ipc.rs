@@ -974,37 +974,23 @@ impl SubagentActivity {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-pub struct AskQuestionOption {
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub value: String,
-}
-
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct AskQuestionItem {
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]
-    pub multi_select: bool,
-    #[serde(default)]
-    pub allow_custom_text: bool,
-    #[serde(default)]
-    pub options: Vec<AskQuestionOption>,
+    pub options: Vec<String>,
 }
 
-#[allow(dead_code)]
+/// `ask_question` 도구가 물은 것. `text`는 답 글 끝에서 카드로 바꿀 부분이다.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct AskQuestionPrompt {
     #[serde(default)]
-    pub call_id: Option<String>,
+    pub call_id: String,
     #[serde(default)]
-    pub title: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
     #[serde(default)]
     pub questions: Vec<AskQuestionItem>,
 }

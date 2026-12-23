@@ -1,3 +1,4 @@
+mod ask_question;
 mod capture;
 mod chat_view;
 mod computer_use;
@@ -31,7 +32,7 @@ use iced::{
     clipboard, event, keyboard, mouse, system, task, time, window,
 };
 use ipc::{
-    AskQuestionPrompt, BardModeOption, BotSummary, BotsResponse, ChatStreamChunk, ChatStreamRequest,
+    BardModeOption, BotSummary, BotsResponse, ChatStreamChunk, ChatStreamRequest,
     CollapsedBrowserBlock, ConversationSummary, ConversationTurn, DevicesResponse,
     ElicitationsGroup, FollowUpPrompt, GeminiQuotaResult, GeneratedImage, HealthResponse,
     ImportEntry, LibraryEntry, LibraryResponse, ListConversationsResponse, ListSkillsResponse,
@@ -247,190 +248,13 @@ pub(crate) struct ChatMessage {
     pub(crate) scheduled_title: String,
     pub(crate) aborted: bool,
     pub(crate) timestamp_unix: i64,
+    /// Gemini가 사용자의 답을 기다리며 끝낸 턴.
     pub(crate) awaiting_input: bool,
-    pub(crate) ask_question: Option<AskQuestionPrompt>,
-    pub(crate) ask_question_state: AskQuestionUiState,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct AskQuestionAnswerState {
-    pub(crate) selected_options: Vec<usize>,
-    pub(crate) custom_text: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct AskQuestionUiState {
-    pub(crate) answers: Vec<AskQuestionAnswerState>,
-    pub(crate) submitted: bool,
-    pub(crate) active_question: usize,
-}
-
-pub(crate) fn format_ask_question_submission(prompt: &AskQuestionPrompt, state: &AskQuestionUiState) -> Option<String> {
-    let answers: Vec<String> = prompt.questions.iter().enumerate().map(|(i, question)| {
-        let Some(answer) = state.answers.get(i) else { return String::new(); };
-        let mut parts: Vec<String> = answer.selected_options.iter().filter_map(|idx| question.options.get(*idx)).map(|option| {
-            if option.value.is_empty() { option.label.clone() } else { option.value.clone() }
-        }).collect();
-        let custom = answer.custom_text.trim();
-        if !custom.is_empty() { parts.push(custom.to_string()); }
-        parts.join(", ")
-    }).collect();
-    if answers.len() == 1 { return (!answers[0].is_empty()).then(|| answers[0].clone()); }
-    let result = answers.iter().enumerate().filter(|(_, a)| !a.is_empty()).map(|(i, a)| format!("{}. {}", i + 1, a)).collect::<Vec<_>>().join("\n");
-    (!result.is_empty()).then_some(result)
-}
-
-fn match_ask_question_option(question: &ipc::AskQuestionItem, token: &str) -> Option<usize> {
-    question.options.iter().position(|opt| {
-        let effective = if opt.value.is_empty() {
-            opt.label.as_str()
-        } else {
-            opt.value.as_str()
-        };
-        effective == token || opt.label == token
-    })
-}
-
-fn parse_ask_question_answer(
-    question: &ipc::AskQuestionItem,
-    raw: &str,
-    allow_unmatched_custom: bool,
-) -> Option<AskQuestionAnswerState> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(opt_idx) = match_ask_question_option(question, trimmed) {
-        return Some(AskQuestionAnswerState {
-            selected_options: vec![opt_idx],
-            custom_text: String::new(),
-        });
-    }
-    if !question.multi_select {
-        return allow_unmatched_custom.then(|| AskQuestionAnswerState {
-            selected_options: Vec::new(),
-            custom_text: trimmed.to_string(),
-        });
-    }
-    let mut selected_options = Vec::new();
-    let mut all_matched = true;
-    for part in trimmed.split(", ") {
-        let piece = part.trim();
-        if piece.is_empty() {
-            all_matched = false;
-            break;
-        }
-        if let Some(opt_idx) = match_ask_question_option(question, piece) {
-            if !selected_options.contains(&opt_idx) {
-                selected_options.push(opt_idx);
-            }
-        } else {
-            all_matched = false;
-            break;
-        }
-    }
-    if all_matched && !selected_options.is_empty() {
-        selected_options.sort_unstable();
-        return Some(AskQuestionAnswerState {
-            selected_options,
-            custom_text: String::new(),
-        });
-    }
-    allow_unmatched_custom.then(|| AskQuestionAnswerState {
-        selected_options: Vec::new(),
-        custom_text: trimmed.to_string(),
-    })
-}
-
-pub(crate) fn hydrate_ask_question_state_from_reply(
-    prompt: &AskQuestionPrompt,
-    reply_text: &str,
-) -> Option<AskQuestionUiState> {
-    let trimmed = reply_text.trim();
-    if prompt.questions.is_empty() || trimmed.is_empty() {
-        return None;
-    }
-    if prompt.questions.len() == 1 {
-        let answer = parse_ask_question_answer(&prompt.questions[0], trimmed, false)?;
-        let state = AskQuestionUiState {
-            answers: vec![answer],
-            submitted: true,
-            active_question: 0,
-        };
-        return (format_ask_question_submission(prompt, &state).as_deref() == Some(trimmed))
-            .then_some(state);
-    }
-    let mut answers = vec![AskQuestionAnswerState::default(); prompt.questions.len()];
-    let mut last_num = 0usize;
-    let mut matched_any = false;
-    for line in trimmed.lines() {
-        let (num_str, rest) = line.split_once(". ")?;
-        let num: usize = num_str.parse().ok()?;
-        if num == 0 || num > prompt.questions.len() || num <= last_num {
-            return None;
-        }
-        let q_idx = num - 1;
-        answers[q_idx] = parse_ask_question_answer(&prompt.questions[q_idx], rest, true)?;
-        last_num = num;
-        matched_any = true;
-    }
-    if !matched_any {
-        return None;
-    }
-    let state = AskQuestionUiState {
-        answers,
-        submitted: true,
-        active_question: 0,
-    };
-    (format_ask_question_submission(prompt, &state).as_deref() == Some(trimmed)).then_some(state)
-}
-
-fn hydrate_ask_question_states_from_replies(messages: &mut [ChatMessage]) {
-    for idx in 0..messages.len().saturating_sub(1) {
-        if messages[idx].role != Role::Model || messages[idx].ask_question_state.submitted {
-            continue;
-        }
-        let next = &messages[idx + 1];
-        if next.role != Role::User
-            || !next.attachments.is_empty()
-            || !next.attachment_items.is_empty()
-        {
-            continue;
-        }
-        let reply_text = next.raw_text.clone();
-        if let Some(prompt) = &messages[idx].ask_question
-            && let Some(hydrated) = hydrate_ask_question_state_from_reply(prompt, &reply_text)
-        {
-            messages[idx].ask_question_state = hydrated;
-        }
-    }
-}
-
-pub(crate) fn is_redundant_ask_question_reply(messages: &[ChatMessage], idx: usize) -> bool {
-    if idx == 0 {
-        return false;
-    }
-    let Some(user_msg) = messages.get(idx) else {
-        return false;
-    };
-    if user_msg.role != Role::User
-        || !user_msg.attachments.is_empty()
-        || !user_msg.attachment_items.is_empty()
-    {
-        return false;
-    }
-    let prev = &messages[idx - 1];
-    if prev.role != Role::Model || !prev.ask_question_state.submitted {
-        return false;
-    }
-    let Some(prompt) = &prev.ask_question else {
-        return false;
-    };
-    if prompt.questions.is_empty() {
-        return false;
-    }
-    format_ask_question_submission(prompt, &prev.ask_question_state).as_deref()
-        == Some(user_msg.raw_text.trim())
+    pub(crate) ask: Option<ask_question::AskCard>,
+    /// 답 글 전부가 질문이라, 카드로 바꾸고 나면 따로 보일 글이 없다.
+    pub(crate) ask_shows_all_text: bool,
+    /// 바로 앞 질문 카드에 답으로 보이므로 말풍선은 그리지 않는다.
+    pub(crate) shown_in_ask_card: bool,
 }
 
 impl ChatMessage {
@@ -467,8 +291,9 @@ impl ChatMessage {
             aborted: false,
             timestamp_unix: 0,
             awaiting_input: false,
-            ask_question: None,
-            ask_question_state: AskQuestionUiState::default(),
+            ask: None,
+            ask_shows_all_text: false,
+            shown_in_ask_card: false,
         }
     }
 
@@ -506,8 +331,9 @@ impl ChatMessage {
             aborted: false,
             timestamp_unix: 0,
             awaiting_input: false,
-            ask_question: None,
-            ask_question_state: AskQuestionUiState::default(),
+            ask: None,
+            ask_shows_all_text: false,
+            shown_in_ask_card: false,
         }
     }
 
@@ -711,124 +537,6 @@ impl ExpandedStateSnapshot {
             .and_then(|(old_has_id, st)| {
                 (st.has_override() && (!new_has_id || !*old_has_id)).then_some(st)
             })
-    }
-}
-
-fn sanitize_ask_question_state(
-    prompt: &AskQuestionPrompt,
-    mut state: AskQuestionUiState,
-) -> AskQuestionUiState {
-    state
-        .answers
-        .resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
-    for (answer, question) in state.answers.iter_mut().zip(&prompt.questions) {
-        let option_count = question.options.len();
-        answer.selected_options.retain(|idx| *idx < option_count);
-        answer.selected_options.sort_unstable();
-        answer.selected_options.dedup();
-    }
-    state.active_question = if prompt.questions.is_empty() {
-        0
-    } else {
-        state.active_question.min(prompt.questions.len() - 1)
-    };
-    state
-}
-
-#[derive(Clone)]
-struct AskQuestionStateEntry {
-    questions: Vec<ipc::AskQuestionItem>,
-    state: AskQuestionUiState,
-}
-
-impl AskQuestionStateEntry {
-    fn has_progress(&self) -> bool {
-        self.state.submitted
-            || self.state.active_question > 0
-            || self
-                .state
-                .answers
-                .iter()
-                .any(|a| !a.selected_options.is_empty() || !a.custom_text.is_empty())
-    }
-}
-
-#[derive(Default)]
-struct AskQuestionStateSnapshot {
-    by_response_id: HashMap<String, AskQuestionStateEntry>,
-    by_request_id: HashMap<String, AskQuestionStateEntry>,
-    by_call_id: HashMap<String, AskQuestionStateEntry>,
-    by_model_ordinal: Vec<Option<AskQuestionStateEntry>>,
-}
-
-impl AskQuestionStateSnapshot {
-    fn capture(messages: &[ChatMessage]) -> Self {
-        let mut snap = Self::default();
-        for m in messages.iter().filter(|m| m.role == Role::Model) {
-            let entry = m.ask_question.as_ref().and_then(|prompt| {
-                let entry = AskQuestionStateEntry {
-                    questions: prompt.questions.clone(),
-                    state: m.ask_question_state.clone(),
-                };
-                entry.has_progress().then_some(entry)
-            });
-            if let Some(entry) = &entry {
-                if !m.response_id.is_empty() {
-                    snap.by_response_id.insert(m.response_id.clone(), entry.clone());
-                }
-                if !m.request_id.is_empty() {
-                    snap.by_request_id.insert(m.request_id.clone(), entry.clone());
-                }
-                if let Some(call_id) = m
-                    .ask_question
-                    .as_ref()
-                    .and_then(|prompt| prompt.call_id.as_deref())
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                {
-                    snap.by_call_id.insert(call_id.to_string(), entry.clone());
-                }
-            }
-            snap.by_model_ordinal.push(entry);
-        }
-        snap
-    }
-
-    fn restore(
-        &self,
-        response_id: &str,
-        request_id: &str,
-        call_id: Option<&str>,
-        model_ordinal: usize,
-        prompt: &AskQuestionPrompt,
-    ) -> Option<AskQuestionUiState> {
-        let matches = |entry: &AskQuestionStateEntry| {
-            entry.questions == prompt.questions
-        };
-        let candidate = (!response_id.is_empty())
-            .then(|| self.by_response_id.get(response_id))
-            .flatten()
-            .filter(|entry| matches(entry))
-            .or_else(|| {
-                (!request_id.is_empty())
-                    .then(|| self.by_request_id.get(request_id))
-                    .flatten()
-                    .filter(|entry| matches(entry))
-            })
-            .or_else(|| {
-                call_id
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .and_then(|id| self.by_call_id.get(id))
-                    .filter(|entry| matches(entry))
-            })
-            .or_else(|| {
-                self.by_model_ordinal
-                    .get(model_ordinal)
-                    .and_then(|entry| entry.as_ref())
-                    .filter(|entry| matches(entry))
-            })?;
-        Some(sanitize_ask_question_state(prompt, candidate.state.clone()))
     }
 }
 
@@ -1200,11 +908,7 @@ pub(crate) enum Message {
     SendFeedback(usize, bool),
     FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
-    AskQuestionSelectOption(usize, usize, usize),
-    AskQuestionCustomInput(usize, usize, String),
-    AskQuestionPrev(usize),
-    AskQuestionNext(usize),
-    AskQuestionSubmit(usize),
+    AskQuestion(ask_question::Action),
     SendElicitation(usize, usize),
 
     // 노트북
@@ -1934,9 +1638,7 @@ impl App {
             || !last.generated_images.is_empty()
             || !last.artifacts.is_empty()
             || last.follow_up.is_some()
-            || last.elicitations.is_some()
-            || last.awaiting_input
-            || last.ask_question.is_some();
+            || last.elicitations.is_some();
         !has_body || (!last.thoughts.is_empty() && !last.thoughts_expanded && last.raw_text.is_empty())
     }
 
@@ -3879,7 +3581,7 @@ impl App {
                     turns.reverse();
                 }
                 let prev_expand_states = ExpandedStateSnapshot::capture(&self.messages);
-                let prev_ask_question_states = AskQuestionStateSnapshot::capture(&self.messages);
+                let ask_draft = self.messages.last_mut().and_then(|m| m.ask.take());
                 self.messages.clear();
                 self.message_feedback.clear();
                 self.text_selection.clear();
@@ -3913,7 +3615,6 @@ impl App {
                         || t.follow_up.is_some()
                         || t.elicitations.is_some()
                         || t.awaiting_input
-                        || t.ask_question.is_some()
                         || t.aborted
                     {
                         let mut m = ChatMessage::model(
@@ -3937,31 +3638,13 @@ impl App {
                         m.set_artifacts(t.artifacts.clone());
                         m.follow_up = t.follow_up.clone();
                         m.elicitations = t.elicitations.clone();
-                        m.awaiting_input = t.awaiting_input;
-                        m.ask_question = t.ask_question.clone();
-                        if let Some(prompt) = &m.ask_question {
-                            let restored = prev_ask_question_states.restore(
-                                &m.response_id,
-                                &m.request_id,
-                                prompt.call_id.as_deref(),
-                                model_ordinal,
-                                prompt,
-                            );
-                            m.ask_question_state = match restored {
-                                Some(state) => sanitize_ask_question_state(prompt, state),
-                                None => {
-                                    let mut state = AskQuestionUiState::default();
-                                    state.answers.resize_with(
-                                        prompt.questions.len(),
-                                        AskQuestionAnswerState::default,
-                                    );
-                                    state
-                                }
-                            };
-                        }
                         m.is_scheduled_run = t.is_scheduled_run;
                         m.scheduled_title = t.scheduled_title.clone();
                         m.aborted = t.aborted;
+                        m.awaiting_input = t.awaiting_input;
+                        if let Some(question) = &t.ask_question {
+                            m.set_ask_question(question);
+                        }
                         m.timestamp_unix = t.timestamp_unix;
                         if let Some(prev) = prev_expand_states.restore(
                             &m.response_id,
@@ -3974,7 +3657,8 @@ impl App {
                         self.messages.push(m);
                     }
                 }
-                hydrate_ask_question_states_from_replies(&mut self.messages);
+                ask_question::fill_answers(&mut self.messages);
+                ask_question::restore_draft(&mut self.messages, ask_draft);
                 if !subagents_to_prune.is_empty() {
                     self.prune_subagent_conversations(&subagents_to_prune);
                 }
@@ -5567,6 +5251,10 @@ impl App {
                         self.stream_abort_handle = None;
                         self.stream_had_attachments = false;
                         self.cleanup_stream_temp_files();
+                        // 카드로 보낸 답이 전해지지 않았을 수 있으니 보통 메시지처럼 보여 다시 보낼 수 있게 한다.
+                        if let Some(sent) = self.messages.iter_mut().rev().find(|m| m.role == Role::User) {
+                            sent.shown_in_ask_card = false;
+                        }
                         self.error_banner = Some(format!(
                             "{}: {err}",
                             pick(
@@ -5687,72 +5375,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::AskQuestionSelectOption(msg_idx, q_idx, opt_idx) => {
-                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
-                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
-                if msg.ask_question_state.submitted { return Task::none(); }
-                let Some(prompt) = msg.ask_question.clone() else { return Task::none(); };
-                msg.ask_question_state.answers.resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
-                let Some(q) = prompt.questions.get(q_idx) else { return Task::none(); };
-                let Some(opt) = q.options.get(opt_idx) else { return Task::none(); };
-                let value = if opt.value.is_empty() { opt.label.clone() } else { opt.value.clone() };
-                if q.multi_select {
-                    let selected = &mut msg.ask_question_state.answers[q_idx].selected_options;
-                    if selected.contains(&opt_idx) { selected.retain(|i| *i != opt_idx); } else { selected.push(opt_idx); }
-                    selected.sort_unstable();
-                    return Task::none();
-                }
-                msg.ask_question_state.answers[q_idx].selected_options = vec![opt_idx];
-                msg.ask_question_state.answers[q_idx].custom_text.clear();
-                if prompt.questions.len() == 1 {
-                    msg.ask_question_state.submitted = true;
-                    return self.dispatch_prompt(value, Vec::new());
-                }
-                if q_idx + 1 < prompt.questions.len() {
-                    msg.ask_question_state.active_question = q_idx + 1;
-                }
-                Task::none()
-            }
-            Message::AskQuestionCustomInput(msg_idx, q_idx, value) => {
-                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
-                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
-                if msg.ask_question_state.submitted { return Task::none(); }
-                let Some(prompt) = &msg.ask_question else { return Task::none(); };
-                msg.ask_question_state.answers.resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
-                let multi_select = prompt.questions.get(q_idx).is_some_and(|q| q.multi_select);
-                if let Some(answer) = msg.ask_question_state.answers.get_mut(q_idx) {
-                    answer.custom_text = value;
-                    if !multi_select && !answer.custom_text.trim().is_empty() {
-                        answer.selected_options.clear();
-                    }
-                }
-                Task::none()
-            }
-            Message::AskQuestionPrev(msg_idx) => {
-                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
-                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
-                if msg.ask_question_state.submitted { return Task::none(); }
-                msg.ask_question_state.active_question = msg.ask_question_state.active_question.saturating_sub(1);
-                Task::none()
-            }
-            Message::AskQuestionNext(msg_idx) => {
-                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
-                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
-                if msg.ask_question_state.submitted { return Task::none(); }
-                let Some(prompt) = &msg.ask_question else { return Task::none(); };
-                let last = prompt.questions.len().saturating_sub(1);
-                msg.ask_question_state.active_question = (msg.ask_question_state.active_question + 1).min(last);
-                Task::none()
-            }
-            Message::AskQuestionSubmit(msg_idx) => {
-                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) { return Task::none(); }
-                let Some(msg) = self.messages.get_mut(msg_idx) else { return Task::none(); };
-                if msg.ask_question_state.submitted { return Task::none(); }
-                let Some(prompt) = &msg.ask_question else { return Task::none(); };
-                let Some(reply) = format_ask_question_submission(prompt, &msg.ask_question_state) else { return Task::none(); };
-                msg.ask_question_state.submitted = true;
-                self.dispatch_prompt(reply, Vec::new())
-            }
+            Message::AskQuestion(action) => self.update_ask_question(action),
             Message::SendFollowUp(idx) => {
                 if self.is_streaming {
                     return Task::none();
@@ -6197,15 +5820,6 @@ impl App {
             if ch.elicitations.is_some() {
                 last.elicitations = ch.elicitations.clone();
             }
-            if ch.awaiting_input {
-                last.awaiting_input = true;
-            }
-            if let Some(prompt) = &ch.ask_question {
-                last.ask_question = Some(prompt.clone());
-                last.ask_question_state
-                    .answers
-                    .resize_with(prompt.questions.len(), AskQuestionAnswerState::default);
-            }
             for act in &ch.tool_activities {
                 let exists = last.tool_activities.iter_mut().find(|existing| {
                     (!act.id.is_empty() && existing.id == act.id)
@@ -6221,6 +5835,12 @@ impl App {
             }
             if !ch.subagents.is_empty() {
                 merge_subagents(&mut last.subagents, &ch.subagents);
+            }
+            if is_done {
+                last.awaiting_input = ch.awaiting_input;
+                if let Some(question) = &ch.ask_question {
+                    last.set_ask_question(question);
+                }
             }
         }
         if !ch.subagents.is_empty() {
@@ -9214,12 +8834,12 @@ mod url_safety_tests {
                     artifacts: Vec::new(),
                     follow_up: None,
                     elicitations: None,
-                    awaiting_input: false,
-                    ask_question: None,
                     is_scheduled_run: false,
                     scheduled_title: String::new(),
                     aborted: false,
                     timestamp_unix: 1,
+                    awaiting_input: false,
+                    ask_question: None,
                 }],
             }),
         ));
@@ -9227,511 +8847,6 @@ mod url_safety_tests {
             !app.text_selection.has_selection(),
             "reloading turns must clear chat selection"
         );
-    }
-
-    #[test]
-    fn ask_question_역직렬화_및_응답_포맷() {
-        use super::{
-            AskQuestionAnswerState, AskQuestionPrompt, AskQuestionUiState, ConversationTurn,
-            format_ask_question_submission,
-        };
-        use crate::ipc::{AskQuestionItem, AskQuestionOption};
-
-        let turn_json = r#"{
-            "conversation_id": "c1",
-            "awaiting_input": true,
-            "ask_question": {
-                "call_id": "call-1",
-                "title": "Select target",
-                "questions": [{
-                    "prompt": "Which OS?",
-                    "multi_select": false,
-                    "allow_custom_text": true,
-                    "options": [{"label": "Linux", "description": "Desktop", "value": "linux"}]
-                }]
-            }
-        }"#;
-        let turn: ConversationTurn = serde_json::from_str(turn_json).unwrap();
-        assert!(turn.awaiting_input);
-        let q = turn.ask_question.as_ref().unwrap();
-        assert_eq!(q.call_id.as_deref(), Some("call-1"));
-        assert_eq!(q.title.as_deref(), Some("Select target"));
-        assert_eq!(q.questions.len(), 1);
-        assert_eq!(q.questions[0].options[0].value, "linux");
-
-        let chunk_json = r#"{
-            "type": "chunk",
-            "awaiting_input": true,
-            "ask_question": {
-                "questions": [{"prompt": "Confirm?", "options": [{"label": "Yes", "value": "yes"}]}]
-            }
-        }"#;
-        let chunk: ChatStreamChunk = serde_json::from_str(chunk_json).unwrap();
-        assert!(chunk.awaiting_input);
-        assert_eq!(chunk.ask_question.unwrap().questions[0].options[0].label, "Yes");
-
-        let single_prompt = AskQuestionPrompt {
-            call_id: None,
-            title: None,
-            questions: vec![AskQuestionItem {
-                prompt: "Env?".into(),
-                multi_select: false,
-                allow_custom_text: true,
-                options: vec![
-                    AskQuestionOption {
-                        label: "Dev".into(),
-                        description: None,
-                        value: "dev".into(),
-                    },
-                    AskQuestionOption {
-                        label: "Prod".into(),
-                        description: None,
-                        value: String::new(),
-                    },
-                ],
-            }],
-        };
-        assert_eq!(
-            format_ask_question_submission(&single_prompt, &AskQuestionUiState::default()),
-            None
-        );
-        let state_single = AskQuestionUiState {
-            answers: vec![AskQuestionAnswerState {
-                selected_options: vec![0],
-                custom_text: String::new(),
-            }],
-            submitted: false,
-            active_question: 0,
-        };
-        assert_eq!(
-            format_ask_question_submission(&single_prompt, &state_single).as_deref(),
-            Some("dev")
-        );
-        let state_fallback_label = AskQuestionUiState {
-            answers: vec![AskQuestionAnswerState {
-                selected_options: vec![1],
-                custom_text: "  staging  ".into(),
-            }],
-            submitted: false,
-            active_question: 0,
-        };
-        assert_eq!(
-            format_ask_question_submission(&single_prompt, &state_fallback_label).as_deref(),
-            Some("Prod, staging")
-        );
-
-        let multi_prompt = AskQuestionPrompt {
-            call_id: None,
-            title: None,
-            questions: vec![
-                AskQuestionItem {
-                    prompt: "First".into(),
-                    multi_select: false,
-                    allow_custom_text: false,
-                    options: vec![AskQuestionOption {
-                        label: "A".into(),
-                        description: None,
-                        value: "a".into(),
-                    }],
-                },
-                AskQuestionItem {
-                    prompt: "Second".into(),
-                    multi_select: true,
-                    allow_custom_text: true,
-                    options: vec![
-                        AskQuestionOption {
-                            label: "X".into(),
-                            description: None,
-                            value: "x".into(),
-                        },
-                        AskQuestionOption {
-                            label: "Y".into(),
-                            description: None,
-                            value: "y".into(),
-                        },
-                    ],
-                },
-            ],
-        };
-        let state_multi = AskQuestionUiState {
-            answers: vec![
-                AskQuestionAnswerState {
-                    selected_options: vec![0],
-                    custom_text: String::new(),
-                },
-                AskQuestionAnswerState {
-                    selected_options: vec![0, 1],
-                    custom_text: "z".into(),
-                },
-            ],
-            submitted: false,
-            active_question: 0,
-        };
-        assert_eq!(
-            format_ask_question_submission(&multi_prompt, &state_multi).as_deref(),
-            Some("1. a\n2. x, y, z")
-        );
-        let state_multi_partial = AskQuestionUiState {
-            answers: vec![
-                AskQuestionAnswerState::default(),
-                AskQuestionAnswerState {
-                    selected_options: vec![1],
-                    custom_text: String::new(),
-                },
-            ],
-            submitted: false,
-            active_question: 0,
-        };
-        assert_eq!(
-            format_ask_question_submission(&multi_prompt, &state_multi_partial).as_deref(),
-            Some("2. y")
-        );
-    }
-
-    fn ask_question_item(
-        prompt: &str,
-        multi_select: bool,
-        allow_custom_text: bool,
-        labels: &[&str],
-    ) -> crate::ipc::AskQuestionItem {
-        crate::ipc::AskQuestionItem {
-            prompt: prompt.into(),
-            multi_select,
-            allow_custom_text,
-            options: labels
-                .iter()
-                .map(|label| crate::ipc::AskQuestionOption {
-                    label: (*label).into(),
-                    description: None,
-                    value: (*label).into(),
-                })
-                .collect(),
-        }
-    }
-
-    fn app_with_ask_question(questions: Vec<crate::ipc::AskQuestionItem>) -> App {
-        let (mut app, _) = App::new(true);
-        let prompt = crate::AskQuestionPrompt {
-            call_id: None,
-            title: None,
-            questions,
-        };
-        let len = prompt.questions.len();
-        let mut msg = ChatMessage::model(String::new(), String::new(), String::new());
-        msg.awaiting_input = true;
-        msg.ask_question = Some(prompt);
-        msg.ask_question_state
-            .answers
-            .resize_with(len, crate::AskQuestionAnswerState::default);
-        app.messages.push(msg);
-        app
-    }
-
-    #[test]
-    fn ask_question_단일선택은_다음질문으로_자동진행한다() {
-        let mut app = app_with_ask_question(vec![
-            ask_question_item("First", false, false, &["A", "B"]),
-            ask_question_item("Second", false, false, &["X"]),
-        ]);
-        let idx = app.messages.len() - 1;
-
-        let _ = app.update(Message::AskQuestionSelectOption(idx, 0, 1));
-
-        let state = &app.messages[idx].ask_question_state;
-        assert_eq!(state.active_question, 1);
-        assert_eq!(state.answers[0].selected_options, vec![1]);
-        assert!(!state.submitted);
-    }
-
-    #[test]
-    fn ask_question_복수선택은_토글되고_정렬을_유지한다() {
-        let mut app =
-            app_with_ask_question(vec![ask_question_item("Pick", true, false, &["A", "B", "C"])]);
-        let idx = app.messages.len() - 1;
-
-        let _ = app.update(Message::AskQuestionSelectOption(idx, 0, 2));
-        let _ = app.update(Message::AskQuestionSelectOption(idx, 0, 0));
-        assert_eq!(
-            app.messages[idx].ask_question_state.answers[0].selected_options,
-            vec![0, 2]
-        );
-
-        let _ = app.update(Message::AskQuestionSelectOption(idx, 0, 2));
-        let state = &app.messages[idx].ask_question_state;
-        assert_eq!(state.answers[0].selected_options, vec![0]);
-        assert_eq!(state.active_question, 0);
-        assert!(!state.submitted);
-    }
-
-    #[test]
-    fn ask_question_직접입력은_단일선택_옵션을_지운다() {
-        let mut app = app_with_ask_question(vec![
-            ask_question_item("Env", false, true, &["Dev", "Prod"]),
-            ask_question_item("Region", false, false, &["Seoul"]),
-        ]);
-        let idx = app.messages.len() - 1;
-
-        let _ = app.update(Message::AskQuestionSelectOption(idx, 0, 0));
-        let _ = app.update(Message::AskQuestionCustomInput(idx, 0, "staging".into()));
-
-        let state = &app.messages[idx].ask_question_state;
-        assert!(state.answers[0].selected_options.is_empty());
-        assert_eq!(state.answers[0].custom_text, "staging");
-    }
-
-    #[test]
-    fn ask_question_이전과_다음은_범위를_벗어나지_않는다() {
-        let mut app = app_with_ask_question(vec![
-            ask_question_item("First", false, false, &["A"]),
-            ask_question_item("Second", false, false, &["B"]),
-        ]);
-        let idx = app.messages.len() - 1;
-
-        let _ = app.update(Message::AskQuestionPrev(idx));
-        assert_eq!(app.messages[idx].ask_question_state.active_question, 0);
-
-        let _ = app.update(Message::AskQuestionNext(idx));
-        assert_eq!(app.messages[idx].ask_question_state.active_question, 1);
-
-        let _ = app.update(Message::AskQuestionNext(idx));
-        assert_eq!(app.messages[idx].ask_question_state.active_question, 1);
-
-        let _ = app.update(Message::AskQuestionPrev(idx));
-        assert_eq!(app.messages[idx].ask_question_state.active_question, 0);
-    }
-
-    #[test]
-    fn ask_question_대화갱신_후_입력상태를_보존하고_질문이_바뀌면_초기화한다() {
-        use crate::AskQuestionPrompt;
-        use crate::ipc::{ConversationTurn, ListTurnsResponse};
-
-        let questions = vec![
-            ask_question_item("First", false, true, &["A", "B"]),
-            ask_question_item("Second", false, true, &["X", "Y"]),
-        ];
-        let prompt = AskQuestionPrompt {
-            call_id: Some("call_1".into()),
-            title: None,
-            questions: questions.clone(),
-        };
-        let make_turn = |prompt: AskQuestionPrompt, req_id: &str, resp_id: &str| ConversationTurn {
-            request_id: req_id.into(),
-            response_id: resp_id.into(),
-            user_text: "질문".into(),
-            model_text: "답변 대기".into(),
-            awaiting_input: true,
-            ask_question: Some(prompt),
-            timestamp_unix: 100,
-            ..Default::default()
-        };
-
-        let (mut app, _) = App::new(true);
-        app.active_conv_id = Some("c_ask".into());
-        app.conv_load_seq = 1;
-        let _ = app.update(Message::TurnsLoaded(
-            1,
-            "c_ask".into(),
-            Ok(ListTurnsResponse {
-                turns: vec![make_turn(prompt.clone(), "r_1", "rc_1")],
-            }),
-        ));
-        let idx = app.messages.len() - 1;
-        let _ = app.update(Message::AskQuestionSelectOption(idx, 0, 1));
-        let _ = app.update(Message::AskQuestionCustomInput(idx, 1, "직접 입력".into()));
-        assert_eq!(app.messages[idx].ask_question_state.answers[0].selected_options, vec![1]);
-        assert_eq!(app.messages[idx].ask_question_state.answers[1].custom_text, "직접 입력");
-        assert_eq!(app.messages[idx].ask_question_state.active_question, 1);
-
-        let _ = app.update(Message::TurnsLoaded(
-            1,
-            "c_ask".into(),
-            Ok(ListTurnsResponse {
-                turns: vec![make_turn(prompt.clone(), "r_1", "rc_1")],
-            }),
-        ));
-        let idx = app.messages.len() - 1;
-        assert_eq!(app.messages[idx].ask_question_state.answers[0].selected_options, vec![1]);
-        assert_eq!(app.messages[idx].ask_question_state.answers[1].custom_text, "직접 입력");
-        assert_eq!(app.messages[idx].ask_question_state.active_question, 1);
-
-        let _ = app.update(Message::TurnsLoaded(
-            1,
-            "c_ask".into(),
-            Ok(ListTurnsResponse {
-                turns: vec![make_turn(prompt.clone(), "r_new", "rc_new")],
-            }),
-        ));
-        let idx = app.messages.len() - 1;
-        assert_eq!(app.messages[idx].ask_question_state.answers[0].selected_options, vec![1]);
-        assert_eq!(app.messages[idx].ask_question_state.answers[1].custom_text, "직접 입력");
-        assert_eq!(app.messages[idx].ask_question_state.active_question, 1);
-
-        let changed_prompt = AskQuestionPrompt {
-            call_id: Some("call_1".into()),
-            title: None,
-            questions: vec![ask_question_item("Changed", false, false, &["Only"])],
-        };
-        let _ = app.update(Message::TurnsLoaded(
-            1,
-            "c_ask".into(),
-            Ok(ListTurnsResponse {
-                turns: vec![make_turn(changed_prompt, "r_new", "rc_new")],
-            }),
-        ));
-        let idx = app.messages.len() - 1;
-        let state = &app.messages[idx].ask_question_state;
-        assert_eq!(state.answers.len(), 1);
-        assert!(state.answers[0].selected_options.is_empty());
-        assert!(state.answers[0].custom_text.is_empty());
-        assert_eq!(state.active_question, 0);
-        assert!(!state.submitted);
-    }
-
-    #[test]
-    fn ask_question_제출된_답변_버블은_중복표시에서_숨긴다() {
-        use crate::{
-            AskQuestionAnswerState, AskQuestionPrompt, AskQuestionUiState,
-            format_ask_question_submission, is_redundant_ask_question_reply,
-        };
-        let prompt = AskQuestionPrompt {
-            call_id: Some("call_dup".into()),
-            title: Some("Clarifying branch flow".into()),
-            questions: vec![
-                ask_question_item(
-                    "How should we branch and merge?",
-                    false,
-                    false,
-                    &[
-                        "Branch off origin/test, PR and merge to test first (matching #76-#118), then promote test to main",
-                        "Merge directly to main",
-                    ],
-                ),
-                ask_question_item(
-                    "Should I clean up merged branches?",
-                    false,
-                    false,
-                    &[
-                        "Delete merged feature/fix branches (keep main, test, backup, and t3 worktrees)",
-                        "Keep all branches",
-                    ],
-                ),
-            ],
-        };
-        let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
-        model_msg.ask_question = Some(prompt.clone());
-        model_msg.ask_question_state = AskQuestionUiState {
-            answers: vec![
-                AskQuestionAnswerState {
-                    selected_options: vec![0],
-                    custom_text: String::new(),
-                },
-                AskQuestionAnswerState {
-                    selected_options: vec![0],
-                    custom_text: String::new(),
-                },
-            ],
-            submitted: true,
-            active_question: 1,
-        };
-        let reply = format_ask_question_submission(&prompt, &model_msg.ask_question_state).unwrap();
-        let messages = vec![
-            ChatMessage::user("Merge latest changes".into(), Vec::new()),
-            model_msg,
-            ChatMessage::user(reply, Vec::new()),
-        ];
-        assert!(!is_redundant_ask_question_reply(&messages, 0));
-        assert!(!is_redundant_ask_question_reply(&messages, 1));
-        assert!(is_redundant_ask_question_reply(&messages, 2));
-    }
-
-    #[test]
-    fn ask_question_재로드시_후속_사용자답변을_카드에_복원하고_중복버블을_숨긴다() {
-        use crate::{
-            AskQuestionPrompt, hydrate_ask_question_states_from_replies,
-            is_redundant_ask_question_reply,
-        };
-        let prompt = AskQuestionPrompt {
-            call_id: Some("call_reload".into()),
-            title: Some("Clarifying branch flow".into()),
-            questions: vec![
-                ask_question_item(
-                    "How should we branch and merge?",
-                    false,
-                    false,
-                    &["Branch off origin/test, PR and merge to test first", "Direct to main"],
-                ),
-                ask_question_item(
-                    "Should I clean up merged branches?",
-                    false,
-                    true,
-                    &["Delete merged branches (keep main, test)", "Keep all"],
-                ),
-            ],
-        };
-        let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
-        model_msg.ask_question = Some(prompt);
-        let reply = "1. Branch off origin/test, PR and merge to test first\n2. Delete merged branches (keep main, test)".to_string();
-        let mut messages = vec![model_msg, ChatMessage::user(reply, Vec::new())];
-
-        hydrate_ask_question_states_from_replies(&mut messages);
-
-        assert!(messages[0].ask_question_state.submitted);
-        assert_eq!(messages[0].ask_question_state.answers[0].selected_options, vec![0]);
-        assert_eq!(messages[0].ask_question_state.answers[1].selected_options, vec![0]);
-        assert!(is_redundant_ask_question_reply(&messages, 1));
-    }
-
-    #[test]
-    fn ask_question_자유입력이나_첨부파일이_있는_사용자메시지는_숨기지_않는다() {
-        use crate::{
-            AskQuestionPrompt, hydrate_ask_question_states_from_replies,
-            is_redundant_ask_question_reply,
-        };
-        let prompt = AskQuestionPrompt {
-            call_id: Some("call_freeform".into()),
-            title: None,
-            questions: vec![ask_question_item("Continue?", false, false, &["Yes", "No"])],
-        };
-        let mut model_msg = ChatMessage::model(String::new(), String::new(), String::new());
-        model_msg.ask_question = Some(prompt);
-        let mut freeform = vec![
-            model_msg,
-            ChatMessage::user("Actually skip that and check tests instead".into(), Vec::new()),
-        ];
-        hydrate_ask_question_states_from_replies(&mut freeform);
-        assert!(!freeform[0].ask_question_state.submitted);
-        assert!(!is_redundant_ask_question_reply(&freeform, 1));
-
-        let prompt_single = AskQuestionPrompt {
-            call_id: Some("call_att".into()),
-            title: None,
-            questions: vec![ask_question_item("Continue?", false, false, &["Yes", "No"])],
-        };
-        let mut model_with_att = ChatMessage::model(String::new(), String::new(), String::new());
-        model_with_att.ask_question = Some(prompt_single);
-        let mut with_att = vec![
-            model_with_att,
-            ChatMessage::user("Yes".into(), vec!["screenshot.png".into()]),
-        ];
-        hydrate_ask_question_states_from_replies(&mut with_att);
-        assert!(!with_att[0].ask_question_state.submitted);
-        assert!(!is_redundant_ask_question_reply(&with_att, 1));
-    }
-
-    #[test]
-    fn 스트림_청크는_이미_켜진_awaiting_input을_끄지_않는다() {
-        let (mut app, _) = App::new(true);
-        app.messages
-            .push(ChatMessage::model(String::new(), String::new(), String::new()));
-
-        let mut first = dummy_chunk("", "");
-        first.awaiting_input = true;
-        app.apply_chunk(&first, false);
-        assert!(app.messages.last().unwrap().awaiting_input);
-
-        let later = dummy_chunk("", "");
-        app.apply_chunk(&later, false);
-        assert!(app.messages.last().unwrap().awaiting_input);
     }
 
     #[test]
