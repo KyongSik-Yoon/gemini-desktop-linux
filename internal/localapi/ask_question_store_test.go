@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/config"
 	"github.com/sam/gemini-remote-linux/internal/proto"
@@ -257,5 +259,195 @@ func TestStoredAskQuestionsKeepNewestAndTolerateBrokenFile(t *testing.T) {
 	}
 	if attached("c_5", "r_6", false) || attached("c_6", "r_5", false) || attached("c_5", "r_5", true) {
 		t.Fatal("다른 턴·다른 대화·멈춘 턴에는 붙이면 안 됨")
+	}
+}
+
+func TestAskQuestionSavedAfterClientDisconnectsMidStream(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	ids := askMessage(func(b *proto.Builder) { b.AppendString(1, "c_1"); b.AppendString(2, "r_1") })
+	frameOf := func(num uint32, body []byte) []byte {
+		return robin.FrameGRPC(askMessage(func(b *proto.Builder) {
+			b.AppendMessage(1003, askMessage(func(s *proto.Builder) {
+				s.AppendMessage(1, askMessage(func(c *proto.Builder) { c.AppendMessage(num, body) }))
+			}))
+		}))
+	}
+	turns := robin.FrameGRPC(askMessage(func(b *proto.Builder) {
+		b.AppendMessage(1, askMessage(func(turn *proto.Builder) {
+			turn.AppendMessage(1, ids)
+			turn.AppendMessage(4, askMessage(func(saved *proto.Builder) {
+				saved.AppendMessage(1, askAnswer(2, askIntroText))
+				saved.AppendMessage(5, askStatus(false))
+				saved.AppendMessage(5, askStatus(true))
+			}))
+		}))
+	}))
+
+	firstSent := make(chan struct{})
+	releaseTail := make(chan struct{})
+	streamDone := make(chan struct{})
+
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == robin.PathListConversationTurns {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/grpc"}, "Grpc-Status": {"0"}},
+				Body:       io.NopCloser(bytes.NewReader(turns)),
+			}, nil
+		}
+		if req.URL.Path != robin.PathProcessQuery {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/grpc"}, "Grpc-Status": {"0"}},
+				Body:       io.NopCloser(bytes.NewReader(robin.FrameGRPC(nil))),
+			}, nil
+		}
+		pr, pw := io.Pipe()
+		go func() {
+			defer close(streamDone)
+			defer pw.Close()
+			_, _ = pw.Write(frameOf(2, ids))
+			_, _ = pw.Write(frameOf(1, askAnswer(2, askIntroText)))
+			close(firstSent)
+			select {
+			case <-releaseTail:
+			case <-req.Context().Done():
+				return
+			}
+			_, _ = pw.Write(frameOf(6, askStatus(false)))
+			_, _ = pw.Write(frameOf(6, askStatus(true)))
+			_, _ = pw.Write(frameOf(1, askAnswer(2, askIntroText+askQuestionText)))
+		}()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/grpc"}, "Grpc-Status": {"0"}},
+			Body:       pr,
+		}, nil
+	}), nil)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	srv := NewServer(&config.Config{DeviceID: "DEV-DETACH"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/stream", strings.NewReader(`{"text":"물어봐 줘"}`)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		srv.handleChatStream(rec, req)
+	}()
+
+	<-firstSent
+	cancelReq()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleChatStream did not return promptly after client disconnect")
+	}
+
+	close(releaseTail)
+
+	select {
+	case <-streamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background stream did not finish draining")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		turn := askReload(t, srv)
+		if turn.AskQuestion != nil {
+			if turn.AskQuestion.CallID != "call_ask_1" || len(turn.AskQuestion.Questions) != 2 {
+				t.Fatalf("unexpected saved ask_question: %+v", turn.AskQuestion)
+			}
+			if turn.ModelText != askIntroText+askQuestionText {
+				t.Fatalf("unexpected model text after reload: %q", turn.ModelText)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ask_question was not saved after mid-stream client disconnect: %+v", turn)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestChatAbortCancelsDetachedStreamAndTempCancelsOnDisconnect(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	ids := askMessage(func(b *proto.Builder) { b.AppendString(1, "c_1"); b.AppendString(2, "r_1") })
+	idFrame := robin.FrameGRPC(askMessage(func(b *proto.Builder) {
+		b.AppendMessage(1003, askMessage(func(s *proto.Builder) {
+			s.AppendMessage(1, askMessage(func(c *proto.Builder) { c.AppendMessage(2, ids) }))
+		}))
+	}))
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		callAbort bool
+	}{
+		{name: "detached_abort", body: `{"text":"hi"}`, callAbort: true},
+		{name: "temporary_disconnect", body: `{"text":"hi","temporary":true}`, callAbort: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			upstreamCanceled := make(chan struct{})
+
+			dir := os.Getenv("XDG_CONFIG_HOME")
+			cli := newTestRobinClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != robin.PathProcessQuery {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/grpc"}, "Grpc-Status": {"0"}},
+						Body:       io.NopCloser(bytes.NewReader(robin.FrameGRPC(nil))),
+					}, nil
+				}
+				pr, pw := io.Pipe()
+				go func() {
+					_, _ = pw.Write(idFrame)
+					close(started)
+					<-req.Context().Done()
+					close(upstreamCanceled)
+					_ = pw.CloseWithError(req.Context().Err())
+				}()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/grpc"}, "Grpc-Status": {"0"}},
+					Body:       pr,
+				}, nil
+			}), nil)
+			t.Setenv("XDG_CONFIG_HOME", dir)
+
+			srv := NewServer(&config.Config{DeviceID: "DEV-ABORT"}, cli, filepath.Join(t.TempDir(), "s.sock"))
+
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/stream", strings.NewReader(tc.body)).WithContext(reqCtx)
+			handlerDone := make(chan struct{})
+			go func() {
+				defer close(handlerDone)
+				srv.handleChatStream(httptest.NewRecorder(), req)
+			}()
+
+			<-started
+			cancelReq()
+			<-handlerDone
+
+			if tc.callAbort {
+				abortReq := httptest.NewRequest(http.MethodPost, "/v1/chat/abort", strings.NewReader(`{"conversation_id":"c_1","request_id":"r_1"}`))
+				srv.handleChatAbort(httptest.NewRecorder(), abortReq)
+			}
+
+			select {
+			case <-upstreamCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("expected upstream ProcessQuery context to be canceled for %s", tc.name)
+			}
+		})
 	}
 }

@@ -121,3 +121,43 @@ func TestDecodeConversationTurnAwaitingInputWithEmptyText(t *testing.T) {
 		t.Fatalf("expected remy state #5.#1=2 to set AwaitingInput=true: %+v err=%v", decodedRemy, err)
 	}
 }
+
+func FuzzParseAskQuestion(f *testing.F) {
+	f.Add(askIntro+"\n\n"+askTwo, askIntro, "Clarifying scope")
+	f.Add(askSingle, "", "Choose tool")
+	f.Add("intro\n\n\n1. Q?\n- A\n- B", "intro  \n", "Title")
+	f.Add("가나\n\n1. 선택?\n- 예\n- 아니요", "가낙", "제목")
+	f.Add("", "", "")
+	f.Add("1. Q?\n- only one", "", "Bad")
+	f.Add("Prompt\n1. Opt1\n2. Opt2\n", "", "Single")
+
+	f.Fuzz(func(t *testing.T, answer, before, title string) {
+		call := &RemoteToolActivity{ID: "call_fuzz", Name: "ask_question", ToolName: "ask_question", Explanation: title}
+		got := ParseAskQuestion(call, answer, before)
+		if got == nil {
+			return
+		}
+		if len(got.Questions) == 0 {
+			t.Fatalf("returned prompt with empty questions: %+v", got)
+		}
+		if got.Text == "" {
+			t.Fatalf("returned prompt with empty text: %+v", got)
+		}
+		if got.CallID != call.ID || got.Title != title {
+			t.Fatalf("mismatched metadata: got=%+v", got)
+		}
+		for i, q := range got.Questions {
+			if len(q.Options) < 2 {
+				t.Fatalf("question %d has fewer than 2 options: %+v", i, q)
+			}
+			for j, opt := range q.Options {
+				if opt == "" {
+					t.Fatalf("question %d option %d is empty: %+v", i, j, q)
+				}
+			}
+			if q.Prompt == "" {
+				t.Fatalf("question %d has empty prompt: %+v", i, q)
+			}
+		}
+	})
+}
