@@ -147,6 +147,8 @@ fn group_card_style(bg: Color, border_col: Color) -> container::Style {
     }
 }
 
+pub(crate) const TOP_BAR_HEIGHT: f32 = 2.0;
+
 /// 헤더 바로 아래에 붙는 2px 흐르는 인디터미네이트 진행선.
 pub(crate) fn top_bar(pal: &AppTheme, phase: f32) -> Element<'static, Message> {
     let p = phase.rem_euclid(1.0);
@@ -185,7 +187,7 @@ pub(crate) fn top_bar(pal: &AppTheme, phase: f32) -> Element<'static, Message> {
 
     container(space::horizontal())
         .width(Fill)
-        .height(Length::Fixed(2.0))
+        .height(Length::Fixed(TOP_BAR_HEIGHT))
         .style(move |_| container::Style {
             background: Some(Background::Gradient(Gradient::Linear(grad))),
             ..container::Style::default()
