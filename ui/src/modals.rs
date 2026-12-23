@@ -226,11 +226,14 @@ impl App {
             ))
             .style(move |_, status| AppTheme::subtle_scrollable_style_with_fg(text_primary, status));
 
-        let mut card_col = column![top_bar].spacing(10);
-        if self.search_loading {
-            card_col = card_col.push(crate::loading::top_bar(pal, self.loading_phase));
-        }
-        card_col = card_col.push(scroll);
+        // 진행선은 입력창과 결과 사이 10px 틈의 가운데에 놓는다.
+        let progress_line =
+            crate::loading::top_bar_slot(pal, self.loading_phase, self.search_loading);
+        let card_col = column![
+            top_bar,
+            container(progress_line).center_y(Length::Fixed(10.0)),
+            scroll
+        ];
 
         let card = container(card_col)
             .width(Length::Fixed(560.0))

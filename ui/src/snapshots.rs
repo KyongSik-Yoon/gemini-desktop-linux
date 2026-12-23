@@ -747,6 +747,39 @@ fn 좁은_창에서도_보내기_버튼이_눌리지_않는다() {
     }
 }
 
+/// 대화를 다시 읽는 동안 뜨는 진행선이 본문을 밀지 않는다.
+#[test]
+fn 진행선이_켜지고_꺼져도_본문은_제자리다() {
+    let mut app = sample_app(ThemeMode::Light);
+    app.active_conv_id = Some("c1".into());
+    app.messages.push(ChatMessage::user("질문".into(), Vec::new()));
+    let top = |app: &App| {
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        let mut sim = Simulator::with_size(settings, Size::new(WINDOW.0, WINDOW.1), app.view(window::Id::unique()));
+        sim.find(iced_test::selector::id(crate::CHAT_SCROLL_ID)).expect("본문").bounds().y
+    };
+    let idle = top(&app);
+    app.refreshing_conversation = true;
+    assert!(app.is_main_content_loading());
+    assert_eq!(top(&app), idle);
+}
+
+/// 검색 창에서 다시 찾는 동안에도 결과 목록은 제자리다.
+#[test]
+fn 검색_진행선이_켜지고_꺼져도_결과는_제자리다() {
+    let mut app = sample_app(ThemeMode::Light);
+    app.search_modal_open = true;
+    app.search_hits = de(json!([{"conversation_id": "c1", "title": "자리를 재는 결과", "snippet": "", "request_id": ""}]));
+    let top = |app: &App| {
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        let mut sim = Simulator::with_size(settings, Size::new(WINDOW.0, WINDOW.1), app.view(window::Id::unique()));
+        sim.find("자리를 재는 결과").expect("검색 결과").bounds().y
+    };
+    let idle = top(&app);
+    app.search_loading = true;
+    assert_eq!(top(&app), idle);
+}
+
 /// `ask_question` 으로 물은 대화. `intro` 는 질문 앞에 쓴 글이다.
 fn asked_app(mode: ThemeMode, intro: &str, questions: serde_json::Value) -> App {
     let question = "\n\n(질문)";
