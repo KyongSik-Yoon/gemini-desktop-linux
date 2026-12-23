@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // AskQuestionItem은 Gemini가 고르라고 한 질문 하나다. 도구의 선택지에는 설명 칸이 없어 글 하나가 곧 답이다.
@@ -34,7 +35,7 @@ func FindAskQuestionCall(activities []RemoteToolActivity) *RemoteToolActivity {
 	return nil
 }
 
-// ParseAskQuestion은 도구를 부른 뒤에 붙은 글(answer[from:])의 끝에서 질문을 읽는다.
+// ParseAskQuestion은 answer에서 도구를 부르기 전의 글(before) 뒤에 붙은 부분만 보고, 그 끝에서 질문을 읽는다.
 //
 // 서버는 질문을 데이터로 주지 않고, 도구에 넘긴 값을 정해진 모양의 글로 바꿔 답 끝에 한 번에 붙인다.
 //
@@ -47,13 +48,11 @@ func FindAskQuestionCall(activities []RemoteToolActivity) *RemoteToolActivity {
 //
 // 끝에서부터 이 모양과 똑같을 때만 읽는다. Gemini가 직접 쓴 앞의 글에도 목록이 있을 수 있기 때문이다.
 // 여러 개를 골라도 되는 질문인지는 서버가 알려 주지 않는다.
-func ParseAskQuestion(call *RemoteToolActivity, answer string, from int) *AskQuestionPrompt {
+func ParseAskQuestion(call *RemoteToolActivity, answer, before string) *AskQuestionPrompt {
 	if call == nil {
 		return nil
 	}
-	if from < 0 || from > len(answer) {
-		from = 0
-	}
+	from := endOfText(answer, before)
 	lines := strings.Split(strings.TrimRight(answer[from:], " \n"), "\n")
 	questions, start := parseNumberedQuestions(lines)
 	if len(questions) == 0 {
@@ -69,6 +68,30 @@ func ParseAskQuestion(call *RemoteToolActivity, answer string, from int) *AskQue
 		Text:      answer[len(strings.TrimRight(head, " \n")):],
 		Questions: questions,
 	}
+}
+
+// endOfText는 answer에서 before가 끝나는 자리다. 카드 주소를 지우면서 앞의 글의 빈칸과 빈 줄도 함께 정리되므로,
+// 길이로 재면 질문이 잘린다. 빈칸은 건너뛰고 글자만 맞춰 본다. 어긋나면 거기까지만 앞의 글로 친다.
+func endOfText(answer, before string) int {
+	space := func(b byte) bool { return b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+	end, i := 0, 0
+	for k := range len(before) {
+		if space(before[k]) {
+			continue
+		}
+		for i < len(answer) && space(answer[i]) {
+			i++
+		}
+		if i == len(answer) || answer[i] != before[k] {
+			break
+		}
+		i++
+		end = i
+	}
+	for end > 0 && end < len(answer) && !utf8.RuneStart(answer[end]) {
+		end--
+	}
+	return end
 }
 
 func parseNumberedQuestions(lines []string) (questions []AskQuestionItem, start int) {

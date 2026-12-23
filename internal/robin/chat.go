@@ -567,10 +567,10 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 	var prevText string
 	var thoughts thoughtTimeline
 	var askCall *proto.RemoteToolActivity // ask_question 호출. 질문은 이 뒤에 붙는 글에만 있다
-	var askedFrom int
+	var askedAfter string                 // 부르기 전까지 온 글
 	defer func() {
 		if final.AwaitingInput {
-			final.AskQuestion = proto.ParseAskQuestion(askCall, final.Text, askedFrom)
+			final.AskQuestion = proto.ParseAskQuestion(askCall, final.Text, askedAfter)
 		}
 	}()
 
@@ -679,7 +679,7 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 					final.ToolActivities = mergeToolActivities(final.ToolActivities, ch.ToolActivities)
 					if askCall == nil {
 						if askCall = proto.FindAskQuestionCall(ch.ToolActivities); askCall != nil {
-							askedFrom = len(final.Text)
+							askedAfter = final.Text
 						}
 					}
 				}

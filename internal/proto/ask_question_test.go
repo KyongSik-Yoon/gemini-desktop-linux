@@ -19,25 +19,26 @@ func TestParseAskQuestionReadsServerText(t *testing.T) {
 		{"When do you want to go?", []string{"Spring (March to May)", "Autumn (September to November)", "Temples, shrines, and historic districts"}},
 	}
 	for _, tc := range []struct {
-		name, answer string
-		from         int
-		text         string
-		want         []AskQuestionItem
+		name, answer, before string
+		text                 string
+		want                 []AskQuestionItem
 	}{
-		{"질문 하나", askSingle, 0, askSingle, []AskQuestionItem{{"新しいPCで使いたい開発ツールはどれですか？", []string{"Neovim（軽量・高速なキーボード中心のエディタ）", "Docker（コンテナで開発環境を再現・分離）"}}}},
-		{"질문 둘", askTwo, 0, askTwo, two},
-		{"앞의 글에 있는 목록은 질문이 아니다", askIntro + "\n\n" + askTwo, len(askIntro), "\n\n" + askTwo, two},
-		{"어디부터 질문인지 몰라도 끝에서 읽는다", askIntro + "\n\n" + askTwo, 0, "\n\n" + askTwo, two},
-		{"여러 줄 질문", "골라 주세요.\n기본은 1번입니다.\n1. 예\n2. 아니요\n", 0, "골라 주세요.\n기본은 1번입니다.\n1. 예\n2. 아니요\n", []AskQuestionItem{{"골라 주세요.\n기본은 1번입니다.", []string{"예", "아니요"}}}},
-		{"아직 질문이 안 붙음", askIntro, len(askIntro), "", nil},
-		{"선택지가 하나", "1. 할까요?\n- 예", 0, "", nil},
-		{"번호가 빈다", "골라 주세요\n1. 예\n3. 아니요", 0, "", nil},
-		{"질문 번호가 빈다", "1. 할까요?\n- 예\n- 아니요\n\n3. 언제?\n- 지금\n- 나중", 0, "", nil},
-		{"물음 없는 목록", "1. 예\n2. 아니요", 0, "", nil},
-		{"번호 없는 물음", "골라 주세요\n- 예\n- 아니요", 0, "", nil},
-		{"빈 글", "", 0, "", nil},
+		{"질문 하나", askSingle, "", askSingle, []AskQuestionItem{{"新しいPCで使いたい開発ツールはどれですか？", []string{"Neovim（軽量・高速なキーボード中心のエディタ）", "Docker（コンテナで開発環境を再現・分離）"}}}},
+		{"질문 둘", askTwo, "", askTwo, two},
+		{"앞의 글에 있는 목록은 질문이 아니다", askIntro + "\n\n" + askTwo, askIntro, "\n\n" + askTwo, two},
+		{"앞의 글의 빈 줄이 나중에 정리돼도 질문이 잘리지 않는다", "소개\n\n목록\n\n" + askTwo, " 소개\n\n\n\n\n\n목록 \n", "\n\n" + askTwo, two},
+		{"앞의 글 끝이 달라졌으면 같은 데까지만 뺀다", "가나\n\n" + askTwo, "가낙", "\n\n" + askTwo, two},
+		{"어디부터 질문인지 몰라도 끝에서 읽는다", askIntro + "\n\n" + askTwo, "", "\n\n" + askTwo, two},
+		{"여러 줄 질문", "골라 주세요.\n기본은 1번입니다.\n1. 예\n2. 아니요\n", "", "골라 주세요.\n기본은 1번입니다.\n1. 예\n2. 아니요\n", []AskQuestionItem{{"골라 주세요.\n기본은 1번입니다.", []string{"예", "아니요"}}}},
+		{"아직 질문이 안 붙음", askIntro, askIntro, "", nil},
+		{"선택지가 하나", "1. 할까요?\n- 예", "", "", nil},
+		{"번호가 빈다", "골라 주세요\n1. 예\n3. 아니요", "", "", nil},
+		{"질문 번호가 빈다", "1. 할까요?\n- 예\n- 아니요\n\n3. 언제?\n- 지금\n- 나중", "", "", nil},
+		{"물음 없는 목록", "1. 예\n2. 아니요", "", "", nil},
+		{"번호 없는 물음", "골라 주세요\n- 예\n- 아니요", "", "", nil},
+		{"빈 글", "", "", "", nil},
 	} {
-		got := ParseAskQuestion(call, tc.answer, tc.from)
+		got := ParseAskQuestion(call, tc.answer, tc.before)
 		if tc.want == nil {
 			if got != nil {
 				t.Errorf("%s: 카드가 없어야 함: %+v", tc.name, got)
@@ -49,7 +50,7 @@ func TestParseAskQuestionReadsServerText(t *testing.T) {
 			t.Errorf("%s\n got=%+v\nwant=%+v", tc.name, got, want)
 		}
 	}
-	if got := ParseAskQuestion(FindAskQuestionCall([]RemoteToolActivity{{ID: "c", ToolName: "web_search"}}), askTwo, 0); got != nil {
+	if got := ParseAskQuestion(FindAskQuestionCall([]RemoteToolActivity{{ID: "c", ToolName: "web_search"}}), askTwo, ""); got != nil {
 		t.Errorf("ask_question 을 부르지 않은 답은 카드가 아니다: %+v", got)
 	}
 }

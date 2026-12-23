@@ -45,21 +45,28 @@ func askStatus(waiting bool) []byte {
 	})
 }
 
-func askAnswer(num uint32, text string) []byte {
+func askAnswer(num uint32, text string) []byte { return askAnswerState(num, text, 0) }
+
+func askAnswerState(num uint32, text string, state int32) []byte {
 	return askMessage(func(b *proto.Builder) {
 		b.AppendString(1, "rc_1")
+		b.AppendInt32(19, state)
 		b.AppendMessage(num, askMessage(func(dt *proto.Builder) { dt.AppendString(1, text) }))
 	})
 }
 
 // askServer는 실서버처럼 답한다: 앞의 글 → 도구 호출 → 대기 → 질문이 붙은 글. 저장된 턴에는 앞의 글만 남는다.
 func askServer(t *testing.T, name, question string) *Server {
+	return askServerWith(t, name, askAnswer(2, askIntroText), askAnswer(2, askIntroText+question))
+}
+
+func askServerWith(t *testing.T, name string, before, after []byte) *Server {
 	ids := askMessage(func(b *proto.Builder) { b.AppendString(1, "c_1"); b.AppendString(2, "r_1") })
 	var stream []byte
 	for _, part := range []struct {
 		num  uint32
 		body []byte
-	}{{2, ids}, {1, askAnswer(2, askIntroText)}, {6, askStatus(false)}, {6, askStatus(true)}, {1, askAnswer(2, askIntroText+question)}} {
+	}{{2, ids}, {1, before}, {6, askStatus(false)}, {6, askStatus(true)}, {1, after}} {
 		stream = append(stream, robin.FrameGRPC(askMessage(func(b *proto.Builder) {
 			b.AppendMessage(1003, askMessage(func(s *proto.Builder) {
 				s.AppendMessage(1, askMessage(func(c *proto.Builder) { c.AppendMessage(part.num, part.body) }))
@@ -160,6 +167,29 @@ func TestAskQuestionNeedsTextAfterTheCall(t *testing.T) {
 	}
 }
 
+// 카드 주소를 지우면 앞의 빈 줄도 줄어든다. 도구를 부를 때 주소가 덜 와 있었으면 그 글이 마지막 글보다 길 수 있다.
+func TestAskQuestionAfterARemovedActionCard(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	const url = "http://googleusercontent.com/action_card_content/card"
+	const intro = "교토 소개\n\n\n\n\n\n1. 수도였다\n- 794년부터\n- 1868년까지\n\n"
+	events := askStream(askServerWith(t, "DEV-1",
+		askAnswerState(2, intro+url, proto.CompletenessPartial),
+		askAnswerState(2, intro+url+"_123"+askQuestionText, proto.CompletenessComplete)), `{"text":"물어봐 줘"}`)
+	var done proto.ChatStreamChunk
+	last := events[strings.LastIndex(events, "data: ")+len("data: "):]
+	if err := json.Unmarshal([]byte(last), &done); err != nil {
+		t.Fatal(err)
+	}
+	if done.Text != askIntroText+askQuestionText || len(done.ActionCards) != 1 {
+		t.Fatalf("카드 주소만 빠져야 함: %q %+v", done.Text, done.ActionCards)
+	}
+	q := done.AskQuestion
+	if q == nil || q.Text != askQuestionText || len(q.Questions) != 2 || q.Questions[0].Prompt != "언제 가나요?" {
+		t.Fatalf("질문이 온전해야 함: %+v", q)
+	}
+}
+
 func TestAskQuestionInTemporaryChatNeverTouchesDisk(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -170,6 +200,32 @@ func TestAskQuestionInTemporaryChatNeverTouchesDisk(t *testing.T) {
 	dir, _ := config.ConfigDir()
 	if _, err := os.Stat(filepath.Join(dir, askQuestionsFile)); !os.IsNotExist(err) {
 		t.Fatalf("임시 대화의 질문이 디스크에 남음: %v", err)
+	}
+}
+
+// 질문 파일이 깨져도 데몬은 뜨고, 대화는 열리고, 다음 질문부터 다시 남는다.
+func TestBrokenAskQuestionFileDoesNotBlockChats(t *testing.T) {
+	for _, broken := range []string{"", "\x00\xff", "null", "{}", `"x"`, `[null, 3, {"conversation_id":7}]`,
+		`[{"conversation_id":"c_1","request_id":"r_1","question":"x"}]`,
+		`[{"conversation_id":"c_1","request_id":"r_1","question":null}]`,
+		`[{"conversation_id":"c_1","request_id":"r_1","question":{"questions":3}}`} {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		dir, _ := config.ConfigDir()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, askQuestionsFile), []byte(broken), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv := askServer(t, "DEV-1", askQuestionText)
+		if turn := askReload(t, srv); turn.ModelText != askIntroText {
+			t.Errorf("%q: 대화가 그대로 열려야 함: %+v", broken, turn)
+		}
+		askStream(srv, `{"text":"물어봐 줘"}`)
+		if turn := askReload(t, askServer(t, "DEV-2", askQuestionText)); turn.AskQuestion == nil || len(turn.AskQuestion.Questions) != 2 {
+			t.Errorf("%q: 새 질문은 다시 남아야 함: %+v", broken, turn.AskQuestion)
+		}
 	}
 }
 
