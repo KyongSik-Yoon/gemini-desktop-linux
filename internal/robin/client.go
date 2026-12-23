@@ -1632,12 +1632,12 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			stateMu.Unlock()
 			rolloverTimer.Stop()
 
-			fmt.Printf("[robin] 턴 도구 실행 완료 수신 (conversation_id=%s) -> 스트림 정상 종료 후 갱신\n", ev.ConversationID)
+			sid := ev.ConversationID
+			if sid == "" {
+				sid = sessionRoutingKey
+			}
+			fmt.Printf("[robin] 턴 도구 실행 완료 수신 (conversation_id=%s) -> 스트림 정상 종료 후 갱신\n", sid)
 			if hooks.OnToolEvent != nil {
-				sid := ev.ConversationID
-				if sid == "" {
-					sid = sessionRoutingKey
-				}
 				hooks.OnToolEvent(ToolExecEvent{
 					SessionID:     sid,
 					ToolName:      "remote_session",
