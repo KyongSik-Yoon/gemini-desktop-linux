@@ -11,7 +11,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 ### Fixes & Polish
 
 - **Keep Typing After Closing the @ List**: Pressing Esc to close the list that opens when you type `@` no longer takes the cursor out of the message box.
-- **Guided Learning Stays On**: Guided Learning now stays on for the whole chat instead of turning off after one message. Press the X on its chip to turn it off. It also turns off when you open another chat or switch to a task on your PC.
+- **Guided Learning and Canvas Stay On**: Guided Learning and Canvas now stay on for the whole chat instead of turning off after one message. Press the X on the chip to turn the tool off. It also turns off when you open another chat or switch to a task on your PC.
 
 ## [v0.10.0] - 2026-12-23
 

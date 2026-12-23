@@ -311,7 +311,7 @@ impl App {
             return;
         }
         self.computer_use.attached = true;
-        self.end_guided_learning();
+        self.end_lasting_feature_mode();
         self.composer_mode = ComposerMode::Task;
         if !self.remote_status.device_id.is_empty() {
             self.selected_device_id = Some(self.remote_status.device_id.clone());

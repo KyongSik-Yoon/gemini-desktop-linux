@@ -114,6 +114,11 @@ pub(crate) const THINKING_LOW: i32 = 1;
 pub(crate) const THINKING_HIGH: i32 = 2;
 pub(crate) const THINKING_MEDIUM: i32 = 4;
 
+/// 묻고 고치며 이어 가는 도구라 같은 채팅에서 계속 켜 두는가. 나머지는 한 번 보내면 꺼진다.
+fn feature_mode_stays_on(mode: i32) -> bool {
+    matches!(mode, FEATURE_MODE_GUIDED_LEARNING | FEATURE_MODE_CANVAS)
+}
+
 pub(crate) fn feature_mode_label(mode: i32) -> Option<&'static str> {
     match mode {
         FEATURE_MODE_DEEP_RESEARCH => Some("Deep Research"),
@@ -1426,16 +1431,16 @@ impl App {
         self.composer_mode = ComposerMode::Chat;
     }
 
-    /// 이어지던 가이드 학습을 끝낸다. 다른 채팅이나 PC 작업으로 넘어갈 때 부른다.
-    pub(crate) fn end_guided_learning(&mut self) {
-        if self.selected_feature_mode == FEATURE_MODE_GUIDED_LEARNING {
+    /// 계속 켜 둔 도구를 끈다. 다른 채팅이나 PC 작업으로 넘어갈 때 부른다.
+    pub(crate) fn end_lasting_feature_mode(&mut self) {
+        if feature_mode_stays_on(self.selected_feature_mode) {
             self.selected_feature_mode = 0;
         }
     }
 
     fn reset_chat_state(&mut self, clear_bot: bool) {
         self.cancel_active_stream();
-        self.end_guided_learning();
+        self.end_lasting_feature_mode();
         self.active_section = ActiveSection::Chat;
         if clear_bot {
             self.active_bot_id = None;
@@ -4766,7 +4771,7 @@ impl App {
             Message::SetComposerMode(mode) => {
                 if self.composer_mode != mode {
                     if mode == ComposerMode::Task {
-                        self.end_guided_learning();
+                        self.end_lasting_feature_mode();
                     }
                     self.composer_mode = mode;
                     self.welcome_glow_cache.clear();
@@ -5641,9 +5646,8 @@ impl App {
             None => (0, String::new(), false),
         };
         let feature_mode = self.selected_feature_mode;
-        // 가이드 학습은 묻고 답하며 이어 가는 방식이라 같은 채팅에서 계속 켜 둔다. 나머지 도구는 한 번만 쓴다.
         // PC 작업에서는 이 값이 PC 도구 모드를 대신해 버리므로 남기지 않는다.
-        if feature_mode != FEATURE_MODE_GUIDED_LEARNING || use_remote_device {
+        if !feature_mode_stays_on(feature_mode) || use_remote_device {
             self.selected_feature_mode = 0;
         }
         let thinking_level = if supports_thinking {
@@ -6760,7 +6764,9 @@ fn usage_bucket_sort_key(b: &ipc::UsageBucket) -> i32 {
 #[cfg(test)]
 mod url_safety_tests {
     use super::{
-        App, ChatMessage, ChatStreamChunk, ChatViewport, ComposerMode, FEATURE_MODE_CANVAS, FEATURE_MODE_GUIDED_LEARNING, Locale,
+        App, ChatMessage, ChatStreamChunk, ChatViewport, ComposerMode, FEATURE_MODE_CANVAS, FEATURE_MODE_DEEP_RESEARCH,
+        FEATURE_MODE_FLASHCARDS, FEATURE_MODE_GUIDED_LEARNING, FEATURE_MODE_IMAGE, FEATURE_MODE_MUSIC,
+        FEATURE_MODE_QUIZ, FEATURE_MODE_VIDEO, Locale,
         Message, RemoteEvent, SIDEBAR_DEFAULT_WIDTH,
         SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, StreamEvent, UIPreferences, capture, civil_from_days,
         clamp_sidebar_width, format_turn_timestamp, ipc::ToolExecEvent, is_safe_external_url,
@@ -6895,40 +6901,51 @@ mod url_safety_tests {
     }
 
     #[test]
-    fn 가이드_학습만_같은_채팅에서_계속_켜져_있다() {
-        let guided = || {
-            let (mut app, _) = App::new(true);
-            let _ = app.update(Message::SelectFeatureMode(FEATURE_MODE_GUIDED_LEARNING));
-            let _ = app.dispatch_prompt("첫 질문".into(), Vec::new());
-            app
-        };
-        let mut app = guided();
-        let _ = app.dispatch_prompt("둘째 질문".into(), Vec::new());
-        assert_eq!(app.selected_feature_mode, FEATURE_MODE_GUIDED_LEARNING);
+    fn 가이드_학습과_캔버스만_같은_채팅에서_계속_켜져_있다() {
+        for mode in [FEATURE_MODE_GUIDED_LEARNING, FEATURE_MODE_CANVAS] {
+            let sent = || {
+                let (mut app, _) = App::new(true);
+                let _ = app.update(Message::SelectFeatureMode(mode));
+                let _ = app.dispatch_prompt("첫 질문".into(), Vec::new());
+                app
+            };
+            let mut app = sent();
+            let _ = app.dispatch_prompt("둘째 질문".into(), Vec::new());
+            assert_eq!(app.selected_feature_mode, mode);
 
-        for leave in [
-            Message::ClearFeatureMode,
-            Message::NewChat,
-            Message::SelectConversation("c_2".into(), "다른 대화".into()),
-            Message::SetComposerMode(ComposerMode::Task),
-        ] {
-            let mut app = guided();
-            let name = format!("{leave:?}");
-            let _ = app.update(leave);
-            assert_eq!(app.selected_feature_mode, 0, "{name}");
+            for leave in [
+                Message::ClearFeatureMode,
+                Message::NewChat,
+                Message::SelectConversation("c_2".into(), "다른 대화".into()),
+                Message::SetComposerMode(ComposerMode::Task),
+            ] {
+                let mut app = sent();
+                let name = format!("{mode}: {leave:?}");
+                let _ = app.update(leave);
+                assert_eq!(app.selected_feature_mode, 0, "{name}");
+            }
+
+            // PC 작업에서 고르면 한 번만 쓴다.
+            let (mut app, _) = App::new(true);
+            app.composer_mode = ComposerMode::Task;
+            let _ = app.update(Message::SelectFeatureMode(mode));
+            let _ = app.dispatch_prompt("PC 작업".into(), Vec::new());
+            assert_eq!(app.selected_feature_mode, 0, "{mode}: PC 작업");
         }
 
-        // PC 작업에서 고르면 한 번만 쓴다.
-        let (mut app, _) = App::new(true);
-        app.composer_mode = ComposerMode::Task;
-        let _ = app.update(Message::SelectFeatureMode(FEATURE_MODE_GUIDED_LEARNING));
-        let _ = app.dispatch_prompt("PC 작업".into(), Vec::new());
-        assert_eq!(app.selected_feature_mode, 0, "PC 작업");
-
-        let (mut app, _) = App::new(true);
-        let _ = app.update(Message::SelectFeatureMode(FEATURE_MODE_CANVAS));
-        let _ = app.dispatch_prompt("표 만들기".into(), Vec::new());
-        assert_eq!(app.selected_feature_mode, 0, "다른 도구는 한 번만");
+        for mode in [
+            FEATURE_MODE_DEEP_RESEARCH,
+            FEATURE_MODE_IMAGE,
+            FEATURE_MODE_VIDEO,
+            FEATURE_MODE_MUSIC,
+            FEATURE_MODE_QUIZ,
+            FEATURE_MODE_FLASHCARDS,
+        ] {
+            let (mut app, _) = App::new(true);
+            let _ = app.update(Message::SelectFeatureMode(mode));
+            let _ = app.dispatch_prompt("만들어 줘".into(), Vec::new());
+            assert_eq!(app.selected_feature_mode, 0, "{mode}: 한 번만");
+        }
     }
 
     #[test]
