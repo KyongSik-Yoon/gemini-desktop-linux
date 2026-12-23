@@ -1664,7 +1664,7 @@ impl App {
     }
 
     /// 받고 있는 답에 "N초 동안 작업 중"이 보이는지. 1초에 한 번만 다시 그리면 된다.
-    fn is_work_clock_visible(&self) -> bool {
+    pub(crate) fn is_work_clock_visible(&self) -> bool {
         self.main_window.is_some()
             && matches!(self.active_section, ActiveSection::Chat)
             && self.working_answer().is_some_and(|m| {
@@ -5518,16 +5518,20 @@ impl App {
         }
     }
 
-    /// 다음 메시지를 이어 붙일 대화와 바로 앞 턴의 번호.
+    /// 다음 메시지를 이어 붙일 대화와 바로 앞 턴의 번호. 이어 붙일 대화가 없으면 모두 비운다.
     fn reply_target(&self) -> (String, String, String) {
         let conv_id = if !self.temporary_chat {
             self.active_conv_id.clone().unwrap_or_default()
-        } else if self.messages.last().is_some_and(|m| m.awaiting_input) {
+        } else if self.streaming_temporary && self.messages.last().is_some_and(|m| m.awaiting_input) {
             // 임시 대화는 메시지마다 새로 시작하지만, 물음에 대한 답은 물어본 대화로 가야 뜻이 통한다.
+            // streaming_conv_id는 다음 메시지를 보내거나 중지할 때까지 마지막으로 답한 대화의 번호다.
             self.streaming_conv_id.clone()
         } else {
-            return Default::default();
+            String::new()
         };
+        if conv_id.is_empty() {
+            return Default::default();
+        }
         (conv_id, self.parent_request_id.clone(), self.parent_response_id.clone())
     }
 

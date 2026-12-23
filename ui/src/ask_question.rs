@@ -165,6 +165,9 @@ impl App {
     /// 지금 답할 수 있는 카드. 마지막 답에 붙은 질문만 답할 수 있다.
     fn open_ask_card(&self) -> Option<&AskCard> {
         let last = self.messages.last().filter(|_| !self.is_streaming)?;
+        if self.reply_target().0.is_empty() {
+            return None; // 임시 대화를 껐을 때처럼 물어본 대화로 답할 길이 없다
+        }
         last.ask.as_ref().filter(|card| !card.submitted && !last.aborted)
     }
 
@@ -657,18 +660,88 @@ mod tests {
     }
 
     #[test]
-    fn 임시_대화의_물음에는_물어본_대화로_답한다() {
-        let (mut app, _) = App::new(true);
-        app.temporary_chat = true;
-        let mut finish = |awaiting: bool| {
+    fn 임시_대화의_물음에는_물어본_대화로만_답한다() {
+        fn finish(app: &mut App, conv: &str, ask: Option<&str>) {
             let _ = app.dispatch_prompt("안녕".into(), Vec::new());
-            let done = json!({"conversation_id": "c_t", "request_id": "r_t", "response_id": "rc_t", "text": "네?", "awaiting_input": awaiting});
+            assert_eq!(app.reply_target(), Default::default(), "받는 동안에는 앞 대화의 번호가 남지 않는다");
+            let mut done = json!({"conversation_id": conv, "request_id": format!("r_{conv}"), "response_id": "rc", "text": "네?"});
+            if let Some(call) = ask {
+                done["awaiting_input"] = json!(true);
+                done["ask_question"] = two(call);
+            }
             let done = StreamEvent::Done(Box::new(serde_json::from_value(done).unwrap()));
             let _ = app.update(Message::StreamReceived(app.stream_seq, done));
-            assert!(app.active_conv_id.is_none());
-            app.reply_target()
-        };
-        assert_eq!(finish(true), ("c_t".into(), "r_t".into(), "rc_t".into()));
-        assert_eq!(finish(false), Default::default(), "다른 메시지는 전처럼 새로 시작한다");
+        }
+        let target = |conv: &str| (conv.to_string(), format!("r_{conv}"), "rc".to_string());
+        let (mut app, _) = App::new(true);
+        app.temporary_chat = true;
+        finish(&mut app, "c_a", Some("call_a"));
+        assert!(app.active_conv_id.is_none());
+        assert_eq!(app.reply_target(), target("c_a"));
+
+        // 새로고침 알림은 임시 대화를 다시 읽지 않는다
+        let _ = app.handle_auto_refresh_hint("c_a");
+        let _ = app.handle_auto_refresh_hint("c_other");
+        assert!(app.open_ask_card().is_some());
+        assert_eq!(app.reply_target(), target("c_a"));
+
+        // 임시 대화를 끄면 보통 대화다. 번호 없이 앞 턴의 번호만 보내면 안 되고, 답할 수 없는 카드도 거둔다.
+        let _ = app.update(Message::ToggleTemporary);
+        assert!(app.open_ask_card().is_none());
+        assert_eq!(app.reply_target(), Default::default());
+        let _ = app.update(Message::ToggleTemporary);
+        assert_eq!(app.reply_target(), target("c_a"));
+
+        // 새 임시 대화
+        let _ = app.update(Message::NewChat);
+        app.temporary_chat = true;
+        assert_eq!(app.reply_target(), Default::default());
+        finish(&mut app, "c_b", Some("call_b"));
+        assert_eq!(app.reply_target(), target("c_b"));
+        finish(&mut app, "c_c", None);
+        assert_eq!(app.reply_target(), Default::default(), "물음이 아니면 전처럼 새로 시작한다");
+
+        // 보내지 못했거나 멈춘 뒤
+        for event in [None, Some(StreamEvent::Error("끊김".into()))] {
+            finish(&mut app, "c_d", Some("call_d"));
+            let _ = app.dispatch_prompt("답".into(), Vec::new());
+            let _ = match event {
+                Some(event) => app.update(Message::StreamReceived(app.stream_seq, event)),
+                None => app.update(Message::AbortStream),
+            };
+            assert_eq!(app.reply_target(), Default::default());
+        }
+    }
+
+    #[test]
+    fn 스트림이_끝난_뒤의_다시_읽기에도_카드와_고른_것이_남는다() {
+        let mut app = asked();
+        assert_eq!(app.open_ask_card().unwrap().answers.len(), 2);
+        act(&mut app, Action::Toggle(0, 1));
+        app.refreshing_conversation = false;
+        app.last_conv_refresh_at = None;
+        for (at, option) in [(1, 0), (1, 1)] {
+            // 밀려 있던 새로고침 알림 → 서버에서 다시 읽음
+            let _ = app.handle_auto_refresh_hint("c_1");
+            assert!(app.refreshing_conversation, "실제로 다시 읽어야 이 시험이 뜻이 있다");
+            act(&mut app, Action::Toggle(at, option)); // 읽는 동안 고른 것
+            load(&mut app, json!([asked_turn("call_1")]));
+            app.last_conv_refresh_at = None;
+        }
+        assert_eq!(answers(app.open_ask_card().unwrap()), vec![(vec![1], ""), (vec![0, 1], "")]);
+
+        // 답 없이 끝난 스트림(#30): 다시 읽은 턴에서 질문이 온다
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_1".into());
+        let _ = app.dispatch_prompt("물어봐 줘".into(), Vec::new());
+        let seq = app.conv_load_seq;
+        let done: crate::ipc::ChatStreamChunk = serde_json::from_value(json!({"conversation_id": "c_1", "request_id": "r_1", "awaiting_input": true})).unwrap();
+        let _ = app.update(Message::StreamReceived(app.stream_seq, StreamEvent::Done(Box::new(done))));
+        assert_ne!(app.conv_load_seq, seq, "빈 답은 다시 읽는다");
+        assert!(app.open_ask_card().is_none());
+        load(&mut app, json!([asked_turn("call_1")]));
+        act(&mut app, Action::Toggle(0, 0));
+        load(&mut app, json!([asked_turn("call_1")]));
+        assert_eq!(answers(app.open_ask_card().unwrap())[0], (vec![0], ""));
     }
 }
