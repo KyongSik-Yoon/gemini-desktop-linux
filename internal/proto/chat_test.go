@@ -457,7 +457,7 @@ func TestDecodeRemyToolCallF8NamespaceAndToolName(t *testing.T) {
 	status := NewBuilder()
 	status.AppendMessage(13, remy.Bytes())
 
-	_, _, acts, _ := decodeStatusUpdateResponseDetail(status.Bytes())
+	acts := decodeStatusUpdateResponseDetail(status.Bytes()).Activities
 	if len(acts) != 2 {
 		t.Fatalf("도구 활동 2건 기대, got=%d (%+v)", len(acts), acts)
 	}
@@ -782,7 +782,7 @@ func TestDecodeRemyToolCallWrappedIdentity(t *testing.T) {
 	status := NewBuilder()
 	status.AppendMessage(13, remy.Bytes())
 
-	_, _, acts, _ := decodeStatusUpdateResponseDetail(status.Bytes())
+	acts := decodeStatusUpdateResponseDetail(status.Bytes()).Activities
 	if len(acts) != 2 {
 		t.Fatalf("도구 활동 2건 기대: %+v", acts)
 	}
@@ -808,6 +808,381 @@ func TestCanCheckArrivalNeedsCallIDThatReachesPC(t *testing.T) {
 	} {
 		if got := tc.act.CanCheckArrival(); got != tc.want {
 			t.Errorf("CanCheckArrival(%+v) = %v, want %v", tc.act, got, tc.want)
+		}
+	}
+}
+
+func TestDecodeActionCardAndAwaitingInputAndNestedRemyToolIdentity(t *testing.T) {
+	dt := NewBuilder()
+	dt.AppendString(1, "\nF\n\nhttp://googleusercontent.com/action_card_content/1699684628081590327")
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_d097a7f5b525d282")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendString(4, "")
+	mr.AppendInt32(19, CompletenessComplete)
+
+	nestedIdentInner := NewBuilder()
+	nestedIdentInner.AppendString(1, "client")
+	nestedIdentInner.AppendString(2, "execute_mcp")
+	nestedIdent := NewBuilder()
+	nestedIdent.AppendMessage(1, nestedIdentInner.Bytes())
+
+	nestedCall := NewBuilder()
+	nestedCall.AppendString(5, "Running MCP tool")
+	nestedCall.AppendMessage(8, nestedIdent.Bytes())
+	nestedCall.AppendString(10, "call_nested_1")
+
+	flatIdent := NewBuilder()
+	flatIdent.AppendString(1, "client")
+	flatIdent.AppendString(2, "read_file")
+
+	flatCall := NewBuilder()
+	flatCall.AppendString(5, "Reading file")
+	flatCall.AppendMessage(8, flatIdent.Bytes())
+	flatCall.AppendString(10, "call_flat_1")
+
+	pauseState := NewBuilder()
+	pauseState.AppendInt32(1, 2)
+	pauseState.AppendString(2, "c_a5b8f0331b738949")
+
+	remy := NewBuilder()
+	remy.AppendMessage(1, nestedCall.Bytes())
+	remy.AppendMessage(1, flatCall.Bytes())
+	remy.AppendMessage(5, pauseState.Bytes())
+
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendString(4, "rc_d097a7f5b525d282")
+	savedResp.AppendMessage(5, status.Bytes())
+	savedResp.AppendInt32(10, 1)
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_a5b8f0331b738949")
+	ids.AppendString(2, "r_134015137c0da2c9")
+
+	turn := NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("decode turns failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	got := decoded.Turns[0]
+	if !got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=true")
+	}
+	if strings.Contains(got.ModelText, "action_card_content") {
+		t.Fatalf("raw action_card_content URL leaked into ModelText: %q", got.ModelText)
+	}
+	if got.ModelText != "F" {
+		t.Fatalf("unexpected ModelText: got=%q want=%q", got.ModelText, "F")
+	}
+	if len(got.ActionCards) != 1 || got.ActionCards[0].ID != "1699684628081590327" ||
+		got.ActionCards[0].URL != "http://googleusercontent.com/action_card_content/1699684628081590327" {
+		t.Fatalf("unexpected ActionCards: %+v", got.ActionCards)
+	}
+	if len(got.ToolActivities) != 2 {
+		t.Fatalf("expected 2 tool activities, got %d: %+v", len(got.ToolActivities), got.ToolActivities)
+	}
+	if got.ToolActivities[0].Namespace != "client" || got.ToolActivities[0].ToolName != "execute_mcp" || !got.ToolActivities[0].IsClientTool() {
+		t.Fatalf("nested #8.#1 decode mismatch: %+v", got.ToolActivities[0])
+	}
+	if got.ToolActivities[1].Namespace != "client" || got.ToolActivities[1].ToolName != "read_file" || !got.ToolActivities[1].IsClientTool() {
+		t.Fatalf("flat #8 decode mismatch: %+v", got.ToolActivities[1])
+	}
+
+	cgr := NewBuilder()
+	cgr.AppendMessage(1, mr.Bytes())
+	cgr.AppendMessage(2, ids.Bytes())
+	cgr.AppendMessage(6, status.Bytes())
+	stream := NewBuilder()
+	stream.AppendMessage(1, cgr.Bytes())
+	frame := NewBuilder()
+	frame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+
+	chunks, err := DecodeProcessQueryResponseFrame(frame.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("decode stream frame failed: chunks=%d err=%v", len(chunks), err)
+	}
+	ch := chunks[0]
+	if !ch.AwaitingInput {
+		t.Fatalf("expected chunk AwaitingInput=true")
+	}
+	if strings.Contains(ch.Text, "action_card_content") {
+		t.Fatalf("raw action_card_content URL leaked into chunk.Text: %q", ch.Text)
+	}
+	if len(ch.ActionCards) != 1 || ch.ActionCards[0].ID != "1699684628081590327" {
+		t.Fatalf("unexpected chunk ActionCards: %+v", ch.ActionCards)
+	}
+}
+
+func TestExtractActionCardsPreservesCodeBlocks(t *testing.T) {
+	raw := "예시:\n```\nhttp://googleusercontent.com/action_card_content/999\n```\n"
+	cleaned, cards := extractActionCards(raw)
+	if len(cards) != 0 {
+		t.Fatalf("expected code-fenced action card URL to be ignored, got %+v", cards)
+	}
+	if cleaned != raw {
+		t.Fatalf("expected code-fenced text unchanged: got=%q want=%q", cleaned, raw)
+	}
+}
+
+func decodeTestTurn(t *testing.T, savedResp []byte) ConversationTurn {
+	t.Helper()
+	turn := NewBuilder()
+	turn.AppendMessage(4, savedResp)
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("decode turns failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	return decoded.Turns[0]
+}
+
+func buildRemyStatus(thinking string, state int32, summary string) []byte {
+	remy := NewBuilder()
+	if thinking != "" {
+		remy.AppendString(4, thinking)
+	}
+	if state != 0 {
+		ps := NewBuilder()
+		ps.AppendInt32(1, state)
+		remy.AppendMessage(5, ps.Bytes())
+	}
+	if summary != "" {
+		remy.AppendString(10, summary)
+	}
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+	return status.Bytes()
+}
+
+func TestDecodeCompletedTurnIgnoresSavedResponseField10ForAwaitingInput(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_done")
+	dt := NewBuilder()
+	dt.AppendString(1, "완료된 답변")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, CompletenessComplete)
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendInt32(10, 1)
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	if got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=false for completed turn")
+	}
+	if got.ModelText != "완료된 답변" {
+		t.Fatalf("unexpected ModelText: %q", got.ModelText)
+	}
+}
+
+func TestDecodeTurnRemyStateLaterCompletionClearsAwaitingInput(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_resume")
+	dt := NewBuilder()
+	dt.AppendString(1, "이어서 완료")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, CompletenessComplete)
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("", 2, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("", 1, "완료"))
+	savedResp.AppendInt32(10, 1)
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	if got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=false after remy state completed")
+	}
+}
+
+func TestDecodeTurnRemyPauseStateOverridesSavedResponseField10(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_pause")
+	dt := NewBuilder()
+	dt.AppendString(1, "질문")
+	mr.AppendMessage(2, dt.Bytes())
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("", 2, ""))
+	savedResp.AppendInt32(10, 1)
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	if !got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=true when remy state is awaiting input")
+	}
+}
+
+func TestDecodeTurnCollectsRemyThinkingAndUsesSummaryStatus(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_task")
+	dt := NewBuilder()
+	dt.AppendString(1, "최종 본문")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendInt32(19, CompletenessComplete)
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("Mapping out your research steps\n\n", 4, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("Browsing Gemini documentation online...\n\n", 4, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("Mapping out your research steps\n\n", 4, ""))
+	savedResp.AppendMessage(5, buildRemyStatus("Reading the documentation\n\n", 1, "작업을 마쳤습니다."))
+
+	got := decodeTestTurn(t, savedResp.Bytes())
+	wantThoughts := "Mapping out your research steps\n\nBrowsing Gemini documentation online...\n\nReading the documentation"
+	if got.Thoughts != wantThoughts {
+		t.Fatalf("Thoughts mismatch:\ngot  =%q\nwant =%q", got.Thoughts, wantThoughts)
+	}
+	if got.StatusText != "작업을 마쳤습니다." {
+		t.Fatalf("StatusText mismatch: got=%q want=%q", got.StatusText, "작업을 마쳤습니다.")
+	}
+}
+
+func TestDecodeClientGenerateResponseRemyStateAndThinking(t *testing.T) {
+	ids := NewBuilder()
+	ids.AppendString(1, "c_task")
+	ids.AppendString(2, "r_task")
+	cgr := NewBuilder()
+	cgr.AppendMessage(2, ids.Bytes())
+	cgr.AppendMessage(6, buildRemyStatus("Browsing docs\n\n", 4, "요약"))
+	stream := NewBuilder()
+	stream.AppendMessage(1, cgr.Bytes())
+	frame := NewBuilder()
+	frame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+
+	chunks, err := DecodeProcessQueryResponseFrame(frame.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("decode stream frame failed: chunks=%d err=%v", len(chunks), err)
+	}
+	ch := chunks[0]
+	if !ch.HasRemyState || ch.AwaitingInput {
+		t.Fatalf("unexpected remy state flags: has=%v awaiting=%v", ch.HasRemyState, ch.AwaitingInput)
+	}
+	if ch.Thoughts != "Browsing docs" {
+		t.Fatalf("unexpected remy chunk Thoughts: %q", ch.Thoughts)
+	}
+	if ch.StatusText != "요약" {
+		t.Fatalf("unexpected remy chunk StatusText: %q", ch.StatusText)
+	}
+
+	cgrPaused := NewBuilder()
+	cgrPaused.AppendMessage(6, buildRemyStatus("", 2, ""))
+	streamPaused := NewBuilder()
+	streamPaused.AppendMessage(1, cgrPaused.Bytes())
+	framePaused := NewBuilder()
+	framePaused.AppendMessage(extClientGenerateRespStream, streamPaused.Bytes())
+	chunks, err = DecodeProcessQueryResponseFrame(framePaused.Bytes())
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("decode paused frame failed: chunks=%d err=%v", len(chunks), err)
+	}
+	if !chunks[0].HasRemyState || !chunks[0].AwaitingInput {
+		t.Fatalf("unexpected paused remy flags: has=%v awaiting=%v", chunks[0].HasRemyState, chunks[0].AwaitingInput)
+	}
+}
+
+func TestExtractActionCardsHandlesPunctuationAndParentheses(t *testing.T) {
+	httpPrefix := "http://" + "googleusercontent.com/action_card_content/"
+	httpsPrefix := "https://" + "googleusercontent.com/action_card_content/"
+
+	cleaned, cards := extractActionCards("See " + httpPrefix + "12345.")
+	if cleaned != "See ." {
+		t.Fatalf("expected trailing period preserved, got %q", cleaned)
+	}
+	if len(cards) != 1 || cards[0].ID != "12345" || cards[0].URL != httpPrefix+"12345" {
+		t.Fatalf("unexpected cards for trailing period: %+v", cards)
+	}
+
+	cleanedParen, cardsParen := extractActionCards("Check (" + httpsPrefix + "card.v1)")
+	if cleanedParen != "Check ()" {
+		t.Fatalf("expected balanced parentheses preserved, got %q", cleanedParen)
+	}
+	if len(cardsParen) != 1 || cardsParen[0].ID != "card.v1" {
+		t.Fatalf("unexpected cards for parenthesized url: %+v", cardsParen)
+	}
+
+	cleanedLink, cardsLink := extractActionCards("Run [Approval](" + httpsPrefix + "card_2) now")
+	if cleanedLink != "Run  now" {
+		t.Fatalf("expected markdown link removed cleanly, got %q", cleanedLink)
+	}
+	if len(cardsLink) != 1 || cardsLink[0].ID != "card_2" {
+		t.Fatalf("unexpected cards for markdown link: %+v", cardsLink)
+	}
+}
+
+func TestExtractActionCardsPreservesBlankLinesInsideCodeBlocks(t *testing.T) {
+	raw := "Intro\n\n\n\n```python\na = 1\n\n\n\nb = 2\n```\n\n\n\nhttp://googleusercontent.com/action_card_content/42\n"
+	cleaned, cards := extractActionCards(raw)
+	if len(cards) != 1 || cards[0].ID != "42" {
+		t.Fatalf("unexpected cards: %+v", cards)
+	}
+	want := "Intro\n\n```python\na = 1\n\n\n\nb = 2\n```"
+	if cleaned != want {
+		t.Fatalf("code block blank lines altered:\ngot:  %q\nwant: %q", cleaned, want)
+	}
+}
+
+func TestDecodeStoppedTurnIsNotAwaitingInput(t *testing.T) {
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_stopped")
+	mr.AppendInt32(19, CompletenessComplete)
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, buildRemyStatus("Asking", 2, ""))
+	if !decodeTestTurn(t, savedResp.Bytes()).AwaitingInput {
+		t.Fatal("a paused turn must wait for the user")
+	}
+	savedResp.AppendInt32(11, 1)
+	if got := decodeTestTurn(t, savedResp.Bytes()); !got.Aborted || got.AwaitingInput {
+		t.Fatalf("a stopped turn must not wait for the user: aborted=%v awaiting=%v", got.Aborted, got.AwaitingInput)
+	}
+}
+
+func TestHalfStreamedActionCardURLIsNeverShown(t *testing.T) {
+	decode := func(text string, state int32) decodedModelResponse {
+		dt := NewBuilder()
+		dt.AppendString(1, text)
+		mr := NewBuilder()
+		mr.AppendMessage(2, dt.Bytes())
+		mr.AppendInt32(19, state)
+		return decodeModelResponse(mr.Bytes())
+	}
+	for _, card := range []string{actionCardURLPath + "1699684628081590327", "[Approve](http://" + actionCardURLPath + "17)"} {
+		if !strings.HasPrefix(card, "[") {
+			card = "https://" + card
+		}
+		full := "Intro\n\n" + card
+		for n := strings.Index(full, "://") + 3; n <= len(full); n++ {
+			got := decode(full[:n], CompletenessPartial)
+			if n < len(full) && len(got.ActionCards) != 0 {
+				t.Fatalf("a card was made from a cut URL %q: %+v", full[:n], got.ActionCards)
+			}
+			if got.Text != "Intro" {
+				t.Fatalf("URL piece shown while streaming %q: %q", full[:n], got.Text)
+			}
+		}
+		if got := decode(full, CompletenessComplete); got.Text != "Intro" || len(got.ActionCards) != 1 {
+			t.Fatalf("finished text: %q %+v", got.Text, got.ActionCards)
+		}
+	}
+	for _, text := range []string{
+		"See https://example.com/a",
+		"See https://googleusercontent.com/other/1",
+		"```\nhttp://" + actionCardURLPath + "1",
+		"Use `http://" + actionCardURLPath + "1`",
+	} {
+		if got := decode(text, CompletenessPartial); got.Text != text || len(got.ActionCards) != 0 {
+			t.Fatalf("%q was changed to %q %+v", text, got.Text, got.ActionCards)
 		}
 	}
 }

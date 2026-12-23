@@ -564,7 +564,8 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 		Type:           "done",
 		ConversationID: params.ConversationID,
 	}
-	var prevText, prevThoughts string
+	var prevText string
+	var thoughts thoughtTimeline
 
 	runOnce := func() (receivedAny bool, runErr error) {
 		resp, err := doStream(token)
@@ -676,6 +677,13 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				if len(ch.Artifacts) > 0 {
 					final.Artifacts = mergeTurnArtifacts(final.Artifacts, ch.Artifacts)
 				}
+				if ch.Text != "" || len(ch.ActionCards) > 0 {
+					// 글은 늘 처음부터 다시 오므로 거기서 찾은 카드도 전부다. 덜 온 글에서 잘못 찾은 카드를 남기지 않는다.
+					final.ActionCards = ch.ActionCards
+				}
+				if ch.HasRemyState {
+					final.AwaitingInput = ch.AwaitingInput
+				}
 				if ch.FollowUp != nil {
 					final.FollowUp = ch.FollowUp
 				}
@@ -694,12 +702,7 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 						final.Text = ch.Text
 					}
 					if ch.Thoughts != "" {
-						if strings.HasPrefix(ch.Thoughts, prevThoughts) {
-							ch.ThoughtsDelta = ch.Thoughts[len(prevThoughts):]
-						} else if ch.Thoughts != prevThoughts {
-							ch.ThoughtsDelta = ch.Thoughts
-						}
-						prevThoughts = ch.Thoughts
+						ch.Thoughts, ch.ThoughtsDelta = thoughts.add(ch)
 						final.Thoughts = ch.Thoughts
 					}
 					if ch.TreeCompleted {
@@ -761,6 +764,34 @@ func mergeToolActivities(dst, incoming []proto.RemoteToolActivity) []proto.Remot
 		}
 	}
 	return dst
+}
+
+// thoughtTimeline은 스트림에서 두 갈래로 오는 생각을 한 글로 모은다. 모델의 생각은 매번 처음부터 다시 오므로
+// 바꿔 끼우고, 태스크의 생각은 한 단계씩 오므로 뒤에 붙인다. 내용으로 어느 쪽인지 짐작하지 않는다.
+type thoughtTimeline struct {
+	model string
+	steps []string
+	all   string
+}
+
+// add는 이벤트의 생각을 더하고 전체 글과 늘어난 부분을 돌려준다. 앞부분이 바뀌었으면 늘어난 부분은 비어 있다.
+func (t *thoughtTimeline) add(ch proto.ChatStreamChunk) (all, delta string) {
+	if len(ch.ThoughtSteps) > 0 {
+		t.steps = proto.AppendNewSteps(t.steps, ch.ThoughtSteps)
+	} else {
+		t.model = ch.Thoughts
+	}
+	all = strings.Join(t.steps, "\n\n")
+	if t.model != "" && all != "" {
+		all = t.model + "\n\n" + all
+	} else if t.model != "" {
+		all = t.model
+	}
+	if strings.HasPrefix(all, t.all) {
+		delta = all[len(t.all):]
+	}
+	t.all = all
+	return all, delta
 }
 
 func mergeTurnArtifacts(dst, incoming []proto.TurnArtifact) []proto.TurnArtifact {

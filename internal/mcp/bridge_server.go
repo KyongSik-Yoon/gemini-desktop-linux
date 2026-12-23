@@ -1828,6 +1828,12 @@ func (s *BridgeServer) startJob(queryParams proto.ChatQueryParams, agentTask boo
 		if body == "" {
 			body = job.streamedText.String()
 		}
+		if final != nil && strings.TrimSpace(body) == "" {
+			// 카드만 온 답이다. 카드 주소는 글에서 빠졌으므로 여기서 돌려준다. 비워 두면 글이 올 때까지 헛되이 기다린다.
+			for _, card := range final.ActionCards {
+				body = strings.TrimSpace(body + "\n" + card.URL)
+			}
+		}
 		convID := job.conversationID
 		isCancelled := job.status == bridgeJobCancelled
 		postSnap, postForce, hasPostSnap := job.takePendingLiveSnapshotLocked(time.Now())

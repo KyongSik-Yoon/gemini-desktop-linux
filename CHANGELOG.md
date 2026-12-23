@@ -15,6 +15,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ### Fixes & Polish
 
+- **See What Gemini Is Doing, Step by Step**: While Gemini works, one line shows how long it has been working and what it is doing now. Click it to see every step; the steps stay with the answer afterwards. When Gemini has asked you something and is waiting, the chat now says "Waiting for your reply". Links such as `googleusercontent.com/action_card_content/...`, which stood for a card this app cannot show, are replaced by a short note.
 - **Windows Stay Open When You Click Inside Them**: Clicking an empty spot inside the canvas preview, search, settings, or debug information window no longer closes it, and you can start a drag from an empty spot in the canvas to select text. Click outside the window or use its close button to close it.
 - **Follow-Up Questions No Longer Get an Empty Answer**: When you asked a follow-up question in an agent task, Gemini sometimes thought for about 30 seconds and then answered nothing, and the work on your PC never started. A request that reaches your PC while the app is renewing its connection is now carried out on the new connection instead of being lost.
 - **Stop Really Stops the Work on Your PC**: Pressing Stop now also ends the command Gemini is running on this PC. Before, that command kept running until it finished, and in a temporary chat Gemini even went on with the rest of the task.

@@ -3175,4 +3175,15 @@ mod tests {
         };
         assert!(tbl_wide.needs_hscroll);
     }
+
+    #[test]
+    fn quoted_action_card_url_stays_in_the_sentence() {
+        // 진짜 카드 주소는 데몬이 떼어 낸다. 여기까지 온 주소는 글쓴이가 인용한 것이다.
+        let url = "http://googleusercontent.com/action_card_content/1";
+        for src in [format!("Use `{url}` as is."), format!("```\n{url}\n```")] {
+            let parsed = ParsedMarkdown::parse(&src);
+            assert_eq!(parsed.blocks.len(), 1, "{src}");
+            assert!(matches!(parsed.blocks[0], MarkdownBlock::Rich { .. }), "{src}");
+        }
+    }
 }

@@ -1580,3 +1580,35 @@ func TestSubagentsPersistenceAndFiltering(t *testing.T) {
 		t.Fatalf("expected 2 conversations with include_subagents=1, got=%+v", all.Conversations)
 	}
 }
+
+func TestMergeRecoveredTurnAuthoritativelyUpdatesAwaitingInput(t *testing.T) {
+	base := &proto.ChatStreamChunk{
+		Type:          "data",
+		AwaitingInput: true,
+		Text:          "partial",
+	}
+	completed := proto.ConversationTurn{
+		ConversationID:    "c_1",
+		RequestID:         "r_1",
+		ResponseID:        "rc_1",
+		ModelText:         "done",
+		AwaitingInput:     false,
+		CompletenessState: proto.CompletenessComplete,
+	}
+	got := mergeRecoveredTurn(base, "c_1", completed)
+	if got.AwaitingInput {
+		t.Fatalf("expected AwaitingInput=false after recovering completed turn")
+	}
+
+	paused := proto.ConversationTurn{
+		ConversationID: "c_1",
+		RequestID:      "r_2",
+		ResponseID:     "rc_2",
+		AwaitingInput:  true,
+		ActionCards:    []proto.ActionCard{{ID: "card_1"}},
+	}
+	gotPaused := mergeRecoveredTurn(&proto.ChatStreamChunk{Type: "data"}, "c_1", paused)
+	if !gotPaused.AwaitingInput || len(gotPaused.ActionCards) != 1 {
+		t.Fatalf("expected AwaitingInput=true and 1 action card, got awaiting=%v cards=%d", gotPaused.AwaitingInput, len(gotPaused.ActionCards))
+	}
+}

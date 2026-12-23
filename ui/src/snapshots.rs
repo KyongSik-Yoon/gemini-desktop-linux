@@ -144,12 +144,17 @@ fn sample_chat(app: &mut App) {
         "요청을 나눠 봅니다. 먼저 반복 구현을 쓰고, 넘침은 checked_add 로 처리합니다.".into(),
         "Gemini 3 Pro".into(),
     );
-    answer.thoughts_expanded = true;
+    answer.thoughts_expanded = Some(true);
+    answer.worked_secs = Some(5);
     answer.tool_activities = de(json!([
         {"id": "t1", "name": "run_command", "action": "실행", "summary": "cargo test --quiet",
          "tool_name": "run_command"},
         {"id": "t2", "name": "read_file", "action": "읽기", "summary": "ui/src/main.rs", "tool_name": "read_file"}
     ]));
+    answer.action_cards = de(json!([
+        {"id": "action_1"}
+    ]));
+    answer.awaiting_input = true;
     answer.follow_up = Some(de(json!({"label": "u128 버전도 보기", "query": "u128 버전도 보여줘"})));
     app.messages.push(answer);
 }
@@ -208,6 +213,18 @@ fn 채팅_화면_스냅샷() {
         sample_chat(&mut app);
         shoot(&app, &format!("chat-{tag}"));
 
+        let mut ac_app = sample_app(mode);
+        sample_action_card_chat(&mut ac_app, true);
+        shoot(&ac_app, &format!("chat-action-card-{tag}"));
+
+        for (name, expanded) in [("folded", false), ("open", true)] {
+            let mut app = sample_app(mode);
+            sample_working_chat(&mut app, expanded);
+            shoot(&app, &format!("chat-working-{name}-{tag}"));
+            app.messages[1].raw_text = "I will run the listing first.".into();
+            app.messages[1].markdown = crate::markdown_view::ParsedMarkdown::parse(&app.messages[1].raw_text);
+            shoot(&app, &format!("chat-working-text-{name}-{tag}"));
+        }
         app.error_banner = Some("스트리밍 오류: 연결이 끊어졌습니다".into());
         app.toast = Some(("클립보드에 복사했습니다".into(), 3));
         shoot(&app, &format!("chat-banner-toast-{tag}"));
@@ -713,4 +730,174 @@ fn 좁은_창에서도_보내기_버튼이_눌리지_않는다() {
         assert_eq!((send.width, send.height), (34.0, 34.0), "창 폭 {width}");
         assert!(send.x + send.width <= width, "창 폭 {width}: 화면 밖으로 나감");
     }
+}
+
+fn sample_action_card_chat(app: &mut App, awaiting: bool) {
+    app.locale = Locale::En;
+    app.active_conv_id = Some("c_action_card".into());
+    app.active_title = "Action Card Check".into();
+    app.messages.push(ChatMessage::user(
+        "Run the cleanup script".into(),
+        Vec::new(),
+    ));
+    let mut answer = ChatMessage::model(
+        "I prepared the requested local actions.".into(),
+        "Inspecting workspace files\n\nPreparing tool call for approval".into(),
+        "Gemini 3 Pro".into(),
+    );
+    answer.thoughts_expanded = Some(true);
+    answer.worked_secs = Some(5);
+    answer.tool_activities = de(json!([
+        {"id": "t1", "name": "run_command", "action": "Run", "summary": "cargo test --quiet", "tool_name": "run_command"},
+        {"id": "t2", "name": "write_to_file", "action": "Write", "summary": "README.md", "tool_name": "write_to_file"}
+    ]));
+    answer.action_cards = de(json!([{"id": "card_123"}]));
+    answer.awaiting_input = awaiting;
+    app.messages.push(answer);
+}
+
+#[test]
+fn action_card_click_and_state_guards() {
+    let settings = || iced_test::core::Settings {
+        default_font: font_regular(),
+        ..Default::default()
+    };
+
+    let mut app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut app, true);
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        sim.click("Worked for 5s").expect("click Worked for 5s");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::ToggleMessageThoughts(1))));
+        for m in msgs {
+            let _ = app.update(m);
+        }
+        assert_eq!(app.messages[1].thoughts_expanded, Some(false));
+    }
+
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            app.view(window::Id::unique()),
+        );
+        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("Approval required").is_err());
+        assert!(sim.find("Approve & continue").is_err());
+        assert!(sim.find("Cancel").is_err());
+        assert!(sim.find("2 pending tool calls").is_err());
+    }
+
+    let mut question_only = sample_app(ThemeMode::Dark);
+    question_only.locale = Locale::En;
+    question_only.active_conv_id = Some("c_question".into());
+    question_only
+        .messages
+        .push(ChatMessage::user("Write a poem".into(), Vec::new()));
+    let mut question_answer = ChatMessage::model(
+        "Which color would you like, red or blue?".into(),
+        String::new(),
+        "Gemini 3 Pro".into(),
+    );
+    question_answer.awaiting_input = true;
+    question_only.messages.push(question_answer);
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            question_only.view(window::Id::unique()),
+        );
+        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("Approval required").is_err());
+        assert!(sim.find("Approve & continue").is_err());
+        assert!(sim.find("Cancel").is_err());
+    }
+
+    let mut resolved = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut resolved, false);
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            resolved.view(window::Id::unique()),
+        );
+        assert!(sim.find("Action card").is_ok());
+        assert!(sim.find("Action approval").is_err());
+        assert!(sim.find("Approve & continue").is_err());
+        assert!(sim.find("Cancel").is_err());
+    }
+
+    let mut err_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut err_app, true);
+    err_app.is_streaming = true;
+    err_app.stream_seq = 9;
+    let _ = err_app.update(crate::Message::StreamReceived(
+        9,
+        crate::ipc::StreamEvent::Error("network reset".into()),
+    ));
+    assert!(!err_app.is_streaming);
+    assert!(!err_app.messages[1].awaiting_input);
+
+    let mut abort_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut abort_app, true);
+    abort_app.is_streaming = true;
+    let _ = abort_app.update(crate::Message::AbortStream);
+    assert!(!abort_app.is_streaming);
+    assert!(abort_app.messages[1].aborted);
+    assert!(!abort_app.messages[1].awaiting_input);
+}
+
+/// 도구를 돌리며 일하는 중인 답. 도우미 카드도 함께 있다.
+fn sample_working_chat(app: &mut App, expanded: bool) {
+    app.locale = Locale::En;
+    app.active_conv_id = Some("c_working".into());
+    app.messages.push(ChatMessage::user("Read the two files and add them up".into(), Vec::new()));
+    let mut answer = ChatMessage::model(
+        String::new(),
+        "Preparing your computer for terminal commands\n\nReading your scratchpad file".into(),
+        "Gemini 3 Pro".into(),
+    );
+    answer.thoughts_expanded = expanded.then_some(true);
+    answer.status_text = "Reading your scratchpad file".into();
+    answer.tool_activities = de(json!([
+        {"id": "t1", "name": "Running command", "summary": "Listing the folder", "tool_name": "run_command"}
+    ]));
+    answer.subagents = de(json!([
+        {"conversation_id": "s1", "title": "Read r.txt", "state": 1, "local": true, "status_text": "Reading requested file contents"}
+    ]));
+    app.messages.push(answer);
+    app.is_streaming = true;
+    app.stream_started_at = Some(std::time::Instant::now());
+}
+
+#[test]
+fn folded_timeline_still_says_what_gemini_is_doing() {
+    let finds = |app: &App, label: &str| {
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        Simulator::with_size(settings, Size::new(WINDOW.0, WINDOW.1), app.view(window::Id::unique()))
+            .find(label)
+            .is_ok()
+    };
+    let mut app = sample_app(ThemeMode::Dark);
+    sample_working_chat(&mut app, false);
+    assert!(finds(&app, "Working for 0s") && finds(&app, "· Reading your scratchpad file"));
+    assert!(finds(&app, "Read r.txt"), "the worker card stays next to the timeline");
+
+    app.remote_status.current_tool = "run_command".into();
+    assert!(finds(&app, "· Running run_command"));
+
+    app.remote_status.current_tool.clear();
+    app.messages[1].thoughts.clear();
+    app.messages[1].status_text.clear();
+    assert!(finds(&app, "· Thinking"));
+
+    app.is_streaming = false;
+    assert!(!finds(&app, "· Thinking"));
 }

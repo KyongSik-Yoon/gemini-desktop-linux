@@ -16,6 +16,9 @@ var (
 	elicitationItemRe       = regexp.MustCompile(`(?s)<Elicitation\b([^>]*?)/>`)
 	xmlAttrRe               = regexp.MustCompile(`([A-Za-z0-9_:-]+)\s*=\s*"([^"]*)"`)
 	incompleteInteractiveRe = regexp.MustCompile(`(?m)(?:^|\n)[ \t]*<ElicitationsGroup(?:\s+[^>]*)?>\s*(?:<[\s\S]*)?$|(?s)<(?:FollowUp|ElicitationsGroup|Elicitation)\b[^<>]*$`)
+	actionCardPlaceholderRe = regexp.MustCompile(`(?:\!?\[[^\]]*\]\((https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*))\)|(https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)))`)
+	excessiveNewlinesRe     = regexp.MustCompile(`\n{3,}`)
+	trailingURLRe           = regexp.MustCompile(`(?:!?\[[^\]\n]*\]\()?https?://([A-Za-z0-9./_-]*)$`)
 )
 
 // RobinService 대화 클라이언트 열거형 상수
@@ -303,6 +306,11 @@ type ElicitationsGroup struct {
 	Items   []ElicitationItem `json:"items"`
 }
 
+type ActionCard struct {
+	ID  string `json:"id"`
+	URL string `json:"url,omitempty"`
+}
+
 // ConversationTurn은 대화방 내 단일 질문-응답 턴이다.
 type ConversationTurn struct {
 	ConversationID   string               `json:"conversation_id"`
@@ -321,6 +329,8 @@ type ConversationTurn struct {
 	Artifacts        []TurnArtifact       `json:"artifacts,omitempty"`
 	FollowUp         *FollowUpPrompt      `json:"follow_up,omitempty"`
 	Elicitations     *ElicitationsGroup   `json:"elicitations,omitempty"`
+	ActionCards      []ActionCard         `json:"action_cards,omitempty"`
+	AwaitingInput    bool                 `json:"awaiting_input,omitempty"`
 	IsScheduledRun   bool                 `json:"is_scheduled_run,omitempty"`
 	ScheduledTitle   string               `json:"scheduled_title,omitempty"`
 	ModelAttribution  string                  `json:"model_attribution,omitempty"`
@@ -404,6 +414,7 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 		return ConversationTurn{}, err
 	}
 	var t ConversationTurn
+	var remyThoughts []string
 	for _, f := range fields {
 		switch f.Num {
 		case 1: // current_turn_identifiers (ResponseIdentifiers)
@@ -451,18 +462,22 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 					selectedID = string(s.Bytes)
 				case 5: // repeated StatusUpdateResponse (히스토리 사고/도구 요약)
 					if s.WireType == WireBytes {
-						st, goalTitle, acts, subs := decodeStatusUpdateResponseDetail(s.Bytes)
-						if st != "" {
-							t.StatusText = st
+						st := decodeStatusUpdateResponseDetail(s.Bytes)
+						if st.Text != "" {
+							t.StatusText = st.Text
 						}
-						if goalTitle != "" && t.ScheduledTitle == "" {
-							t.ScheduledTitle = goalTitle
+						if st.GoalTitle != "" && t.ScheduledTitle == "" {
+							t.ScheduledTitle = st.GoalTitle
 						}
-						if len(acts) > 0 {
-							t.ToolActivities = append(t.ToolActivities, acts...)
+						if len(st.Activities) > 0 {
+							t.ToolActivities = append(t.ToolActivities, st.Activities...)
 						}
-						if len(subs) > 0 {
-							t.Subagents = MergeSubagentActivities(t.Subagents, subs)
+						if st.HasRemyState {
+							t.AwaitingInput = st.AwaitingInput
+						}
+						remyThoughts = AppendNewSteps(remyThoughts, st.Thinking)
+						if len(st.Subagents) > 0 {
+							t.Subagents = MergeSubagentActivities(t.Subagents, st.Subagents)
 						}
 					}
 				case 11:
@@ -481,6 +496,9 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			t.ResponseID = chosen.ResponseID
 			t.ModelText = chosen.Text
 			t.Thoughts = chosen.Thoughts
+			if t.Thoughts == "" && len(remyThoughts) > 0 {
+				t.Thoughts = strings.Join(remyThoughts, "\n\n")
+			}
 			t.CompletenessState = chosen.CompletenessState
 			t.MemorySaved = chosen.MemorySaved
 			if len(chosen.SegmentBreaks) > 0 {
@@ -491,6 +509,9 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 			}
 			if len(chosen.Artifacts) > 0 {
 				t.Artifacts = chosen.Artifacts
+			}
+			if len(chosen.ActionCards) > 0 {
+				t.ActionCards = chosen.ActionCards
 			}
 			t.FollowUp = chosen.FollowUp
 			t.Elicitations = chosen.Elicitations
@@ -513,6 +534,10 @@ func decodeConversationTurn(data []byte) (ConversationTurn, error) {
 	}
 	if len(t.ToolActivities) > 1 {
 		t.ToolActivities = dedupToolActivities(t.ToolActivities)
+	}
+	if t.Aborted {
+		// 사용자가 멈춘 턴도 서버에는 "답을 기다림"으로 남는다. 멈춘 일은 더 기다리지 않는다.
+		t.AwaitingInput = false
 	}
 	return t, nil
 }
@@ -608,6 +633,7 @@ type decodedModelResponse struct {
 	Text              string
 	Thoughts          string
 	Artifacts         []TurnArtifact
+	ActionCards       []ActionCard
 	FollowUp          *FollowUpPrompt
 	Elicitations      *ElicitationsGroup
 	CompletenessState int32
@@ -998,7 +1024,74 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 	} else {
 		out.Text = spanTagRe.ReplaceAllString(displayText, "")
 	}
+
+	if out.CompletenessState == CompletenessPartial {
+		out.Text = trimPartialActionCard(out.Text)
+		displayText = trimPartialActionCard(displayText)
+	}
+	cleanedText, cards := extractActionCards(out.Text)
+	out.Text = cleanedText
+	if len(cards) == 0 && displayText != "" {
+		_, displayCards := extractActionCards(displayText)
+		cards = displayCards
+	}
+	if len(cards) > 0 {
+		out.ActionCards = cards
+	}
 	return out
+}
+
+const actionCardURLPath = "googleusercontent.com/action_card_content/"
+
+// trimPartialActionCard는 받는 중인 글 끝에 걸린 카드 주소를 가린다. 주소가 덜 왔을 수 있어, 그대로 두면
+// 주소 조각이 화면에 비치고 잘린 번호로 엉뚱한 카드가 생긴다. 다음 조각이나 마지막 글에서 온전히 처리된다.
+func trimPartialActionCard(raw string) string {
+	loc := trailingURLRe.FindStringSubmatchIndex(raw)
+	if loc == nil {
+		return raw
+	}
+	rest := raw[loc[2]:]
+	if !strings.HasPrefix(actionCardURLPath, rest) && !strings.HasPrefix(rest, actionCardURLPath) {
+		return raw
+	}
+	if overlapsAnyRange(loc[0], loc[1], markdownCodeRanges(raw)) {
+		return raw
+	}
+	return strings.TrimRight(raw[:loc[0]], " \t\r\n")
+}
+
+func extractActionCards(raw string) (string, []ActionCard) {
+	if !strings.Contains(raw, actionCardURLPath) {
+		return raw, nil
+	}
+	codeRanges := markdownCodeRanges(raw)
+	seen := make(map[string]struct{})
+	var cards []ActionCard
+	cleaned, _ := replaceOutsideCodeWithRanges(raw, codeRanges, actionCardPlaceholderRe, func(_ string, sub []string) string {
+		var cardURL, cardID string
+		if len(sub) >= 3 && sub[2] != "" {
+			cardURL = strings.TrimSpace(sub[1])
+			cardID = strings.TrimSpace(sub[2])
+		} else if len(sub) >= 5 && sub[4] != "" {
+			cardURL = strings.TrimSpace(sub[3])
+			cardID = strings.TrimSpace(sub[4])
+		}
+		if cardID != "" {
+			if _, ok := seen[cardID]; !ok {
+				seen[cardID] = struct{}{}
+				cards = append(cards, ActionCard{ID: cardID, URL: cardURL})
+			}
+		}
+		return ""
+	})
+	if len(cards) == 0 {
+		return raw, nil
+	}
+	cleaned, _ = replaceOutsideCodeWithRanges(cleaned, markdownCodeRanges(cleaned), excessiveNewlinesRe, func(_ string, _ []string) string {
+		return "\n\n"
+	})
+	cleaned = strings.TrimSpace(cleaned)
+	return cleaned, cards
 }
 
 func decodeTurnArtifact(data []byte) (TurnArtifact, bool) {
@@ -1362,12 +1455,17 @@ type ChatStreamChunk struct {
 	Delta             string               `json:"delta,omitempty"`
 	Thoughts          string               `json:"thoughts,omitempty"`
 	ThoughtsDelta     string               `json:"thoughts_delta,omitempty"`
+	// ThoughtSteps가 있으면 Thoughts는 이 이벤트가 알린 단계뿐이다. 비어 있으면 Thoughts는 처음부터의 전체 글이다.
+	ThoughtSteps      []string             `json:"-"`
 	StatusText        string               `json:"status_text,omitempty"`
 	ToolActivities    []RemoteToolActivity `json:"tool_activities,omitempty"`
 	Subagents         []SubagentActivity   `json:"subagents,omitempty"`
 	Artifacts         []TurnArtifact       `json:"artifacts,omitempty"`
 	FollowUp          *FollowUpPrompt      `json:"follow_up,omitempty"`
 	Elicitations      *ElicitationsGroup   `json:"elicitations,omitempty"`
+	ActionCards       []ActionCard         `json:"action_cards,omitempty"`
+	AwaitingInput     bool                 `json:"awaiting_input,omitempty"`
+	HasRemyState      bool                 `json:"has_task_state,omitempty"` // 거짓이면 AwaitingInput은 아직 모른다는 뜻이다
 	TargetDeviceName  string               `json:"target_device_name,omitempty"`
 	Title             string                  `json:"title,omitempty"`
 	ModelAttribution  string                  `json:"model,omitempty"`
@@ -1457,6 +1555,9 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 				if len(mr.Artifacts) > 0 {
 					chunk.Artifacts = mr.Artifacts
 				}
+				if len(mr.ActionCards) > 0 {
+					chunk.ActionCards = mr.ActionCards
+				}
 				chunk.FollowUp = mr.FollowUp
 				chunk.Elicitations = mr.Elicitations
 				chunk.CompletenessState = mr.CompletenessState
@@ -1479,15 +1580,20 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			}
 		case 6: // status_update_response (StatusUpdateResponse)
 			if f.WireType == WireBytes {
-				statusText, activities, subs := decodeStatusUpdateResponse(f.Bytes)
-				if statusText != "" {
-					chunk.StatusText = statusText
+				st := decodeStatusUpdateResponseDetail(f.Bytes)
+				if st.Text != "" {
+					chunk.StatusText = st.Text
 				}
-				if len(activities) > 0 {
-					chunk.ToolActivities = append(chunk.ToolActivities, activities...)
+				if len(st.Activities) > 0 {
+					chunk.ToolActivities = append(chunk.ToolActivities, st.Activities...)
 				}
-				if len(subs) > 0 {
-					chunk.Subagents = MergeSubagentActivities(chunk.Subagents, subs)
+				if st.HasRemyState {
+					chunk.HasRemyState = true
+					chunk.AwaitingInput = st.AwaitingInput
+				}
+				chunk.ThoughtSteps = AppendNewSteps(chunk.ThoughtSteps, st.Thinking)
+				if len(st.Subagents) > 0 {
+					chunk.Subagents = MergeSubagentActivities(chunk.Subagents, st.Subagents)
 				}
 			}
 		case 9: // is_message_tree_completed
@@ -1511,12 +1617,12 @@ func decodeClientGenerateResponse(data []byte) ChatStreamChunk {
 			}
 		}
 	}
+	if chunk.Thoughts == "" {
+		chunk.Thoughts = strings.Join(chunk.ThoughtSteps, "\n\n")
+	} else {
+		chunk.ThoughtSteps = nil
+	}
 	return chunk
-}
-
-func decodeStatusUpdateResponse(data []byte) (string, []RemoteToolActivity, []SubagentActivity) {
-	statusText, _, activities, subagents := decodeStatusUpdateResponseDetail(data)
-	return statusText, activities, subagents
 }
 
 // decodeRemyToolIdentity는 도구 식별 서브메시지에서 네임스페이스와 도구 이름을 꺼낸다.
@@ -1769,15 +1875,41 @@ func decodeSubagentActivity(data []byte) (SubagentActivity, bool) {
 	return sub, true
 }
 
-func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteToolActivity, []SubagentActivity) {
+// AppendNewSteps는 태스크가 한 단계씩 알리는 생각을 순서대로 모은다. 서버가 같은 단계를 다시 보내면 건너뛴다.
+func AppendNewSteps(steps, incoming []string) []string {
+	for _, step := range incoming {
+		if !slices.Contains(steps, step) {
+			steps = append(steps, step)
+		}
+	}
+	return steps
+}
+
+// statusUpdate는 StatusUpdateResponse 한 건에서 꺼낸 진행 상태다.
+type statusUpdate struct {
+	Text       string
+	GoalTitle  string
+	Thinking   []string
+	Activities []RemoteToolActivity
+	Subagents  []SubagentActivity
+	// AwaitingInput은 HasRemyState가 참일 때만 뜻이 있다. 상태를 싣지 않은 이벤트는 앞선 상태를 바꾸지 않는다.
+	AwaitingInput bool
+	HasRemyState  bool
+}
+
+func decodeStatusUpdateResponseDetail(data []byte) statusUpdate {
+	var out statusUpdate
 	fields, err := ParseFields(data)
 	if err != nil {
-		return "", "", nil, nil
+		return out
 	}
 	var statusText string
 	var goalTitle string
 	var activities []RemoteToolActivity
 	var subagents []SubagentActivity
+	var remySummary string
+	var remyTitle string
+	var remyThoughts []string
 	for _, f := range fields {
 		switch f.Num {
 		case 1: // text
@@ -1838,8 +1970,21 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 						activities = append(activities, act)
 					}
 				case 4: // model_thought_summary
-					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						statusText = cleanToolStatusText(string(rf.Bytes), "")
+					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						step := cleanToolStatusText(string(rf.Bytes), "")
+						if step != "" {
+							remyThoughts = AppendNewSteps(remyThoughts, []string{step})
+						}
+					}
+				case 5: // 태스크 상태. 1번 값 2는 사용자의 답을 기다리며 멈췄다는 뜻이다
+					if rf.WireType == WireBytes {
+						pfs, _ := ParseFields(rf.Bytes)
+						for _, pf := range pfs {
+							if pf.Num == 1 && pf.WireType == WireVarint {
+								out.HasRemyState = true
+								out.AwaitingInput = pf.Varint == 2
+							}
+						}
 					}
 				case 9: // goal_title (예약 작업/태스크 제목)
 					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
@@ -1847,13 +1992,16 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 						if goalTitle == "" {
 							goalTitle = title
 						}
-						if statusText == "" {
-							statusText = title
+						if remyTitle == "" {
+							remyTitle = title
 						}
 					}
 				case 10: // summary
-					if statusText == "" && rf.WireType == WireBytes && len(rf.Bytes) > 0 {
-						statusText = cleanToolStatusText(string(rf.Bytes), "")
+					if rf.WireType == WireBytes && len(rf.Bytes) > 0 {
+						summary := cleanToolStatusText(string(rf.Bytes), "")
+						if summary != "" && remySummary == "" {
+							remySummary = summary
+						}
 					}
 				case 11:
 					if rf.WireType != WireBytes {
@@ -1866,10 +2014,25 @@ func decodeStatusUpdateResponseDetail(data []byte) (string, string, []RemoteTool
 			}
 		}
 	}
+	out.Thinking = remyThoughts
+	if statusText == "" {
+		switch {
+		case remySummary != "":
+			statusText = remySummary
+		case remyTitle != "":
+			statusText = remyTitle
+		case len(remyThoughts) > 0:
+			statusText = remyThoughts[len(remyThoughts)-1]
+		}
+	}
 	if len(activities) > 0 && strings.Contains(statusText, "{tool_") {
 		statusText = cleanToolStatusText(statusText, activities[0].Name)
 	}
-	return statusText, goalTitle, dedupToolActivities(activities), dedupSubagentActivities(subagents)
+	out.GoalTitle = goalTitle
+	out.Activities = dedupToolActivities(activities)
+	out.Subagents = dedupSubagentActivities(subagents)
+	out.Text = statusText
+	return out
 }
 
 // EncodeAbortGenerationRequest는 진행 중인 생성을 중단하는 요청을 인코딩한다.
