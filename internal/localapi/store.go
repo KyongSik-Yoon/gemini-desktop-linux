@@ -102,6 +102,7 @@ type WorkspaceStore struct {
 	prefs           UIPreferences
 	subagentParents map[string]string
 	subagentOrder   []string
+	askQuestions    []storedAskQuestion
 	runningScheds   map[string]bool
 }
 
@@ -137,6 +138,7 @@ func (st *WorkspaceStore) load() {
 	readJSON("notebooks.json", &st.notebooks)
 	readJSON("schedules.json", &st.schedules)
 	readJSON("library.json", &st.library)
+	readJSON(askQuestionsFile, &st.askQuestions)
 	readJSON("subagents.json", &st.subagentParents)
 	if st.subagentParents == nil {
 		st.subagentParents = map[string]string{}

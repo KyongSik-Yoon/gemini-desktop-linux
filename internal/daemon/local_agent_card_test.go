@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -305,5 +306,43 @@ func TestLocalAgentThatEndsWithoutAnAnswerFails(t *testing.T) {
 	}
 	if got := cards.lines(); !strings.HasPrefix(got[len(got)-1], `c_silent done=true outcome="failed"`) {
 		t.Fatalf("카드도 끝나야 함: %v", got)
+	}
+}
+
+// 도우미가 질문을 하면 거기서 멈춘다. 자리를 내주고, 부모와 그 카드에 질문이 보여야 한다.
+func TestLocalAgentThatAsksGivesItsSeatBack(t *testing.T) {
+	const question = "어느 폴더인가요?\n1. work\n2. home"
+	broken := fmt.Errorf("ProcessQuery 프레임 수신 오류: %w", io.ErrUnexpectedEOF)
+	for _, tc := range []struct {
+		name, text, saved string
+		err               error
+		want              string
+	}{
+		{"스트림으로 질문을 받음", "먼저 여쭐게요.\n\n" + question, "먼저 여쭐게요.", nil, question},
+		{"질문을 받은 뒤 끊김", "먼저 여쭐게요.\n\n" + question, "먼저 여쭐게요.", broken, question},
+		{"질문이 오기 전에 끊김", "", "", broken, "waiting for an answer to a question: 폴더 확인"},
+	} {
+		d, _, cards := newCardTestDaemon(t)
+		d.streamQueryFn = func(_ context.Context, _ proto.ChatQueryParams, onChunk func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+			last := proto.ChatStreamChunk{ConversationID: "c_ask", RequestID: "r_ask", Text: tc.text, AwaitingInput: true, CompletenessState: proto.CompletenessPartial}
+			_ = onChunk(last)
+			return &last, tc.err
+		}
+		d.listTurnsFn = func(context.Context, string, int32, string) (*proto.ListConversationTurnsResult, error) {
+			return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{{
+				RequestID: "r_ask", ModelText: tc.saved, AwaitingInput: true, CompletenessState: proto.CompletenessPartial,
+				ToolActivities: []proto.RemoteToolActivity{{ID: "call", ToolName: "ask_question", Explanation: "폴더 확인"}},
+			}}}, nil
+		}
+		res, err := delegate(d, time.Second, tools.LocalAgentRequest{Prompt: "job"})
+		if err != nil || res.StillRunning || !res.AwaitingInput || !strings.Contains(res.Text, tc.want) {
+			t.Fatalf("%s: 질문이 부모에게 가야 함: %+v err=%v", tc.name, res, err)
+		}
+		if d.runningLocalAgents() != 0 || len(d.getLocalAgentSem()) != 0 {
+			t.Fatalf("%s: 답을 기다리는 도우미가 자리를 잡고 있음", tc.name)
+		}
+		if got := cards.lines(); !strings.HasPrefix(got[len(got)-1], "c_ask done=true") || !strings.Contains(got[len(got)-1], "폴더") {
+			t.Fatalf("%s: 끝난 카드에 질문이 보여야 함: %v", tc.name, got)
+		}
 	}
 }

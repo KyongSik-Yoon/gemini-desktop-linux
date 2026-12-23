@@ -773,6 +773,9 @@ impl App {
         let mut last_header_ts: i64 = 0;
 
         for (idx, msg) in self.messages.iter().enumerate() {
+            if msg.shown_in_ask_card {
+                continue;
+            }
             let ts = msg.timestamp_unix;
             if ts > 0 {
                 let show_header = last_header_ts == 0
@@ -918,6 +921,7 @@ impl App {
         let pal = &self.palette;
         container(
             column![
+                self.view_ask_dock(),
                 self.view_composer(false),
                 text(t(
                     self.locale,
@@ -2389,7 +2393,7 @@ impl App {
                     content = content.push(sub_section);
                 }
 
-                let active_awaiting_input = msg.awaiting_input && is_last;
+                let active_awaiting_input = msg.awaiting_input && is_last && msg.ask.is_none();
                 let has_action_card = active_awaiting_input || !msg.action_cards.is_empty();
 
                 let has_body = !msg.raw_text.is_empty()
@@ -2400,7 +2404,7 @@ impl App {
                     || has_action_card;
 
                 if has_body {
-                    if !msg.raw_text.is_empty()
+                    if (!msg.raw_text.is_empty() && !msg.ask_shows_all_text)
                         || !msg.generated_images.is_empty()
                         || !msg.artifacts.is_empty()
                     {
@@ -2424,6 +2428,7 @@ impl App {
                         );
                         content = content.push(md_view);
                     }
+                    content = content.push(self.view_past_ask_card(idx));
 
                     if has_action_card {
                         let title_label = if active_awaiting_input {

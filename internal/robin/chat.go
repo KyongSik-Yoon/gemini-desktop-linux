@@ -566,6 +566,13 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 	}
 	var prevText string
 	var thoughts thoughtTimeline
+	var askCall *proto.RemoteToolActivity // ask_question 호출. 질문은 이 뒤에 붙는 글에만 있다
+	var askedAfter string                 // 부르기 전까지 온 글
+	defer func() {
+		if final.AwaitingInput {
+			final.AskQuestion = proto.ParseAskQuestion(askCall, final.Text, askedAfter)
+		}
+	}()
 
 	runOnce := func() (receivedAny bool, runErr error) {
 		resp, err := doStream(token)
@@ -670,6 +677,11 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 				}
 				if len(ch.ToolActivities) > 0 {
 					final.ToolActivities = mergeToolActivities(final.ToolActivities, ch.ToolActivities)
+					if askCall == nil {
+						if askCall = proto.FindAskQuestionCall(ch.ToolActivities); askCall != nil {
+							askedAfter = final.Text
+						}
+					}
 				}
 				if len(ch.Subagents) > 0 {
 					final.Subagents = proto.MergeSubagentActivities(final.Subagents, ch.Subagents)
@@ -681,14 +693,17 @@ func (c *Client) StreamQuery(ctx context.Context, params proto.ChatQueryParams, 
 					// 글은 늘 처음부터 다시 오므로 거기서 찾은 카드도 전부다. 덜 온 글에서 잘못 찾은 카드를 남기지 않는다.
 					final.ActionCards = ch.ActionCards
 				}
-				if ch.HasRemyState {
-					final.AwaitingInput = ch.AwaitingInput
-				}
 				if ch.FollowUp != nil {
 					final.FollowUp = ch.FollowUp
 				}
 				if ch.Elicitations != nil {
 					final.Elicitations = ch.Elicitations
+				}
+				if ch.CompletenessState != 0 {
+					final.CompletenessState = ch.CompletenessState
+				}
+				if ch.HasRemyState {
+					final.AwaitingInput = ch.AwaitingInput
 				}
 
 				if ch.Type == "data" {

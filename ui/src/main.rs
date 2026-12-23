@@ -1,3 +1,4 @@
+mod ask_question;
 mod capture;
 mod chat_view;
 mod computer_use;
@@ -250,6 +251,11 @@ pub(crate) struct ChatMessage {
     pub(crate) scheduled_title: String,
     pub(crate) aborted: bool,
     pub(crate) timestamp_unix: i64,
+    pub(crate) ask: Option<ask_question::AskCard>,
+    /// 답 글 전부가 질문이라, 카드로 바꾸고 나면 따로 보일 글이 없다.
+    pub(crate) ask_shows_all_text: bool,
+    /// 바로 앞 질문 카드에 답으로 보이므로 말풍선은 그리지 않는다.
+    pub(crate) shown_in_ask_card: bool,
 }
 
 impl ChatMessage {
@@ -288,6 +294,9 @@ impl ChatMessage {
             scheduled_title: String::new(),
             aborted: false,
             timestamp_unix: 0,
+            ask: None,
+            ask_shows_all_text: false,
+            shown_in_ask_card: false,
         }
     }
 
@@ -327,6 +336,9 @@ impl ChatMessage {
             scheduled_title: String::new(),
             aborted: false,
             timestamp_unix: 0,
+            ask: None,
+            ask_shows_all_text: false,
+            shown_in_ask_card: false,
         }
     }
 
@@ -913,6 +925,7 @@ pub(crate) enum Message {
     SendFeedback(usize, bool),
     FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
+    AskQuestion(ask_question::Action),
     SendElicitation(usize, usize),
 
     // 노트북
@@ -1651,7 +1664,7 @@ impl App {
     }
 
     /// 받고 있는 답에 "N초 동안 작업 중"이 보이는지. 1초에 한 번만 다시 그리면 된다.
-    fn is_work_clock_visible(&self) -> bool {
+    pub(crate) fn is_work_clock_visible(&self) -> bool {
         self.main_window.is_some()
             && matches!(self.active_section, ActiveSection::Chat)
             && self.working_answer().is_some_and(|m| {
@@ -3642,6 +3655,7 @@ impl App {
                     turns.reverse();
                 }
                 let prev_expand_states = ExpandedStateSnapshot::capture(&self.messages);
+                let ask_draft = self.messages.last_mut().and_then(|m| m.ask.take());
                 self.messages.clear();
                 self.message_feedback.clear();
                 self.text_selection.clear();
@@ -3704,6 +3718,9 @@ impl App {
                         m.is_scheduled_run = t.is_scheduled_run;
                         m.scheduled_title = t.scheduled_title.clone();
                         m.aborted = t.aborted;
+                        if let Some(question) = &t.ask_question {
+                            m.set_ask_question(question);
+                        }
                         m.timestamp_unix = t.timestamp_unix;
                         if let Some(prev) = prev_expand_states.restore(
                             &m.response_id,
@@ -3716,6 +3733,8 @@ impl App {
                         self.messages.push(m);
                     }
                 }
+                ask_question::fill_answers(&mut self.messages);
+                ask_question::restore_draft(&mut self.messages, ask_draft);
                 if !subagents_to_prune.is_empty() {
                     self.prune_subagent_conversations(&subagents_to_prune);
                 }
@@ -5323,6 +5342,10 @@ impl App {
                         self.stream_abort_handle = None;
                         self.stream_had_attachments = false;
                         self.cleanup_stream_temp_files();
+                        // 카드로 보낸 답이 전해지지 않았을 수 있으니 보통 메시지처럼 보여 다시 보낼 수 있게 한다.
+                        if let Some(sent) = self.messages.iter_mut().rev().find(|m| m.role == Role::User) {
+                            sent.shown_in_ask_card = false;
+                        }
                         self.error_banner = Some(format!(
                             "{}: {err}",
                             pick(
@@ -5444,6 +5467,7 @@ impl App {
                 }
                 Task::none()
             }
+            Message::AskQuestion(action) => self.update_ask_question(action),
             Message::SendFollowUp(idx) => {
                 if self.is_streaming {
                     return Task::none();
@@ -5494,6 +5518,23 @@ impl App {
         }
     }
 
+    /// 다음 메시지를 이어 붙일 대화와 바로 앞 턴의 번호. 이어 붙일 대화가 없으면 모두 비운다.
+    fn reply_target(&self) -> (String, String, String) {
+        let conv_id = if !self.temporary_chat {
+            self.active_conv_id.clone().unwrap_or_default()
+        } else if self.messages.last().is_some_and(|m| m.awaiting_input) {
+            // 임시 대화는 메시지마다 새로 시작하지만, 물음에 대한 답은 물어본 대화로 가야 뜻이 통한다.
+            // streaming_conv_id는 다음 메시지를 보내거나 중지할 때까지 마지막으로 답한 대화의 번호다.
+            self.streaming_conv_id.clone()
+        } else {
+            String::new()
+        };
+        if conv_id.is_empty() {
+            return Default::default();
+        }
+        (conv_id, self.parent_request_id.clone(), self.parent_response_id.clone())
+    }
+
     fn dispatch_prompt(&mut self, prompt: String, files: Vec<PathBuf>) -> Task<Message> {
         if let Some(handle) = self.stream_abort_handle.take() {
             handle.abort();
@@ -5513,6 +5554,7 @@ impl App {
         self.pending_conv_refresh = false;
         self.pending_conv_refresh_timer_seq = None;
         self.preserve_scroll_on_turns_load = false;
+        let (conversation_id, parent_request_id, parent_response_id) = self.reply_target();
         self.is_streaming = true;
         self.streaming_conv_id.clear();
         self.stream_started_at = Some(Instant::now());
@@ -5596,21 +5638,9 @@ impl App {
 
         let req = ChatStreamRequest {
             text: display_text,
-            conversation_id: if self.temporary_chat {
-                String::new()
-            } else {
-                self.active_conv_id.clone().unwrap_or_default()
-            },
-            parent_request_id: if self.temporary_chat {
-                String::new()
-            } else {
-                self.parent_request_id.clone()
-            },
-            parent_response_id: if self.temporary_chat {
-                String::new()
-            } else {
-                self.parent_response_id.clone()
-            },
+            conversation_id,
+            parent_request_id,
+            parent_response_id,
             temporary: self.temporary_chat,
             bot_id: self.active_bot_id.clone().unwrap_or_default(),
             project_id: self.active_project_id.clone().unwrap_or_default(),
@@ -5925,6 +5955,9 @@ impl App {
             }
             if !ch.subagents.is_empty() {
                 merge_subagents(&mut last.subagents, &ch.subagents);
+            }
+            if is_done && let Some(question) = &ch.ask_question {
+                last.set_ask_question(question);
             }
         }
         if !ch.subagents.is_empty() {
@@ -6745,6 +6778,7 @@ mod url_safety_tests {
             segment_breaks: Vec::new(),
             collapsed_browsers: Vec::new(),
             done: false,
+            ask_question: None,
         }
     }
 
@@ -9318,6 +9352,7 @@ mod url_safety_tests {
                     scheduled_title: String::new(),
                     aborted: false,
                     timestamp_unix: 1,
+                    ask_question: None,
                 }],
             }),
         ));

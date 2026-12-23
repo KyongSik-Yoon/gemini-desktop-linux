@@ -732,6 +732,114 @@ fn 좁은_창에서도_보내기_버튼이_눌리지_않는다() {
     }
 }
 
+/// `ask_question` 으로 물은 대화. `intro` 는 질문 앞에 쓴 글이다.
+fn asked_app(mode: ThemeMode, intro: &str, questions: serde_json::Value) -> App {
+    let question = "\n\n(질문)";
+    let mut app = sample_app(mode);
+    app.active_conv_id = Some("c-ask".into());
+    app.active_title = "교토 여행".into();
+    app.messages.push(ChatMessage::user("교토 여행 계획을 짜 줘".into(), Vec::new()));
+    let mut asked = ChatMessage::model(format!("{intro}{question}"), String::new(), "Gemini 3 Pro".into());
+    asked.awaiting_input = true;
+    asked.set_ask_question(&de(json!({"call_id": "call_1", "title": "여행 취향 확인", "text": question, "questions": questions})));
+    app.messages.push(asked);
+    app
+}
+
+#[test]
+fn 창이_낮고_질문이_길어도_보내기_단추가_보인다() {
+    let long = "산과 숲이 있는 자연에서 쉬고 근처 마을의 작은 식당과 찻집까지 천천히 걸어서 둘러보는 일정 ".repeat(3);
+    let questions = json!([{"prompt": long.repeat(2), "options": [long, long, long, long, long]}]);
+    let mut app = asked_app(ThemeMode::Light, "", questions);
+    (app.window_width, app.window_height) = (780.0, 520.0);
+    app.composer_has_text = true;
+    shoot_sized(app.view(window::Id::unique()), (780.0, 520.0), &app.cached_iced_theme, "ask-question-small");
+    let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+    let mut sim = Simulator::with_size(settings, Size::new(780.0, 520.0), app.view(window::Id::unique()));
+    for bounds in [
+        sim.find("Send answer").expect("답변 보내기 단추").bounds(),
+        sim.find(iced_test::selector::id("composer-send")).expect("입력창의 보내기 단추").bounds(),
+    ] {
+        assert!(bounds.height > 14.0 && bounds.y + bounds.height <= 520.0, "눌리거나 화면 밖으로 나감: {bounds:?}");
+    }
+}
+
+/// 여러 단계를 밟고 질문으로 끝난 답.
+fn asked_after_work(mode: ThemeMode) -> App {
+    let questions = json!([{"prompt": "어느 폴더를 정리할까요?", "options": ["work", "home"]}]);
+    let mut app = asked_app(mode, "두 폴더를 살펴봤어요.", questions);
+    let last = app.messages.last_mut().unwrap();
+    last.thoughts = "Listing both folders\n\nAsking which one to clean".into();
+    last.worked_secs = Some(7);
+    last.tool_activities = de(json!([
+        {"id": "t1", "name": "Running command", "summary": "ls work home", "tool_name": "run_command"},
+        {"id": "call_1", "name": "ask_question", "tool_name": "ask_question", "explanation": "정리할 폴더 확인"},
+    ]));
+    app
+}
+
+#[test]
+fn 질문_카드가_뜨면_대기_알림은_없고_한_일은_남는다() {
+    let finds = |app: &App, label: &str| {
+        let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+        Simulator::with_size(settings, Size::new(WINDOW.0, WINDOW.1), app.view(window::Id::unique())).find(label).is_ok()
+    };
+    let mut app = asked_after_work(ThemeMode::Light);
+    app.locale = Locale::En;
+    assert!(finds(&app, "Send answer") && finds(&app, "Worked for 7s"));
+    assert!(!finds(&app, "Waiting for your reply"), "알림이 둘이면 안 된다");
+
+    // 질문을 모르면 대기 알림만
+    app.messages.last_mut().unwrap().ask = None;
+    assert!(finds(&app, "Waiting for your reply") && !finds(&app, "Send answer"));
+
+    // 스트림이 아직 열려 있어도 기다리는 동안에는 시계와 스피너가 돌지 않는다
+    let mut app = asked_after_work(ThemeMode::Light);
+    app.locale = Locale::En;
+    app.is_streaming = true;
+    app.stream_started_at = Some(std::time::Instant::now());
+    app.messages.last_mut().unwrap().raw_text.clear();
+    assert!(!app.is_streaming_waiting_indicator_visible() && !app.is_work_clock_visible());
+    app.messages.last_mut().unwrap().awaiting_input = false;
+    assert!(app.is_streaming_waiting_indicator_visible());
+}
+
+#[test]
+fn ask_question_스냅샷() {
+    use crate::Message;
+    use crate::ask_question::Action;
+
+    if out_dir().is_none() {
+        return;
+    }
+    let questions = json!([
+        {"prompt": "언제 가고 싶으신가요?", "options": ["봄 (3월~5월)", "가을 (9월~11월)", "겨울 (12월~2월)"]},
+        {"prompt": "어떤 것을 좋아하시나요?", "options": ["절과 신사, 오래된 거리", "시장과 차, 가이세키 요리", "아라시야마 대나무 숲 산책", "나라나 우지 당일치기"]},
+    ]);
+    let intro = "교토는 794년부터 천 년 넘게 일본의 수도였습니다.\n\n1. **세계 유산이 17곳**\n   - 금각사와 니조성이 있습니다.\n2. **음식**\n   - 우지의 말차가 유명합니다.\n\n일정에 맞추려고 몇 가지 여쭤볼게요.";
+    for (mode, tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        shoot(&asked_after_work(mode), &format!("ask-question-steps-{tag}"));
+        let mut app = asked_app(mode, intro, questions.clone());
+        shoot(&app, &format!("ask-question-first-{tag}"));
+        for action in [
+            Action::Toggle(0, 1),
+            Action::Next,
+            Action::Toggle(1, 0),
+            Action::Toggle(1, 2),
+            Action::Custom(1, "밤에 하는 행사".into()),
+        ] {
+            let _ = app.update(Message::AskQuestion(action));
+        }
+        shoot(&app, &format!("ask-question-second-{tag}"));
+
+        let _ = app.update(Message::AskQuestion(Action::Submit));
+        app.is_streaming = false;
+        app.messages.pop();
+        app.messages.push(ChatMessage::model("좋습니다. 가을 교토 일정을 짜 볼게요.".into(), String::new(), "Gemini 3 Pro".into()));
+        shoot(&app, &format!("ask-question-answered-{tag}"));
+    }
+}
+
 fn sample_action_card_chat(app: &mut App, awaiting: bool) {
     app.locale = Locale::En;
     app.active_conv_id = Some("c_action_card".into());

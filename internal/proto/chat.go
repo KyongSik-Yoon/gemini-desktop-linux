@@ -331,6 +331,7 @@ type ConversationTurn struct {
 	Elicitations     *ElicitationsGroup   `json:"elicitations,omitempty"`
 	ActionCards      []ActionCard         `json:"action_cards,omitempty"`
 	AwaitingInput    bool                 `json:"awaiting_input,omitempty"`
+	AskQuestion      *AskQuestionPrompt   `json:"ask_question,omitempty"`
 	IsScheduledRun   bool                 `json:"is_scheduled_run,omitempty"`
 	ScheduledTitle   string               `json:"scheduled_title,omitempty"`
 	ModelAttribution  string                  `json:"model_attribution,omitempty"`
@@ -1466,6 +1467,7 @@ type ChatStreamChunk struct {
 	ActionCards       []ActionCard         `json:"action_cards,omitempty"`
 	AwaitingInput     bool                 `json:"awaiting_input,omitempty"`
 	HasRemyState      bool                 `json:"has_task_state,omitempty"` // 거짓이면 AwaitingInput은 아직 모른다는 뜻이다
+	AskQuestion       *AskQuestionPrompt   `json:"ask_question,omitempty"`
 	TargetDeviceName  string               `json:"target_device_name,omitempty"`
 	Title             string                  `json:"title,omitempty"`
 	ModelAttribution  string                  `json:"model,omitempty"`

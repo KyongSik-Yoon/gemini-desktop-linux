@@ -903,6 +903,7 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichGeneratedImages(r.Context(), convID, res.Turns)
+	s.store.AttachAskQuestions(convID, res.Turns)
 	s.attachSubagents(convID, res.Turns)
 	s.annotateSavedTurns(convID, res.Turns)
 	writeJSON(w, http.StatusOK, res)
@@ -1152,6 +1153,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
+	s.store.DeleteAskQuestions(convID)
 	go s.deleteLocalSubagents(r.Context(), convID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1307,6 +1309,10 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
 		return writeSSE("chunk", wire)
 	})
+	// 창을 닫아 연결이 끊긴 때에도 받은 질문은 남긴다. 다시 열었을 때 서버에는 질문이 없다.
+	if !params.Temporary && final != nil && final.AskQuestion != nil {
+		s.store.SaveAskQuestion(final.ConversationID, final.RequestID, final.AskQuestion)
+	}
 	if err != nil {
 		convID := strings.TrimSpace(params.ConversationID)
 		reqID := ""
@@ -1415,6 +1421,7 @@ func (s *Server) recoverChatTurnAfterEOF(
 		if err != nil || res == nil || len(res.Turns) == 0 {
 			continue
 		}
+		s.store.AttachAskQuestions(convID, res.Turns)
 		turn, ok := findRecoveredTurn(res.Turns, reqID, parentReqID)
 		if !ok {
 			continue
@@ -1425,9 +1432,9 @@ func (s *Server) recoverChatTurnAfterEOF(
 			len(turn.ToolActivities) > 0 ||
 			len(turn.Subagents) > 0 ||
 			len(turn.ActionCards) > 0 ||
-			turn.AwaitingInput ||
 			turn.FollowUp != nil ||
-			turn.Elicitations != nil
+			turn.Elicitations != nil ||
+			turn.AwaitingInput
 		if !hasPayload {
 			continue
 		}
@@ -1525,12 +1532,15 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	if len(turn.ActionCards) > 0 {
 		out.ActionCards = turn.ActionCards
 	}
-	out.AwaitingInput = turn.AwaitingInput
 	if turn.FollowUp != nil {
 		out.FollowUp = turn.FollowUp
 	}
 	if turn.Elicitations != nil {
 		out.Elicitations = turn.Elicitations
+	}
+	out.AwaitingInput = turn.AwaitingInput
+	if turn.AskQuestion != nil {
+		out.AskQuestion = turn.AskQuestion
 	}
 	return out
 }

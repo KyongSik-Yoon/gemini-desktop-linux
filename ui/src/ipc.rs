@@ -850,6 +850,8 @@ pub struct ConversationTurn {
     pub aborted: bool,
     #[serde(default)]
     pub timestamp_unix: i64,
+    #[serde(default)]
+    pub ask_question: Option<AskQuestionPrompt>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -983,6 +985,27 @@ impl SubagentActivity {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AskQuestionItem {
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+/// `ask_question` 도구가 물은 것. `text`는 답 글 끝에서 카드로 바꿀 부분이다.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AskQuestionPrompt {
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub questions: Vec<AskQuestionItem>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatStreamChunk {
@@ -1037,6 +1060,8 @@ pub struct ChatStreamChunk {
     pub collapsed_browsers: Vec<CollapsedBrowserBlock>,
     #[serde(default)]
     pub done: bool,
+    #[serde(default)]
+    pub ask_question: Option<AskQuestionPrompt>,
 }
 
 #[derive(Debug, Clone)]

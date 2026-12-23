@@ -499,6 +499,11 @@ func (d *Daemon) followLocalAgent(ctx context.Context, run *localAgentRun, convI
 		note(final)
 	}
 	res := d.localAgentResult(run)
+	if final != nil && final.AwaitingInput && strings.TrimSpace(res.Text) != "" {
+		// 질문하고 멈춘 턴은 더 진행되지 않는다. 저장된 턴에는 질문이 없으므로 다시 읽으면 질문을 잃는다.
+		res.AwaitingInput = true
+		return res, nil
+	}
 	if res.ConversationID != "" && (strings.TrimSpace(res.Text) == "" || lastState == proto.CompletenessPartial) {
 		return d.recoverLocalAgentTurn(ctx, run, params.ParentRequestID)
 	}
@@ -509,6 +514,22 @@ func (d *Daemon) localAgentResult(run *localAgentRun) tools.LocalAgentResult {
 	d.localAgentMu.Lock()
 	defer d.localAgentMu.Unlock()
 	return run.result
+}
+
+// askingLocalAgentResult는 저장된 턴에서 도우미가 묻고 있음을 알았을 때의 결과다. 스트림에서 받아 둔 글이 있으면
+// 거기에 질문이 있을 수 있어 그대로 두고, 없으면 저장된 글과 무엇을 물으려 했는지라도 알린다.
+func askingLocalAgentResult(res tools.LocalAgentResult, turn proto.ConversationTurn) tools.LocalAgentResult {
+	res.AwaitingInput = true
+	if len(res.Text) > len(turn.ModelText) {
+		return res
+	}
+	res.Text = strings.TrimSpace(turn.ModelText)
+	about := "The worker is waiting for an answer to a question."
+	if call := proto.FindAskQuestionCall(turn.ToolActivities); call != nil && call.Explanation != "" {
+		about = "The worker is waiting for an answer to a question: " + call.Explanation
+	}
+	res.Text = strings.TrimSpace(res.Text + "\n\n" + about)
+	return res
 }
 
 // recoverLocalAgentTurn은 도우미 대화를 되풀이해 읽으며 parentReqID 다음 턴이 끝나기를 기다린다.
@@ -536,6 +557,11 @@ func (d *Daemon) recoverLocalAgentTurn(ctx context.Context, run *localAgentRun, 
 			}
 		} else if turns != nil && len(turns.Turns) > 0 && (parentReqID == "" || turns.Turns[0].RequestID != parentReqID) {
 			turn := turns.Turns[0]
+			if turn.AwaitingInput {
+				// 답하기 전에는 끝나지 않는다. 기다리면 한 시간 동안 자리만 차지한다.
+				d.noteLocalAgent(run, "", turn.RequestID, "", turn.StatusText, turn.ToolActivities)
+				return askingLocalAgentResult(d.localAgentResult(run), turn), nil
+			}
 			d.noteLocalAgent(run, "", turn.RequestID, turn.ModelText, turn.StatusText, turn.ToolActivities)
 			if turn.Aborted {
 				return tools.LocalAgentResult{}, errLocalAgentStopped
