@@ -206,14 +206,9 @@ impl App {
         operation::snap_to(OPTIONS_SCROLL_ID, operation::RelativeOffset::START)
     }
 
-    /// 입력창 위에 붙는 것: 답할 질문, 또는 선택지를 모르는 채 기다린다는 알림.
+    /// 입력창 위에 붙는 질문 카드. 선택지를 모르는 질문은 대화 안의 "답변 대기 중" 알림이 대신한다.
     pub(crate) fn view_ask_dock(&self) -> Option<Element<'_, Message>> {
-        if let Some(card) = self.open_ask_card() {
-            return Some(self.view_open_card(card));
-        }
-        let last = self.messages.last()?;
-        (last.awaiting_input && !self.is_streaming && !last.aborted && last.ask.is_none())
-            .then(|| self.view_waiting_notice(last))
+        self.open_ask_card().map(|card| self.view_open_card(card))
     }
 
     fn view_open_card<'a>(&'a self, card: &'a AskCard) -> Element<'a, Message> {
@@ -347,39 +342,6 @@ impl App {
             ],
             pal.bg_composer,
             pal.border_subtle,
-            pal,
-        )
-    }
-
-    /// 휴대폰에서 시작한 질문처럼 선택지를 받아 본 적이 없을 때.
-    fn view_waiting_notice<'a>(&'a self, msg: &'a ChatMessage) -> Element<'a, Message> {
-        let (loc, pal) = (self.locale, &self.palette);
-        let line = |s: &'a str, color| {
-            text(s).size(12.5).color(color).wrapping(text::Wrapping::WordOrGlyph)
-        };
-        let about = msg
-            .tool_activities
-            .iter()
-            .rev()
-            .find(|act| act.name == "ask_question" || act.tool_name == "ask_question")
-            .map(|act| act.explanation.trim())
-            .filter(|s| !s.is_empty());
-        docked(
-            column![
-                row![
-                    Icon::Sparkle.view(14.0, pal.accent),
-                    text(t(loc, "Gemini가 답변을 기다리고 있습니다"))
-                        .size(13.5)
-                        .font(font_semibold())
-                        .color(pal.text_primary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            ]
-            .push(about.map(|s| line(s, pal.text_primary)))
-            .push(line(t(loc, "아래 입력창에 답장해 계속하세요."), pal.text_secondary)),
-            pal.accent_soft,
-            pal.accent,
             pal,
         )
     }

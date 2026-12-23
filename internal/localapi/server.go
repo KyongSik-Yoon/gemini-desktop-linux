@@ -910,14 +910,14 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 }
 
 // annotateSavedTurns는 저장된 턴에서 이 PC에 도착하지 않은 도구 호출을 표시한다.
-// 진행 중이거나 사용자가 멈춘 턴에는 아직 보내지 않은 호출이 남아 있을 수 있어 건너뛴다.
+// 진행 중이거나, 사용자가 멈췄거나, 사용자의 답을 기다리는 턴에는 아직 보내지 않은 호출이 남아 있을 수 있어 건너뛴다.
 func (s *Server) annotateSavedTurns(convID string, turns []proto.ConversationTurn) {
 	if s.remoteCtrl == nil {
 		return
 	}
 	for i := range turns {
 		t := &turns[i]
-		if len(t.ToolActivities) == 0 || t.CompletenessState == proto.CompletenessPartial || t.Aborted {
+		if len(t.ToolActivities) == 0 || t.CompletenessState == proto.CompletenessPartial || t.Aborted || t.AwaitingInput {
 			continue
 		}
 		var next int64
@@ -1381,7 +1381,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		s.store.RecordSubagents(parentID, final.Subagents)
 	}
 	// 연결이 먼저 닫혀 답이 아직 끝나지 않았으면 판단하지 않는다. 다시 열 때 저장된 턴으로 판단한다.
-	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 && lastState != proto.CompletenessPartial {
+	// 사용자의 답을 기다리며 멈춘 턴도 같다. 아직 보내지 않은 호출이 남아 있을 수 있다.
+	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 && lastState != proto.CompletenessPartial && !final.AwaitingInput {
 		targetConvID := strings.TrimSpace(final.ConversationID)
 		if targetConvID == "" {
 			targetConvID = strings.TrimSpace(params.ConversationID)
@@ -1430,6 +1431,7 @@ func (s *Server) recoverChatTurnAfterEOF(
 			len(turn.GeneratedImages) > 0 ||
 			len(turn.ToolActivities) > 0 ||
 			len(turn.Subagents) > 0 ||
+			len(turn.ActionCards) > 0 ||
 			turn.FollowUp != nil ||
 			turn.Elicitations != nil ||
 			turn.AwaitingInput
@@ -1526,6 +1528,9 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	}
 	if len(turn.Artifacts) > 0 {
 		out.Artifacts = turn.Artifacts
+	}
+	if len(turn.ActionCards) > 0 {
+		out.ActionCards = turn.ActionCards
 	}
 	if turn.FollowUp != nil {
 		out.FollowUp = turn.FollowUp

@@ -34,7 +34,7 @@ use iced::{
 use ipc::{
     BardModeOption, BotSummary, BotsResponse, ChatStreamChunk, ChatStreamRequest,
     CollapsedBrowserBlock, ConversationSummary, ConversationTurn, DevicesResponse,
-    ElicitationsGroup, FollowUpPrompt, GeminiQuotaResult, GeneratedImage, HealthResponse,
+    ActionCard, ElicitationsGroup, FollowUpPrompt, GeminiQuotaResult, GeneratedImage, HealthResponse,
     ImportEntry, LibraryEntry, LibraryResponse, ListConversationsResponse, ListSkillsResponse,
     ListTurnsResponse, ModelsResponse, MonothreadConversation, MonothreadTopicCluster, Notebook,
     NotebooksResponse, RecommendedSchedule, RegisteredDevice, RemoteEvent, RemoteSkill,
@@ -221,7 +221,7 @@ pub(crate) struct ChatMessage {
     pub(crate) raw_text: String,
     pub(crate) markdown: markdown_view::ParsedMarkdown,
     pub(crate) thoughts: String,
-    pub(crate) thoughts_expanded: bool,
+    pub(crate) thoughts_expanded: Option<bool>,
     pub(crate) model_name: String,
     pub(crate) model_display_name: String,
     pub(crate) memory_saved: bool,
@@ -244,12 +244,13 @@ pub(crate) struct ChatMessage {
     pub(crate) artifact_metas: Vec<markdown_view::ArtifactRenderMeta>,
     pub(crate) follow_up: Option<FollowUpPrompt>,
     pub(crate) elicitations: Option<ElicitationsGroup>,
+    pub(crate) action_cards: Vec<ActionCard>,
+    pub(crate) awaiting_input: bool,
+    pub(crate) worked_secs: Option<u64>,
     pub(crate) is_scheduled_run: bool,
     pub(crate) scheduled_title: String,
     pub(crate) aborted: bool,
     pub(crate) timestamp_unix: i64,
-    /// Gemini가 사용자의 답을 기다리며 끝낸 턴.
-    pub(crate) awaiting_input: bool,
     pub(crate) ask: Option<ask_question::AskCard>,
     /// 답 글 전부가 질문이라, 카드로 바꾸고 나면 따로 보일 글이 없다.
     pub(crate) ask_shows_all_text: bool,
@@ -264,7 +265,7 @@ impl ChatMessage {
             raw_text: text,
             markdown: markdown_view::ParsedMarkdown::empty(),
             thoughts: String::new(),
-            thoughts_expanded: false,
+            thoughts_expanded: None,
             model_name: String::new(),
             model_display_name: String::new(),
             memory_saved: false,
@@ -286,11 +287,13 @@ impl ChatMessage {
             artifact_metas: Vec::new(),
             follow_up: None,
             elicitations: None,
+            action_cards: Vec::new(),
+            awaiting_input: false,
+            worked_secs: None,
             is_scheduled_run: false,
             scheduled_title: String::new(),
             aborted: false,
             timestamp_unix: 0,
-            awaiting_input: false,
             ask: None,
             ask_shows_all_text: false,
             shown_in_ask_card: false,
@@ -304,7 +307,7 @@ impl ChatMessage {
             raw_text: text,
             markdown: md,
             thoughts,
-            thoughts_expanded: false,
+            thoughts_expanded: None,
             model_name,
             model_display_name: String::new(),
             memory_saved: false,
@@ -326,11 +329,13 @@ impl ChatMessage {
             artifact_metas: Vec::new(),
             follow_up: None,
             elicitations: None,
+            action_cards: Vec::new(),
+            awaiting_input: false,
+            worked_secs: None,
             is_scheduled_run: false,
             scheduled_title: String::new(),
             aborted: false,
             timestamp_unix: 0,
-            awaiting_input: false,
             ask: None,
             ask_shows_all_text: false,
             shown_in_ask_card: false,
@@ -444,7 +449,9 @@ fn merge_subagents(dst: &mut Vec<SubagentActivity>, incoming: &[SubagentActivity
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MessageExpandState {
     tools_expanded: Option<bool>,
-    thoughts_expanded: bool,
+    thoughts_expanded: Option<bool>,
+    /// 답을 받는 동안 잰 시간. 서버에는 없어서 다시 읽으면 사라진다.
+    worked_secs: Option<u64>,
     /// 펼친 도우미 카드의 대화 번호. 다시 읽으면 카드 순서가 바뀔 수 있어 자리로 기억하지 않는다.
     subagents: Vec<String>,
 }
@@ -454,6 +461,7 @@ impl MessageExpandState {
         Self {
             tools_expanded: m.tools_expanded,
             thoughts_expanded: m.thoughts_expanded,
+            worked_secs: m.worked_secs,
             subagents: m
                 .expanded_subagents
                 .iter()
@@ -464,12 +472,16 @@ impl MessageExpandState {
     }
 
     fn has_override(&self) -> bool {
-        self.tools_expanded.is_some() || self.thoughts_expanded || !self.subagents.is_empty()
+        self.tools_expanded.is_some()
+            || self.thoughts_expanded.is_some()
+            || self.worked_secs.is_some()
+            || !self.subagents.is_empty()
     }
 
     fn apply_to(&self, m: &mut ChatMessage) {
         m.tools_expanded = self.tools_expanded;
         m.thoughts_expanded = self.thoughts_expanded;
+        m.worked_secs = self.worked_secs;
         m.expanded_subagents = (0..m.subagents.len())
             .filter(|&i| self.subagents.contains(&m.subagents[i].conversation_id))
             .collect();
@@ -489,7 +501,8 @@ impl ExpandedStateSnapshot {
         let has_any_override = messages.iter().any(|m| {
             m.role == Role::Model
                 && (m.tools_expanded.is_some()
-                    || m.thoughts_expanded
+                    || m.thoughts_expanded.is_some()
+                    || m.worked_secs.is_some()
                     || !m.expanded_subagents.is_empty())
         });
         if !has_any_override {
@@ -727,6 +740,9 @@ pub(crate) struct App {
     loading_origin: Option<Instant>,
     loading_last_frame: Option<Instant>,
     last_conv_refresh_at: Option<Instant>,
+    pending_conv_refresh: bool,
+    pending_conv_refresh_timer_seq: Option<u64>,
+    auto_refresh_timer_seq: u64,
     preserve_scroll_on_turns_load: bool,
     remote_in_progress_convs: HashSet<String>,
     pub(crate) in_progress_pulse_phase: u8,
@@ -737,6 +753,7 @@ pub(crate) struct App {
     streaming_conv_id: String,
     pub(crate) streaming_req_id: String,
     streaming_temporary: bool,
+    pub(crate) stream_started_at: Option<Instant>,
     stream_abort_handle: Option<task::Handle>,
     last_stream_reparse: Option<Instant>,
     last_stream_scroll: Option<Instant>,
@@ -1016,6 +1033,7 @@ pub(crate) enum Message {
     SendPrompt,
     RegenerateLast,
     RefreshActiveConversation,
+    DeferredConversationRefreshDue(u64, String),
     PulseTick,
     StreamReceived(u64, StreamEvent),
     /// 쓰로틀로 미뤄 둔 스트리밍 마크다운을 그릴 때가 됐다(스트림이 멈춘 경우의 뒤처리).
@@ -1217,6 +1235,9 @@ impl App {
             loading_origin: None,
             loading_last_frame: None,
             last_conv_refresh_at: None,
+            pending_conv_refresh: false,
+            pending_conv_refresh_timer_seq: None,
+            auto_refresh_timer_seq: 0,
             preserve_scroll_on_turns_load: false,
             remote_in_progress_convs: HashSet::new(),
             in_progress_pulse_phase: 0,
@@ -1226,6 +1247,7 @@ impl App {
             streaming_conv_id: String::new(),
             streaming_req_id: String::new(),
             streaming_temporary: false,
+            stream_started_at: None,
             stream_abort_handle: None,
             last_stream_reparse: None,
             last_stream_scroll: None,
@@ -1430,6 +1452,8 @@ impl App {
         self.branching_msg_idx = None;
         self.loading_history = false;
         self.refreshing_conversation = false;
+        self.pending_conv_refresh = false;
+        self.pending_conv_refresh_timer_seq = None;
         self.preserve_scroll_on_turns_load = false;
         self.error_banner = None;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
@@ -1565,8 +1589,11 @@ impl App {
             subs.push(time::every(STREAM_REPARSE_INTERVAL).map(|_| Message::StreamReparseDue));
         }
 
-        // 녹음 중이거나 토스트 표시 중일 때만 1초 타이머를 구동해 유휴 리드로우를 0으로 줄인다.
-        if self.voice_recorder.is_some() || self.toast.is_some() {
+        // 녹음 중이거나 토스트·작업 시간을 표시하는 중일 때만 1초 타이머를 구동해 유휴 리드로우를 0으로 줄인다.
+        if self.voice_recorder.is_some()
+            || self.toast.is_some()
+            || (self.is_work_clock_visible() && !self.is_loading_visible())
+        {
             subs.push(time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
 
@@ -1624,22 +1651,27 @@ impl App {
             .any(|it| self.inflight_image_keys.contains(&it.id))
     }
 
-    fn is_streaming_waiting_indicator_visible(&self) -> bool {
-        if !self.is_streaming {
-            return false;
-        }
-        let Some(last) = self.messages.last() else {
-            return false;
-        };
-        if last.role != Role::Model {
-            return false;
-        }
-        let has_body = !last.raw_text.is_empty()
-            || !last.generated_images.is_empty()
-            || !last.artifacts.is_empty()
-            || last.follow_up.is_some()
-            || last.elicitations.is_some();
-        !has_body || (!last.thoughts.is_empty() && !last.thoughts_expanded && last.raw_text.is_empty())
+    /// 받고 있는 답. 사용자의 답을 기다리며 멈춘 답은 일하는 중이 아니므로 뺀다.
+    fn working_answer(&self) -> Option<&ChatMessage> {
+        self.messages
+            .last()
+            .filter(|m| self.is_streaming && m.role == Role::Model && !m.awaiting_input)
+    }
+
+    /// 받고 있는 답에 움직이는 그림(스피너)이 있는지. 글이 나오기 시작하면 멈춘다.
+    pub(crate) fn is_streaming_waiting_indicator_visible(&self) -> bool {
+        self.working_answer().is_some_and(|m| m.raw_text.is_empty())
+    }
+
+    /// 받고 있는 답에 "N초 동안 작업 중"이 보이는지. 1초에 한 번만 다시 그리면 된다.
+    fn is_work_clock_visible(&self) -> bool {
+        self.main_window.is_some()
+            && matches!(self.active_section, ActiveSection::Chat)
+            && self.working_answer().is_some_and(|m| {
+                m.raw_text.is_empty()
+                    || !m.thoughts.trim().is_empty()
+                    || !m.status_text.trim().is_empty()
+            })
     }
 
     /// 현재 활성 메인 섹션에서 상단 2px 진행선을 띄울 수준의 로딩이 진행 중인지 판별한다.
@@ -1886,6 +1918,8 @@ impl App {
             };
         };
         self.refreshing_conversation = true;
+        self.pending_conv_refresh = false;
+        self.pending_conv_refresh_timer_seq = None;
         self.last_conv_refresh_at = Some(Instant::now());
         self.preserve_scroll_on_turns_load = true;
         self.conv_load_seq = self.conv_load_seq.wrapping_add(1);
@@ -1911,6 +1945,54 @@ impl App {
         } else {
             turns_task
         }
+    }
+
+    fn handle_auto_refresh_hint(&mut self, session_id: &str) -> Task<Message> {
+        match decide_auto_refresh_conversation(
+            self.active_conv_id.as_deref(),
+            session_id,
+            self.active_section == ActiveSection::Chat,
+            self.is_streaming,
+            self.refreshing_conversation || self.loading_history,
+            self.last_conv_refresh_at,
+            Instant::now(),
+            AUTO_REFRESH_COOLDOWN,
+        ) {
+            AutoRefreshDecision::Ignore => Task::none(),
+            AutoRefreshDecision::RefreshNow => self.refresh_active_conversation(false),
+            AutoRefreshDecision::DeferUntilIdle => {
+                self.pending_conv_refresh = true;
+                Task::none()
+            }
+            AutoRefreshDecision::DeferFor(delay) => {
+                self.pending_conv_refresh = true;
+                if self.pending_conv_refresh_timer_seq.is_some() {
+                    return Task::none();
+                }
+                self.auto_refresh_timer_seq = self.auto_refresh_timer_seq.wrapping_add(1);
+                let timer_seq = self.auto_refresh_timer_seq;
+                self.pending_conv_refresh_timer_seq = Some(timer_seq);
+                let conv_id = self.active_conv_id.clone().unwrap_or_default();
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(delay).await;
+                    },
+                    move |_| Message::DeferredConversationRefreshDue(timer_seq, conv_id),
+                )
+            }
+        }
+    }
+
+    fn flush_pending_auto_refresh(&mut self) -> Task<Message> {
+        if !self.pending_conv_refresh {
+            return Task::none();
+        }
+        let Some(conv_id) = self.active_conv_id.clone() else {
+            self.pending_conv_refresh = false;
+            self.pending_conv_refresh_timer_seq = None;
+            return Task::none();
+        };
+        self.handle_auto_refresh_hint(&conv_id)
     }
 
     fn refresh_all_data(&mut self, include_recovery_init: bool) -> Task<Message> {
@@ -2335,22 +2417,8 @@ impl App {
                     if tool_ev.phase == "status_changed" {
                         if tool_ev.tool_name == "conversations_updated" {
                             let reload_list = self.reload_conversations();
-                            if should_auto_refresh_conversation(
-                                self.active_conv_id.as_deref(),
-                                &tool_ev.session_id,
-                                self.active_section == ActiveSection::Chat,
-                                self.is_streaming,
-                                self.refreshing_conversation || self.loading_history,
-                                self.last_conv_refresh_at,
-                                Instant::now(),
-                                AUTO_REFRESH_COOLDOWN,
-                            ) {
-                                return Task::batch([
-                                    reload_list,
-                                    self.refresh_active_conversation(false),
-                                ]);
-                            }
-                            return reload_list;
+                            let refresh = self.handle_auto_refresh_hint(&tool_ev.session_id);
+                            return Task::batch([reload_list, refresh]);
                         }
                         if let Some(task_name) = tool_ev.tool_name.strip_prefix("scheduled_task:") {
                             self.show_toast(format!(
@@ -2411,22 +2479,13 @@ impl App {
                         let excess = self.remote_status.recent_events.len() - MAX_RECENT_TOOL_EVENTS;
                         self.remote_status.recent_events.drain(..excess);
                     }
-                    if is_turn_completed
-                        && should_auto_refresh_conversation(
-                            self.active_conv_id.as_deref(),
-                            &turn_session_id,
-                            self.active_section == ActiveSection::Chat,
-                            self.is_streaming,
-                            self.refreshing_conversation || self.loading_history,
-                            self.last_conv_refresh_at,
-                            Instant::now(),
-                            AUTO_REFRESH_COOLDOWN,
-                        )
-                    {
-                        return Task::batch([
-                            self.reload_conversations(),
-                            self.refresh_active_conversation(false),
-                        ]);
+                    if is_turn_completed {
+                        let refresh = self.handle_auto_refresh_hint(&turn_session_id);
+                        let trimmed = turn_session_id.trim();
+                        if !trimmed.is_empty() && self.active_conv_id.as_deref() == Some(trimmed) {
+                            return Task::batch([self.reload_conversations(), refresh]);
+                        }
+                        return refresh;
                     }
                     Task::none()
                 }
@@ -3447,6 +3506,7 @@ impl App {
                         "{}: {e}",
                         t(self.locale, "에이전트 대화 불러오기 실패")
                     ));
+                    return self.flush_pending_auto_refresh();
                 }
                 Task::none()
             }
@@ -3543,6 +3603,20 @@ impl App {
                 }
             }
             Message::RefreshActiveConversation => self.refresh_active_conversation(true),
+            Message::DeferredConversationRefreshDue(timer_seq, conv_id) => {
+                if self.pending_conv_refresh_timer_seq != Some(timer_seq) {
+                    return Task::none();
+                }
+                self.pending_conv_refresh_timer_seq = None;
+                if !self.pending_conv_refresh {
+                    return Task::none();
+                }
+                if self.active_conv_id.as_deref() != Some(conv_id.as_str()) {
+                    self.pending_conv_refresh = false;
+                    return Task::none();
+                }
+                self.handle_auto_refresh_hint(&conv_id)
+            }
             Message::PulseTick => {
                 self.in_progress_pulse_phase = (self.in_progress_pulse_phase + 1) % 4;
                 Task::none()
@@ -3614,6 +3688,7 @@ impl App {
                         || !t.artifacts.is_empty()
                         || t.follow_up.is_some()
                         || t.elicitations.is_some()
+                        || !t.action_cards.is_empty()
                         || t.awaiting_input
                         || t.aborted
                     {
@@ -3638,10 +3713,11 @@ impl App {
                         m.set_artifacts(t.artifacts.clone());
                         m.follow_up = t.follow_up.clone();
                         m.elicitations = t.elicitations.clone();
+                        m.action_cards = t.action_cards.clone();
+                        m.awaiting_input = t.awaiting_input;
                         m.is_scheduled_run = t.is_scheduled_run;
                         m.scheduled_title = t.scheduled_title.clone();
                         m.aborted = t.aborted;
-                        m.awaiting_input = t.awaiting_input;
                         if let Some(question) = &t.ask_question {
                             m.set_ask_question(question);
                         }
@@ -3680,7 +3756,8 @@ impl App {
                         operation::RelativeOffset { x: 0.0, y: ratio },
                     );
                 }
-                Task::batch([scroll_task, self.preload_active_chat_images()])
+                let deferred_refresh = self.flush_pending_auto_refresh();
+                Task::batch([scroll_task, self.preload_active_chat_images(), deferred_refresh])
             }
             Message::TurnsLoaded(seq, conv_id, Err(e)) => {
                 if seq == self.conv_load_seq
@@ -3699,6 +3776,7 @@ impl App {
                             "加载对话历史失败",
                         )
                     ));
+                    return self.flush_pending_auto_refresh();
                 }
                 Task::none()
             }
@@ -4696,7 +4774,8 @@ impl App {
             }
             Message::ToggleMessageThoughts(idx) => {
                 if let Some(msg) = self.messages.get_mut(idx) {
-                    msg.thoughts_expanded = !msg.thoughts_expanded;
+                    let cur = msg.thoughts_expanded.unwrap_or(false);
+                    msg.thoughts_expanded = Some(!cur);
                     self.text_selection.clear();
                 }
                 Task::none()
@@ -5188,7 +5267,10 @@ impl App {
                     }
                     StreamEvent::Done(ch) => {
                         self.apply_chunk(&ch, true);
+                        self.finish_stream_timer();
                         self.is_streaming = false;
+                        self.pending_conv_refresh = false;
+                        self.pending_conv_refresh_timer_seq = None;
                         self.chat_scrolled_up = false;
                         self.stream_abort_handle = None;
                         self.cleanup_stream_temp_files();
@@ -5196,8 +5278,6 @@ impl App {
                         if !self.temporary_chat {
                             let mut tasks =
                                 vec![self.reload_conversations(), Self::scroll_to_bottom()];
-                            // 방금 완료된 응답에 생성 이미지 플레이스홀더나 미보강 Canvas 칩이 있으면
-                            // 최신 턴을 재조회해 실제 생성 이미지 URL·아티팩트를 즉시 렌더링한다.
                             let (needs_turn_refresh, has_generated_or_artifact) = self
                                 .messages
                                 .last()
@@ -5209,8 +5289,13 @@ impl App {
                                     let has_canvas_ref = m
                                         .raw_text
                                         .contains("googleusercontent.com/immersive_entry_chip/");
+                                    let is_empty_response = m.raw_text.trim().is_empty()
+                                        && m.thoughts.trim().is_empty()
+                                        && m.generated_images.is_empty()
+                                        && m.artifacts.is_empty();
                                     let needs_refresh = (has_img_ref && m.generated_images.is_empty())
-                                        || (has_canvas_ref && m.artifacts.is_empty());
+                                        || (has_canvas_ref && m.artifacts.is_empty())
+                                        || is_empty_response;
                                     let has_media = has_img_ref
                                         || has_canvas_ref
                                         || !m.generated_images.is_empty()
@@ -5247,6 +5332,12 @@ impl App {
                     }
                     StreamEvent::Error(err) => {
                         self.flush_dirty_stream_markdown();
+                        self.finish_stream_timer();
+                        if let Some(last) = self.messages.last_mut()
+                            && last.role == Role::Model
+                        {
+                            last.awaiting_input = false;
+                        }
                         self.is_streaming = false;
                         self.stream_abort_handle = None;
                         self.stream_had_attachments = false;
@@ -5265,7 +5356,7 @@ impl App {
                                 "流式传输错误",
                             )
                         ));
-                        Task::none()
+                        self.flush_pending_auto_refresh()
                     }
                 }
             }
@@ -5279,6 +5370,7 @@ impl App {
                     for sub in &mut last.subagents {
                         sub.stop_with_parent();
                     }
+                    last.awaiting_input = false;
                 }
                 let Some((conv_id, req_id, temporary)) = self.take_streaming_target() else {
                     return Task::none();
@@ -5454,10 +5546,14 @@ impl App {
         self.mention_query = None;
         self.chat_scrolled_up = false;
         self.refreshing_conversation = false;
+        // 앞선 턴의 밀린 알림이다. 남겨 두면 이번 전송이 실패했을 때 화면의 질문을 서버 기록으로 덮는다.
+        self.pending_conv_refresh = false;
+        self.pending_conv_refresh_timer_seq = None;
         self.preserve_scroll_on_turns_load = false;
         let (conversation_id, parent_request_id, parent_response_id) = self.reply_target();
         self.is_streaming = true;
         self.streaming_conv_id.clear();
+        self.stream_started_at = Some(Instant::now());
         self.streaming_req_id.clear();
         self.streaming_temporary = self.temporary_chat;
         self.last_stream_reparse = None;
@@ -5586,8 +5682,20 @@ impl App {
         if let Some(handle) = self.stream_abort_handle.take() {
             handle.abort();
         }
+        self.finish_stream_timer();
         self.is_streaming = false;
         self.cleanup_stream_temp_files();
+    }
+
+    fn finish_stream_timer(&mut self) {
+        if let Some(started) = self.stream_started_at.take() {
+            let secs = started.elapsed().as_secs();
+            if let Some(last) = self.messages.last_mut()
+                && last.role == Role::Model
+            {
+                last.worked_secs = Some(secs);
+            }
+        }
     }
 
     /// 현재 활성 대화 메시지에 포함된 이미지 캐시 키 집합을 반환한다.
@@ -5822,6 +5930,12 @@ impl App {
             if ch.elicitations.is_some() {
                 last.elicitations = ch.elicitations.clone();
             }
+            if is_done || !ch.action_cards.is_empty() {
+                last.action_cards = ch.action_cards.clone();
+            }
+            if is_done || ch.has_task_state {
+                last.awaiting_input = ch.awaiting_input;
+            }
             for act in &ch.tool_activities {
                 let exists = last.tool_activities.iter_mut().find(|existing| {
                     (!act.id.is_empty() && existing.id == act.id)
@@ -5838,11 +5952,8 @@ impl App {
             if !ch.subagents.is_empty() {
                 merge_subagents(&mut last.subagents, &ch.subagents);
             }
-            if is_done {
-                last.awaiting_input = ch.awaiting_input;
-                if let Some(question) = &ch.ask_question {
-                    last.set_ask_question(question);
-                }
+            if is_done && let Some(question) = &ch.ask_question {
+                last.set_ask_question(question);
             }
         }
         if !ch.subagents.is_empty() {
@@ -6550,6 +6661,45 @@ fn is_refresh_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> b
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoRefreshDecision {
+    Ignore,
+    RefreshNow,
+    DeferUntilIdle,
+    DeferFor(Duration),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_auto_refresh_conversation(
+    active_conv_id: Option<&str>,
+    event_session_id: &str,
+    in_chat_section: bool,
+    is_streaming: bool,
+    refreshing_in_flight: bool,
+    last_refresh: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> AutoRefreshDecision {
+    if !in_chat_section {
+        return AutoRefreshDecision::Ignore;
+    }
+    let session_id = event_session_id.trim();
+    if session_id.is_empty() || active_conv_id != Some(session_id) {
+        return AutoRefreshDecision::Ignore;
+    }
+    if is_streaming || refreshing_in_flight {
+        return AutoRefreshDecision::DeferUntilIdle;
+    }
+    if let Some(prev) = last_refresh {
+        let elapsed = now.saturating_duration_since(prev);
+        if elapsed < cooldown {
+            return AutoRefreshDecision::DeferFor(cooldown.saturating_sub(elapsed));
+        }
+    }
+    AutoRefreshDecision::RefreshNow
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn should_auto_refresh_conversation(
     active_conv_id: Option<&str>,
@@ -6561,19 +6711,19 @@ fn should_auto_refresh_conversation(
     now: Instant,
     cooldown: Duration,
 ) -> bool {
-    if !in_chat_section || is_streaming || refreshing_in_flight {
-        return false;
-    }
-    let session_id = event_session_id.trim();
-    if session_id.is_empty() || active_conv_id != Some(session_id) {
-        return false;
-    }
-    if let Some(prev) = last_refresh
-        && now.saturating_duration_since(prev) < cooldown
-    {
-        return false;
-    }
-    true
+    matches!(
+        decide_auto_refresh_conversation(
+            active_conv_id,
+            event_session_id,
+            in_chat_section,
+            is_streaming,
+            refreshing_in_flight,
+            last_refresh,
+            now,
+            cooldown,
+        ),
+        AutoRefreshDecision::RefreshNow
+    )
 }
 
 fn usage_bucket_sort_key(b: &ipc::UsageBucket) -> i32 {
@@ -6613,6 +6763,9 @@ mod url_safety_tests {
             artifacts: Vec::new(),
             follow_up: None,
             elicitations: None,
+            action_cards: Vec::new(),
+            awaiting_input: false,
+            has_task_state: false,
             target_device_name: String::new(),
             title: String::new(),
             model: String::new(),
@@ -6621,7 +6774,6 @@ mod url_safety_tests {
             segment_breaks: Vec::new(),
             collapsed_browsers: Vec::new(),
             done: false,
-            awaiting_input: false,
             ask_question: None,
         }
     }
@@ -7712,6 +7864,68 @@ mod url_safety_tests {
     }
 
     #[test]
+    fn action_card_and_awaiting_input_deserialize_and_apply_to_messages() {
+        let turn: crate::ipc::ConversationTurn = serde_json::from_str(
+            r#"{
+                "conversation_id": "c_1",
+                "request_id": "r_2",
+                "response_id": "rc_2",
+                "user_text": "swarm it",
+                "model_text": "",
+                "awaiting_input": true,
+                "action_cards": [{"id": "1699684628081590327", "url": "http://googleusercontent.com/action_card_content/1699684628081590327"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(turn.awaiting_input);
+        assert_eq!(turn.action_cards.len(), 1);
+        assert_eq!(turn.action_cards[0].id, "1699684628081590327");
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_1".into());
+        app.conv_load_seq = 1;
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_1".into(),
+            Ok(crate::ipc::ListTurnsResponse { turns: vec![turn] }),
+        ));
+        assert_eq!(app.messages.len(), 2);
+        let model_msg = &app.messages[1];
+        assert!(model_msg.awaiting_input);
+        assert_eq!(model_msg.action_cards.len(), 1);
+
+        let mut ch = dummy_chunk("", "");
+        ch.has_task_state = true;
+        ch.awaiting_input = true;
+        ch.action_cards.push(crate::ipc::ActionCard {
+            id: "card_2".into(),
+            url: "https://googleusercontent.com/action_card_content/card_2".into(),
+        });
+        app.apply_chunk(&ch, false);
+        assert_eq!(app.messages[1].action_cards[0].id, "card_2");
+        assert!(app.messages[1].awaiting_input);
+
+        // 상태를 싣지 않은 조각은 그대로 두고, 다시 일한다는 조각은 바로 반영한다.
+        app.apply_chunk(&dummy_chunk("Which one?", ""), false);
+        assert!(app.messages[1].awaiting_input);
+        let mut resumed = dummy_chunk("", "");
+        resumed.has_task_state = true;
+        app.apply_chunk(&resumed, false);
+        assert!(!app.messages[1].awaiting_input);
+
+        let done_ch = dummy_chunk("", "completed");
+        app.apply_chunk(&done_ch, true);
+        assert!(!app.messages[1].awaiting_input);
+
+        app.is_streaming = true;
+        app.stream_started_at = Some(std::time::Instant::now());
+        app.cancel_active_stream();
+        assert!(!app.is_streaming);
+        assert!(app.stream_started_at.is_none());
+        assert!(app.messages.last().unwrap().worked_secs.is_some());
+    }
+
+    #[test]
     fn refresh_shortcut_and_auto_refresh_guards() {
         use iced::keyboard;
         use std::time::{Duration, Instant};
@@ -7861,6 +8075,246 @@ mod url_safety_tests {
             crate::i18n::t(Locale::En, "대화 새로고침 (Ctrl+R)"),
             "Refresh conversation (Ctrl+R)"
         );
+    }
+
+    #[test]
+    fn trailing_auto_refresh_coalesces_inflight_and_cooldown_bursts() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let cooldown = Duration::from_millis(800);
+        assert_eq!(
+            super::decide_auto_refresh_conversation(
+                Some("c_1"),
+                "c_1",
+                true,
+                false,
+                true,
+                None,
+                now,
+                cooldown,
+            ),
+            super::AutoRefreshDecision::DeferUntilIdle
+        );
+        assert_eq!(
+            super::decide_auto_refresh_conversation(
+                Some("c_1"),
+                "c_1",
+                true,
+                true,
+                false,
+                None,
+                now,
+                cooldown,
+            ),
+            super::AutoRefreshDecision::DeferUntilIdle
+        );
+        assert_eq!(
+            super::decide_auto_refresh_conversation(
+                Some("c_1"),
+                "c_1",
+                true,
+                false,
+                false,
+                Some(now - Duration::from_millis(200)),
+                now,
+                cooldown,
+            ),
+            super::AutoRefreshDecision::DeferFor(Duration::from_millis(600))
+        );
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_burst".into());
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_burst".into(),
+                tool_name: "remote_session".into(),
+                phase: "turn_completed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.refreshing_conversation);
+        let first_seq = app.conv_load_seq;
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_burst".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.pending_conv_refresh);
+        assert_eq!(app.conv_load_seq, first_seq);
+
+        let user_only_turns = crate::ipc::ListTurnsResponse {
+            turns: vec![crate::ipc::ConversationTurn {
+                request_id: "r_1".into(),
+                user_text: "Build me a personal finance tracker app.".into(),
+                ..Default::default()
+            }],
+        };
+        let _ = app.update(Message::TurnsLoaded(
+            first_seq,
+            "c_burst".into(),
+            Ok(user_only_turns),
+        ));
+        assert!(!app.refreshing_conversation);
+        assert!(app.pending_conv_refresh);
+        let timer_seq = app
+            .pending_conv_refresh_timer_seq
+            .expect("cooldown trailing refresh timer must be scheduled");
+
+        for _ in 0..4 {
+            let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+                ToolExecEvent {
+                    session_id: "c_burst".into(),
+                    tool_name: "conversations_updated".into(),
+                    phase: "status_changed".into(),
+                    ..ToolExecEvent::default()
+                },
+            )));
+        }
+        assert_eq!(app.pending_conv_refresh_timer_seq, Some(timer_seq));
+
+        app.last_conv_refresh_at = Some(Instant::now() - Duration::from_secs(2));
+        let _ = app.update(Message::DeferredConversationRefreshDue(
+            timer_seq,
+            "c_burst".into(),
+        ));
+        assert!(app.refreshing_conversation);
+        assert!(!app.pending_conv_refresh);
+        assert_eq!(app.pending_conv_refresh_timer_seq, None);
+        assert_eq!(app.conv_load_seq, first_seq + 1);
+    }
+
+    #[test]
+    fn switching_conversation_cancels_stale_deferred_refresh() {
+        use std::time::Instant;
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_old".into());
+        app.last_conv_refresh_at = Some(Instant::now());
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_old".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        let stale_timer = app
+            .pending_conv_refresh_timer_seq
+            .expect("timer must be scheduled");
+
+        let _ = app.update(Message::SelectConversation(
+            "c_new".into(),
+            "New chat".into(),
+        ));
+        assert!(!app.pending_conv_refresh);
+        assert_eq!(app.pending_conv_refresh_timer_seq, None);
+        app.loading_history = false;
+        let seq_before = app.conv_load_seq;
+
+        let _ = app.update(Message::DeferredConversationRefreshDue(
+            stale_timer,
+            "c_old".into(),
+        ));
+        assert!(!app.refreshing_conversation);
+        assert_eq!(app.conv_load_seq, seq_before);
+    }
+
+    #[test]
+    fn stream_error_flushes_pending_refresh_and_done_clears_or_refreshes_empty() {
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_stream".into());
+        app.is_streaming = true;
+        app.stream_seq = 1;
+
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_stream".into(),
+                tool_name: "remote_session".into(),
+                phase: "turn_completed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(!app.refreshing_conversation);
+        assert!(app.pending_conv_refresh);
+
+        let _ = app.update(Message::StreamReceived(
+            1,
+            StreamEvent::Error("context canceled".into()),
+        ));
+        assert!(!app.is_streaming);
+        assert!(app.refreshing_conversation);
+        assert!(!app.pending_conv_refresh);
+
+        app.refreshing_conversation = false;
+        app.is_streaming = true;
+        app.stream_seq = 2;
+        app.messages.push(ChatMessage::model(
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_stream".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        assert!(app.pending_conv_refresh);
+        let seq_before_done = app.conv_load_seq;
+        let _ = app.update(Message::StreamReceived(
+            2,
+            StreamEvent::Done(Box::new(dummy_chunk("", "final answer"))),
+        ));
+        assert!(!app.pending_conv_refresh);
+        assert_eq!(app.conv_load_seq, seq_before_done);
+
+        app.is_streaming = true;
+        app.stream_seq = 3;
+        app.messages.push(ChatMessage::model(
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
+        let _ = app.update(Message::StreamReceived(
+            3,
+            StreamEvent::Done(Box::new(dummy_chunk("", ""))),
+        ));
+        assert_eq!(app.conv_load_seq, seq_before_done + 1);
+    }
+
+    #[test]
+    fn failed_send_is_not_wiped_by_a_refresh_left_over_from_a_stopped_turn() {
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_stop".into());
+        app.is_streaming = true;
+        let _ = app.update(Message::RemoteEventReceived(RemoteEvent::Tool(
+            ToolExecEvent {
+                session_id: "c_stop".into(),
+                tool_name: "conversations_updated".into(),
+                phase: "status_changed".into(),
+                ..ToolExecEvent::default()
+            },
+        )));
+        let _ = app.update(Message::AbortStream);
+
+        app.composer = iced::widget::text_editor::Content::with_text("summarize this file");
+        let _ = app.update(Message::SendPrompt);
+        assert!(app.is_streaming);
+        let seq = app.conv_load_seq;
+        let _ = app.update(Message::StreamReceived(
+            app.stream_seq,
+            StreamEvent::Error("attachment is over 20MB".into()),
+        ));
+        assert!(!app.refreshing_conversation, "서버에 없는 질문이라 다시 읽으면 화면에서 사라진다");
+        assert_eq!(app.conv_load_seq, seq);
+        assert!(app.messages.iter().any(|m| m.raw_text == "summarize this file"));
     }
 
     #[test]
@@ -8305,15 +8759,14 @@ mod url_safety_tests {
         // 사용자/모델 번갈아 6개 메시지: 모델 인덱스는 1, 3, 5
         assert_eq!(app.messages.len(), 6);
         assert_eq!(app.messages[1].tools_expanded, None);
-        assert!(!app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, None);
 
-        // 2) 사용자가 1번 모델은 도구 펼침 + 사고 과정 펼침, 2번 모델은 도구 펼침, 3번 모델은 도구 펼침
         let _ = app.update(Message::ToggleMessageTools(1));
         let _ = app.update(Message::ToggleMessageThoughts(1));
         let _ = app.update(Message::ToggleMessageTools(3));
         let _ = app.update(Message::ToggleMessageTools(5));
         assert_eq!(app.messages[1].tools_expanded, Some(true));
-        assert!(app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
         assert_eq!(app.messages[3].tools_expanded, Some(true));
         assert_eq!(app.messages[5].tools_expanded, Some(true));
 
@@ -8330,7 +8783,7 @@ mod url_safety_tests {
             }),
         ));
         assert_eq!(app.messages[1].tools_expanded, Some(true));
-        assert!(app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
         assert_eq!(app.messages[3].tools_expanded, Some(true));
         assert_eq!(app.messages[5].tools_expanded, Some(true));
 
@@ -8361,7 +8814,60 @@ mod url_safety_tests {
             }),
         ));
         assert_eq!(app.messages[1].tools_expanded, None);
-        assert!(!app.messages[1].thoughts_expanded);
+        assert_eq!(app.messages[1].thoughts_expanded, None);
+    }
+
+    #[test]
+    fn 사고과정은_기본으로_접히고_펼침_상태는_대화갱신_후에도_유지된다() {
+        use crate::ipc::{ConversationTurn, ListTurnsResponse};
+
+        let make_turn = |req_id: &str, resp_id: &str| ConversationTurn {
+            request_id: req_id.into(),
+            response_id: resp_id.into(),
+            user_text: format!("질문 {req_id}"),
+            model_text: "본문".into(),
+            thoughts: "생각".into(),
+            timestamp_unix: 100,
+            ..Default::default()
+        };
+
+        let (mut app, _) = App::new(true);
+        app.active_conv_id = Some("c_thoughts".into());
+        app.conv_load_seq = 1;
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_thoughts".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![make_turn("r_1", "rc_1")],
+            }),
+        ));
+
+        assert_eq!(app.messages[1].thoughts_expanded, None);
+        assert!(!app.messages[1].thoughts_expanded.unwrap_or(false));
+
+        // 작업 시간은 이 앱만 안다. 끝난 답을 다시 읽어도 "N초 동안 작업함"이 남아야 한다.
+        app.messages[1].worked_secs = Some(56);
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_thoughts".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![make_turn("r_1", "rc_1"), make_turn("r_2", "rc_2")],
+            }),
+        ));
+        assert_eq!(app.messages[1].worked_secs, Some(56));
+        assert_eq!(app.messages[3].worked_secs, None);
+
+        let _ = app.update(Message::ToggleMessageThoughts(1));
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
+
+        let _ = app.update(Message::TurnsLoaded(
+            1,
+            "c_thoughts".into(),
+            Ok(ListTurnsResponse {
+                turns: vec![make_turn("r_1", "rc_1")],
+            }),
+        ));
+        assert_eq!(app.messages[1].thoughts_expanded, Some(true));
     }
 
     #[test]
@@ -8738,7 +9244,7 @@ mod url_safety_tests {
             "Thinking line 1\nThinking line 2\nThinking line 3\nThinking line 4".into(),
             "Gemini".into(),
         );
-        answer.thoughts_expanded = true;
+        answer.thoughts_expanded = Some(true);
         answer.tool_activities = serde_json::from_value(serde_json::json!([
             {"id": "t1", "name": "run_command", "action": "run", "summary": "cargo test", "tool_name": "run_command"}
         ]))
@@ -8836,11 +9342,12 @@ mod url_safety_tests {
                     artifacts: Vec::new(),
                     follow_up: None,
                     elicitations: None,
+                    action_cards: Vec::new(),
+                    awaiting_input: false,
                     is_scheduled_run: false,
                     scheduled_title: String::new(),
                     aborted: false,
                     timestamp_unix: 1,
-                    awaiting_input: false,
                     ask_question: None,
                 }],
             }),
@@ -9042,5 +9549,87 @@ mod url_safety_tests {
         let _ = app.update(Message::ToggleSubagentCard(3, 0));
         load(&mut app, json!([{"conversation_id": "b"}]));
         assert!(app.messages[3].expanded_subagents.is_empty(), "접은 카드는 접혀 있어야 한다");
+    }
+
+    #[test]
+    fn thought_steps_are_selectable_and_copyable() {
+        let (mut app, _) = App::new(true);
+        app.window_width = 1230.0;
+        app.window_height = 900.0;
+        app.active_conv_id = Some("c_thoughts_sel".into());
+        app.messages
+            .push(ChatMessage::user("Check thoughts".into(), Vec::new()));
+        let mut answer = ChatMessage::model(
+            "Final answer body".into(),
+            "UniqueThoughtStepAlpha\n\nUniqueThoughtStepBeta".into(),
+            "Gemini".into(),
+        );
+        answer.thoughts_expanded = Some(true);
+        app.messages.push(answer);
+
+        let copied = drag_and_copy(
+            &app,
+            iced::Point::new(300.0, 80.0),
+            iced::Point::new(1100.0, 500.0),
+        );
+        let joined = copied.join("\n");
+        assert!(
+            joined.contains("UniqueThoughtStepAlpha") && joined.contains("UniqueThoughtStepBeta"),
+            "thought steps must be selectable and copied, got: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_timer_ticks_with_text_and_thoughts_or_tool() {
+        let (mut app, _) = App::new(true);
+        app.main_window = Some(iced::window::Id::unique());
+        app.daemon_connecting = false;
+        app.conversations_loading = false;
+        app.is_streaming = true;
+        app.stream_started_at = Some(std::time::Instant::now());
+        app.messages.push(ChatMessage::model(
+            "I'm starting...".into(),
+            "Planning command".into(),
+            "Gemini".into(),
+        ));
+        assert!(
+            app.is_work_clock_visible(),
+            "Working for Ns must keep ticking when thoughts timeline is visible alongside text"
+        );
+        app.remote_status.current_tool = "run_command".into();
+        assert!(app.is_work_clock_visible(), "a running tool must not stop the clock");
+        assert!(
+            !app.is_loading_visible(),
+            "once text streams, one redraw a second is enough"
+        );
+
+        app.messages[0].awaiting_input = true;
+        assert!(!app.is_work_clock_visible(), "nothing moves while Gemini waits for the user");
+        app.messages[0].awaiting_input = false;
+        app.is_streaming = false;
+        assert!(!app.is_work_clock_visible(), "a finished answer needs no timer");
+
+        app.is_streaming = true;
+        app.messages[0].raw_text.clear();
+        assert!(app.is_loading_visible(), "the spinner moves until text arrives");
+        app.main_window = None;
+        assert!(!app.is_work_clock_visible() && !app.is_loading_visible());
+    }
+
+    #[test]
+    fn thoughts_default_to_collapsed_until_toggled() {
+        let (mut app, _) = App::new(true);
+        app.messages.push(ChatMessage::model(
+            "Done".into(),
+            "Step one".into(),
+            "Gemini".into(),
+        ));
+        assert_eq!(app.messages[0].thoughts_expanded, None);
+        let _ = app.update(Message::ToggleMessageThoughts(0));
+        assert_eq!(
+            app.messages[0].thoughts_expanded,
+            Some(true),
+            "first toggle from default collapsed state should expand thoughts"
+        );
     }
 }

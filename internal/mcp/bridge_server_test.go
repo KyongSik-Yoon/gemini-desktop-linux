@@ -457,6 +457,32 @@ func TestBridgeServerRecoversFromEarlyEmptyStreamEOF(t *testing.T) {
 	}
 }
 
+func TestBridgeServerAnswersAtOnceWhenOnlyACardArrived(t *testing.T) {
+	const url = "http://googleusercontent.com/action_card_content/42"
+	var polls atomic.Int32
+	fb := &fakeBridgeBackend{
+		streamFn: func(context.Context, proto.ChatQueryParams, func(proto.ChatStreamChunk) error) (*proto.ChatStreamChunk, error) {
+			return &proto.ChatStreamChunk{Type: "done", ConversationID: "c_card", ActionCards: []proto.ActionCard{{ID: "42", URL: url}}}, nil
+		},
+		turnsFn: func(_ context.Context, convID string) (*proto.ListConversationTurnsResult, error) {
+			polls.Add(1)
+			return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{{
+				ConversationID: convID, RequestID: "r_new", CompletenessState: proto.CompletenessComplete,
+			}}}, nil
+		},
+	}
+	srv := NewBridgeServer(fb, func() (*config.Config, error) { return &config.Config{DeviceID: "dev-1"}, nil })
+	srv.daemonSocketPath = ""
+	srv.recoveryPollInterval = 10 * time.Millisecond
+	srv.recoveryMaxWait = time.Second
+
+	resp := runBridgeRPC(t, srv, `{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"gemini_remote_run","arguments":{"prompt":"카드","wait_seconds":2}}}`)
+	text := resp.Result.(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, url) || polls.Load() != 0 {
+		t.Fatalf("a finished card-only answer must not be waited for: polls=%d text=%q", polls.Load(), text)
+	}
+}
+
 func TestBridgeServerRecoverWakesImmediatelyOnPunctualHint(t *testing.T) {
 	calls := 0
 	hintCh := make(chan struct{}, 1)

@@ -1665,11 +1665,7 @@ impl App {
                     content = content.push(sched_banner);
                 }
 
-                // 일반 완료 응답은 원본 앱처럼 군더더기 헤더 없이 본문부터 바로 시작하고,
-                // 스트리밍 중·원격 기기 실행·사고 과정 토글이 있을 때만 상단 헤더를 표시한다.
-                let show_header = is_streaming_here
-                    || !msg.target_device_name.is_empty()
-                    || !msg.thoughts.is_empty();
+                let show_header = is_streaming_here || !msg.target_device_name.is_empty();
                 if show_header {
                     let mut header = row![sparkle_color(17.0)]
                         .spacing(8)
@@ -1700,60 +1696,219 @@ impl App {
                         );
                     }
 
-                    if !msg.thoughts.is_empty() {
-                        let is_thinking_live =
-                            !msg.thoughts_expanded && is_streaming_here && msg.raw_text.is_empty();
-                        let toggle_label = if msg.thoughts_expanded {
-                            t(loc, "사고 과정 숨기기")
-                        } else if is_thinking_live {
-                            t(loc, "생각하는 중...")
-                        } else {
-                            t(loc, "사고 과정 표시")
+                    content = content.push(header);
+                }
+
+                let live_tool_running =
+                    is_streaming_here && !self.remote_status.current_tool.is_empty();
+                let show_status_text = !msg.status_text.is_empty()
+                    && (is_streaming_here || !is_passive_web_search_status(&msg.status_text));
+                let thoughts_text = if !msg.thoughts.trim().is_empty() {
+                    msg.thoughts.trim()
+                } else if show_status_text {
+                    msg.status_text.trim()
+                } else {
+                    ""
+                };
+                let thinking_live = is_streaming_here && msg.raw_text.is_empty();
+                let show_thinking_timeline = !thoughts_text.is_empty() || thinking_live;
+                let show_thoughts = msg.thoughts_expanded.unwrap_or(false);
+                // 움직이는 그림은 프레임마다 화면을 다시 만든다. 글이 흐르는 동안에는 그리지 않는다.
+                let animate = is_last && self.is_streaming_waiting_indicator_visible();
+                if show_thinking_timeline {
+                    let elapsed_secs = if is_streaming_here {
+                        self.stream_started_at
+                            .map(|s| s.elapsed().as_secs())
+                            .unwrap_or(0)
+                    } else {
+                        msg.worked_secs.unwrap_or(0)
+                    };
+                    let header_label: String = if is_streaming_here {
+                        match loc {
+                            crate::i18n::Locale::Ko => format!("{elapsed_secs}초 동안 작업 중"),
+                            crate::i18n::Locale::En => format!("Working for {elapsed_secs}s"),
+                            crate::i18n::Locale::Ja => format!("{elapsed_secs}秒作業中"),
+                            crate::i18n::Locale::Zh => format!("已处理 {elapsed_secs}秒"),
+                        }
+                    } else if msg.worked_secs.is_some() {
+                        match loc {
+                            crate::i18n::Locale::Ko => format!("{elapsed_secs}초 동안 작업함"),
+                            crate::i18n::Locale::En => format!("Worked for {elapsed_secs}s"),
+                            crate::i18n::Locale::Ja => format!("{elapsed_secs}秒作業"),
+                            crate::i18n::Locale::Zh => format!("已用时 {elapsed_secs}秒"),
+                        }
+                    } else if show_thoughts {
+                        t(loc, "사고 과정 숨기기").to_string()
+                    } else {
+                        t(loc, "사고 과정 표시").to_string()
+                    };
+                    let chevron_icon = if show_thoughts {
+                        Icon::ChevronUp.view(12.0, text_muted)
+                    } else {
+                        Icon::ChevronDown.view(12.0, text_muted)
+                    };
+                    let running_tool = live_tool_running.then(|| {
+                        let tool_name =
+                            truncate_single_line(self.remote_status.current_tool.trim(), 52);
+                        match loc {
+                            crate::i18n::Locale::Ko => format!("{tool_name} 실행 중"),
+                            crate::i18n::Locale::En => format!("Running {tool_name}"),
+                            crate::i18n::Locale::Ja => format!("{tool_name} を実行中"),
+                            crate::i18n::Locale::Zh => format!("正在运行 {tool_name}"),
+                        }
+                    });
+                    let mut toggle_row = row![].spacing(6).align_y(Alignment::Center);
+                    if animate && !show_thoughts {
+                        toggle_row = toggle_row
+                            .push(crate::loading::spinner(pal, self.loading_phase, 4.0));
+                    }
+                    toggle_row = toggle_row.push(
+                        text(header_label).size(12.5).font(font_medium()).color(text_muted),
+                    );
+                    // 접어 두어도 지금 무엇을 하는지는 보여 준다.
+                    if is_streaming_here && !show_thoughts {
+                        let now: std::borrow::Cow<'_, str> = match &running_tool {
+                            Some(label) => label.as_str().into(),
+                            None => thoughts_text
+                                .rsplit("\n\n")
+                                .map(str::trim)
+                                .find(|s| !s.is_empty())
+                                .map_or_else(
+                                    || t(loc, "생각하는 중").into(),
+                                    |step| truncate_single_line(step, 52).into(),
+                                ),
                         };
-                        let toggle_icon: Element<'_, Message> = if is_thinking_live {
-                            crate::loading::spinner(pal, self.loading_phase, 4.0)
-                        } else if msg.thoughts_expanded {
-                            Icon::ChevronUp.view(14.0, text_secondary).into()
-                        } else {
-                            Icon::ChevronDown.view(14.0, text_secondary).into()
-                        };
-                        header = header.push(
-                            button(
+                        toggle_row = toggle_row.push(
+                            text(format!("· {now}"))
+                                .size(12.5)
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::None),
+                        );
+                    }
+                    let toggle = button(toggle_row.push(chevron_icon))
+                    .on_press(Message::ToggleMessageThoughts(idx))
+                    .padding([2, 2])
+                    .style(move |_, status| ghost_btn_style(status, bg_hover, text_muted, 6.0));
+
+                    let mut thinking_col = column![toggle].spacing(6).width(Fill);
+                    if show_thoughts {
+                        let divider_color =
+                            Color::from_rgba(border_subtle.r, border_subtle.g, border_subtle.b, 0.55);
+                        thinking_col = thinking_col.push(
+                            container(space::horizontal())
+                                .width(Fill)
+                                .height(Length::Fixed(1.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(divider_color)),
+                                    ..container::Style::default()
+                                }),
+                        );
+
+                        let steps: Vec<&str> = thoughts_text
+                            .split("\n\n")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let pulse = 0.55
+                            + 0.40
+                                * (0.5
+                                    + 0.5 * (self.loading_phase * std::f32::consts::TAU).sin());
+                        let live_color = Color::from_rgba(
+                            text_primary.r,
+                            text_primary.g,
+                            text_primary.b,
+                            pulse,
+                        );
+                        let sel_color = Color::from_rgba(
+                            pal.accent.r,
+                            pal.accent.g,
+                            pal.accent.b,
+                            if pal.is_dark { 0.34 } else { 0.24 },
+                        );
+                        let mut steps_col = column![].spacing(8).width(Fill);
+                        let last_step_idx = steps.len().saturating_sub(1);
+                        for (step_idx, step) in steps.iter().enumerate() {
+                            let is_active_step =
+                                animate && !live_tool_running && step_idx == last_step_idx;
+                            let step_icon: Element<'_, Message> = if is_active_step {
+                                container(crate::loading::spinner(pal, self.loading_phase, 4.0))
+                                    .padding(Padding {
+                                        top: 6.0,
+                                        right: 0.0,
+                                        bottom: 0.0,
+                                        left: 0.0,
+                                    })
+                                    .into()
+                            } else {
+                                container(Icon::Sparkle.view(14.0, text_muted))
+                                    .padding(Padding {
+                                        top: 3.0,
+                                        right: 0.0,
+                                        bottom: 0.0,
+                                        left: 0.0,
+                                    })
+                                    .into()
+                            };
+                            steps_col = steps_col.push(
                                 row![
-                                    toggle_icon,
-                                    text(toggle_label).size(12).color(text_secondary),
+                                    step_icon,
+                                    selectable_text(*step, self.text_selection.clone(), sel_color)
+                                        .size(13.0)
+                                        .line_height(text::LineHeight::Relative(1.5))
+                                        .color(if is_active_step {
+                                            live_color
+                                        } else {
+                                            text_secondary
+                                        })
+                                        .wrapping(text::Wrapping::WordOrGlyph),
                                 ]
-                                .spacing(4)
+                                .spacing(8)
+                                .align_y(Alignment::Start),
+                            );
+                        }
+
+                        if let Some(running_label) = running_tool {
+                            let icon: Element<'_, Message> = if animate {
+                                crate::loading::spinner(pal, self.loading_phase, 4.0)
+                            } else {
+                                Icon::Sparkle.view(14.0, text_muted).into()
+                            };
+                            steps_col = steps_col.push(
+                                row![
+                                    icon,
+                                    text(running_label)
+                                        .size(13.0)
+                                        .color(if animate { live_color } else { text_primary })
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                ]
+                                .spacing(8)
                                 .align_y(Alignment::Center),
-                            )
-                            .on_press(Message::ToggleMessageThoughts(idx))
-                            .padding([4, 10])
-                            .style(move |_, status| {
-                                let hovered = matches!(status, button::Status::Hovered);
-                                button::Style {
-                                    background: Some(Background::Color(if hovered {
-                                        bg_hover
-                                    } else {
-                                        bg_thought
-                                    })),
-                                    text_color: text_secondary,
-                                    border: Border {
-                                        radius: 12.0.into(),
-                                        width: 1.0,
-                                        color: border_subtle,
-                                    },
-                                    ..button::Style::default()
-                                }
+                            );
+                        } else if animate && steps.is_empty() {
+                            steps_col = steps_col.push(
+                                row![
+                                    crate::loading::spinner(pal, self.loading_phase, 4.0),
+                                    text(t(loc, "생각하는 중")).size(13.0).color(live_color),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            );
+                        }
+
+                        thinking_col = thinking_col.push(
+                            container(steps_col).padding(Padding {
+                                top: 2.0,
+                                right: 0.0,
+                                bottom: 2.0,
+                                left: 0.0,
                             }),
                         );
                     }
-                    content = content.push(header);
+                    content = content.push(thinking_col);
                 }
 
                 // 원격 PC·에이전트 도구 실행 및 진행 상태 카드
                 // 완료된 일반 웹 검색(Google Search)은 원본 앱과 동일하게 도구 배지를 숨긴다.
-                let live_tool_running =
-                    is_streaming_here && !self.remote_status.current_tool.is_empty();
                 let visible_tools: Vec<&crate::ipc::RemoteToolActivity> = if is_streaming_here {
                     msg.tool_activities.iter().collect()
                 } else {
@@ -1762,9 +1917,7 @@ impl App {
                         .filter(|act| !is_passive_web_search_activity(act))
                         .collect()
                 };
-                let show_status_text = !msg.status_text.is_empty()
-                    && (is_streaming_here || !is_passive_web_search_status(&msg.status_text));
-                let has_tools = live_tool_running || !visible_tools.is_empty() || show_status_text;
+                let has_tools = live_tool_running || !visible_tools.is_empty();
                 if has_tools {
                     let blocked_count = visible_tools.iter().filter(|a| a.policy_blocked).count();
                     let has_policy_blocked = blocked_count > 0;
@@ -1808,8 +1961,6 @@ impl App {
                                 }
                             }
                         }
-                    } else if show_status_text {
-                        truncate_single_line(msg.status_text.trim(), 52)
                     } else if live_tool_running {
                         truncate_single_line(self.remote_status.current_tool.trim(), 52)
                     } else {
@@ -2071,14 +2222,6 @@ impl App {
                                 .wrapping(text::Wrapping::WordOrGlyph),
                             );
                         }
-                        if show_status_text {
-                            activity_col = activity_col.push(
-                                text(msg.status_text.trim())
-                                    .size(12.5)
-                                    .color(text_secondary)
-                                    .wrapping(text::Wrapping::WordOrGlyph),
-                            );
-                        }
                         let activity_card = container(activity_col)
                             .padding([10, 14])
                             .width(Fill)
@@ -2250,54 +2393,17 @@ impl App {
                     content = content.push(sub_section);
                 }
 
-                if msg.thoughts_expanded && !msg.thoughts.is_empty() {
-                    let sel_color = Color::from_rgba(
-                        pal.accent.r,
-                        pal.accent.g,
-                        pal.accent.b,
-                        if pal.is_dark { 0.34 } else { 0.24 },
-                    );
-                    let thought_box = container(
-                        selectable_text(&msg.thoughts, self.text_selection.clone(), sel_color)
-                            .size(13)
-                            .line_height(text::LineHeight::Relative(1.58))
-                            .color(text_secondary)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    )
-                    .padding([12, 16])
-                    .width(Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(bg_thought)),
-                        border: Border {
-                            radius: 12.0.into(),
-                            width: 1.0,
-                            color: border_subtle,
-                        },
-                        ..container::Style::default()
-                    });
-                    content = content.push(thought_box);
-                }
+                let active_awaiting_input = msg.awaiting_input && is_last && msg.ask.is_none();
+                let has_action_card = active_awaiting_input || !msg.action_cards.is_empty();
 
                 let has_body = !msg.raw_text.is_empty()
                     || !msg.generated_images.is_empty()
                     || !msg.artifacts.is_empty()
                     || msg.follow_up.is_some()
-                    || msg.elicitations.is_some();
+                    || msg.elicitations.is_some()
+                    || has_action_card;
 
-                if !has_body && is_streaming_here {
-                    let waiting_msg = if live_tool_running || !visible_tools.is_empty() {
-                        t(loc, "원격 PC 실행 결과를 정리하는 중...")
-                    } else {
-                        t(loc, "생각하는 중...")
-                    };
-                    content = content.push(crate::loading::inline(
-                        pal,
-                        self.loading_phase,
-                        waiting_msg,
-                        14.0,
-                        text_secondary,
-                    ));
-                } else if has_body {
+                if has_body {
                     if (!msg.raw_text.is_empty() && !msg.ask_shows_all_text)
                         || !msg.generated_images.is_empty()
                         || !msg.artifacts.is_empty()
@@ -2323,6 +2429,52 @@ impl App {
                         content = content.push(md_view);
                     }
                     content = content.push(self.view_past_ask_card(idx));
+
+                    if has_action_card {
+                        let title_label = if active_awaiting_input {
+                            t(loc, "답변 대기 중")
+                        } else {
+                            t(loc, "작업 카드")
+                        };
+                        let body_label = if active_awaiting_input {
+                            t(loc, "계속하려면 답변을 입력해 주세요.")
+                        } else {
+                            t(loc, "이 턴에 작업 카드가 포함되어 있습니다.")
+                        };
+                        let card_col = column![
+                            row![
+                                Icon::Flag.view(16.0, text_muted),
+                                text(title_label)
+                                    .size(14.0)
+                                    .font(font_semibold())
+                                    .color(text_primary),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            text(body_label)
+                                .size(13.5)
+                                .line_height(text::LineHeight::Relative(1.5))
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(8)
+                        .width(Fill);
+
+                        content = content.push(
+                            container(card_col)
+                                .padding([14, 16])
+                                .width(Fill)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(bg_thought)),
+                                    border: Border {
+                                        radius: 14.0.into(),
+                                        width: 1.0,
+                                        color: border_subtle,
+                                    },
+                                    ..container::Style::default()
+                                }),
+                        );
+                    }
 
                     if let Some(fu) = &msg.follow_up {
                         let sel_color = Color::from_rgba(

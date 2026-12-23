@@ -826,3 +826,46 @@ func TestSlowRegisterDoesNotBlockPresenceLoop(t *testing.T) {
 	cancel()
 	wg.Wait()
 }
+
+func TestRunSessionLoopNotifiesConversationUpdatedWithSessionID(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d := &Daemon{
+		cfg:            &config.Config{DeviceID: "DEV-TEST", DeviceName: "TestBox"},
+		activeSessions: make(map[string]*sessionEntry),
+		lastHintProbe:  make(map[string]time.Time),
+		subscribers:    make(map[chan robin.ToolExecEvent]struct{}),
+		sessionRunner: func(sCtx context.Context, routingKey, routingToken string, hooks robin.SessionHooks) error {
+			if hooks.OnToolCallStart != nil {
+				hooks.OnToolCallStart()
+			}
+			if hooks.OnToolCallEnd != nil {
+				hooks.OnToolCallEnd()
+			}
+			return nil
+		},
+	}
+
+	evCh, unsub := d.SubscribeRemoteEvents()
+	defer unsub()
+
+	entry := &sessionEntry{id: 1, startedAt: time.Now()}
+	d.activeSessions["c_tool_done"] = entry
+	d.runSessionLoop(ctx, ctx, "c_tool_done", entry, "tok_1", false)
+
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Phase == "status_changed" && ev.ToolName == "conversations_updated" {
+				if ev.SessionID != "c_tool_done" {
+					t.Fatalf("conversations_updated session_id mismatch: got=%q want=%q", ev.SessionID, "c_tool_done")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for conversations_updated event")
+		}
+	}
+}

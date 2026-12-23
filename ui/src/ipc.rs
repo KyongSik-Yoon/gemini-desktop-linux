@@ -742,6 +742,15 @@ pub struct ElicitationsGroup {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ActionCard {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct ResponseSegmentBreak {
     #[serde(default)]
     pub previous_segment_id: String,
@@ -820,6 +829,10 @@ pub struct ConversationTurn {
     #[serde(default)]
     pub elicitations: Option<ElicitationsGroup>,
     #[serde(default)]
+    pub action_cards: Vec<ActionCard>,
+    #[serde(default)]
+    pub awaiting_input: bool,
+    #[serde(default)]
     pub is_scheduled_run: bool,
     #[serde(default)]
     pub scheduled_title: String,
@@ -837,8 +850,6 @@ pub struct ConversationTurn {
     pub aborted: bool,
     #[serde(default)]
     pub timestamp_unix: i64,
-    #[serde(default)]
-    pub awaiting_input: bool,
     #[serde(default)]
     pub ask_question: Option<AskQuestionPrompt>,
 }
@@ -1027,6 +1038,13 @@ pub struct ChatStreamChunk {
     #[serde(default)]
     pub elicitations: Option<ElicitationsGroup>,
     #[serde(default)]
+    pub action_cards: Vec<ActionCard>,
+    #[serde(default)]
+    pub awaiting_input: bool,
+    /// 거짓이면 이 조각은 기다리는지를 말하지 않는다(`awaiting_input`을 믿지 않는다).
+    #[serde(default)]
+    pub has_task_state: bool,
+    #[serde(default)]
     pub target_device_name: String,
     #[serde(default)]
     pub title: String,
@@ -1042,8 +1060,6 @@ pub struct ChatStreamChunk {
     pub collapsed_browsers: Vec<CollapsedBrowserBlock>,
     #[serde(default)]
     pub done: bool,
-    #[serde(default)]
-    pub awaiting_input: bool,
     #[serde(default)]
     pub ask_question: Option<AskQuestionPrompt>,
 }
