@@ -764,6 +764,55 @@ fn 진행선이_켜지고_꺼져도_본문은_제자리다() {
     assert_eq!(top(&app), idle);
 }
 
+/// 입력창을 누르고 이미지를 붙여 넣은 뒤, 다시 누르지 않아도 이어서 칠 수 있다.
+#[test]
+fn 첨부가_붙고_빠져도_입력창_포커스가_남는다() {
+    use iced_test::core::{clipboard, mouse, renderer::Headless};
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    let size = Size::new(WINDOW.0, WINDOW.1);
+    let mut renderer = iced_test::futures::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        font_regular(),
+        14.0.into(),
+        Some("tiny-skia"),
+    ))
+    .expect("렌더러");
+    let image = std::path::PathBuf::from("/tmp/gemini-clipboard-test.png");
+    for in_chat in [false, true] {
+        let mut app = sample_app(ThemeMode::Light);
+        if in_chat {
+            sample_chat(&mut app);
+        }
+        let input = {
+            let settings = iced_test::core::Settings { default_font: font_regular(), ..Default::default() };
+            let mut sim = Simulator::with_size(settings, size, app.view(window::Id::unique()));
+            sim.find(iced_test::selector::id("composer-input")).expect("입력창").bounds()
+        };
+        let cursor = mouse::Cursor::Available(input.center());
+        let mut send = |app: &App, cache: Cache, events: Vec<iced::Event>| {
+            let mut ui = UserInterface::build(app.view(window::Id::unique()), size, cache, &mut renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(&events, cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+            let typed = messages.iter().any(|m| matches!(m, crate::Message::EditorAction(iced::widget::text_editor::Action::Edit(_))));
+            (ui.into_cache(), typed)
+        };
+        let typing = || iced_test::simulator::typewrite("a").collect::<Vec<_>>();
+
+        let (cache, typed) = send(&app, Cache::default(), typing());
+        assert!(!typed, "아직 누르지 않은 입력창");
+        let (cache, _) = send(&app, cache, iced_test::simulator::click().collect());
+
+        let _ = app.update(crate::Message::ClipboardImageRead { result: Ok(Some(image.clone())), fallback_to_editor: true });
+        assert_eq!(app.attached_files.len(), 1);
+        let (cache, typed) = send(&app, cache, typing());
+        assert!(typed, "이미지를 붙인 뒤 (대화 안: {in_chat})");
+
+        app.attached_files.clear();
+        let (_, typed) = send(&app, cache, typing());
+        assert!(typed, "첨부가 빠진 뒤 (대화 안: {in_chat})");
+    }
+}
+
 /// 검색 창에서 다시 찾는 동안에도 결과 목록은 제자리다.
 #[test]
 fn 검색_진행선이_켜지고_꺼져도_결과는_제자리다() {

@@ -16,6 +16,7 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 ### Fixes & Polish
 
+- **Keep Typing After Pasting an Image**: Pasting an image with Ctrl+V no longer takes the cursor out of the message box.
 - **No More Nudge When a Chat Reloads**: The thin loading line under the header pushed the page down by two pixels and let it snap back when it went away. The line now has its own reserved spot, so the text stays still. The results in the search window no longer move while a search runs, either.
 - **Travel Plans No Longer Go Missing**: Gemini sometimes puts a whole trip plan in one big card, and the app showed nothing in its place. The plan now appears in the answer as a day-by-day list with times, places, notes and how to get to the next stop. Place names in trip answers open Google Maps. If a card is of a kind the app cannot show yet, the answer says so. Map addresses such as `map_content/0` no longer flash by while an answer is being written.
 - **Next Steps at the End of an Answer**: Suggestions such as "Find dinner places nearby" are buttons again. They had turned into plain text stuck together on one line. Long meaningless `lmdx_content` addresses no longer show up in the middle of an answer while it is being written.
