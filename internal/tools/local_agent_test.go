@@ -327,6 +327,18 @@ func TestLocalAgentPersistedDelegatedSessionChecker(t *testing.T) {
 	}
 }
 
+func TestLocalAgentQuestionTellsTheParentHowToAnswer(t *testing.T) {
+	ex := newLocalAgentTestExecutor(t)
+	ex.SetLocalAgentRunner(func(context.Context, LocalAgentRequest) (LocalAgentResult, error) {
+		return LocalAgentResult{ConversationID: "c_ask", Text: "Which folder?", StatusText: "Asking", AwaitingInput: true}, nil
+	})
+	res, err := ex.runLocalAgent(context.Background(), "c_parent", map[string]any{"prompt": "job"})
+	status, _ := res["status"].(string)
+	if err != nil || res["awaiting_input"] != true || res["response"] != "Which folder?" || !strings.Contains(status, "conversation_id") {
+		t.Fatalf("the question and how to answer it must reach the parent: %+v err=%v", res, err)
+	}
+}
+
 func TestLocalAgentBusyResultMapsToBusyResponse(t *testing.T) {
 	ex := newLocalAgentTestExecutor(t)
 	var calls int

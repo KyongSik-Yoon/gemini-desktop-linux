@@ -34,6 +34,7 @@ type LocalAgentResult struct {
 	TimedOut       bool
 	StillRunning   bool
 	Busy           bool
+	AwaitingInput  bool // 도우미가 질문을 하고 멈췄다. Text에 질문이 있다.
 }
 
 type LocalAgentRunner func(ctx context.Context, req LocalAgentRequest) (LocalAgentResult, error)
@@ -202,7 +203,10 @@ func (e *Executor) runLocalAgent(ctx context.Context, sessionID string, args map
 	if res.StillRunning {
 		out["still_running"] = true
 	}
-	if res.StatusText != "" && (res.Text == "" || res.TimedOut || res.StillRunning) {
+	if res.AwaitingInput {
+		out["awaiting_input"] = true
+		out["status"] = "The worker asked a question and stopped. Answer it by calling delegate_task with this conversation_id and your answer as the prompt; ask the user first if you do not know."
+	} else if res.StatusText != "" && (res.Text == "" || res.TimedOut || res.StillRunning) {
 		out["status"] = res.StatusText
 	}
 	return out, nil
