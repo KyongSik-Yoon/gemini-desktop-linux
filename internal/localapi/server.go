@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,17 +54,110 @@ type Server struct {
 	vegaTasksCache   ttlCache[*proto.ListVegaTasksResult]
 	vegaRunsCache    ttlCache[*proto.ListVegaTaskRunsResult]
 
+	baseCtxMu sync.RWMutex
+	baseCtx   context.Context
+
+	streamsMu     sync.Mutex
+	nextStreamID  uint64
+	activeStreams map[uint64]*activeChatStream
+
 	// 테스트에서 조기 EOF 턴 복구 폴링 간격을 단축할 때 사용한다(0이면 기본 800ms).
 	eofRecoverDelay time.Duration
+
+	detachedStreamLimit time.Duration
+}
+
+const defaultDetachedStreamLimit = time.Hour
+
+type activeChatStream struct {
+	convID string
+	reqID  string
+	cancel context.CancelFunc
+}
+
+func (s *Server) serverContext() context.Context {
+	s.baseCtxMu.RLock()
+	ctx := s.baseCtx
+	s.baseCtxMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (s *Server) registerChatStream(convID string, cancel context.CancelFunc) uint64 {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	s.nextStreamID++
+	id := s.nextStreamID
+	if s.activeStreams == nil {
+		s.activeStreams = make(map[uint64]*activeChatStream)
+	}
+	s.activeStreams[id] = &activeChatStream{convID: strings.TrimSpace(convID), cancel: cancel}
+	return id
+}
+
+func (s *Server) setChatStreamIDs(id uint64, convID, reqID string) {
+	if id == 0 {
+		return
+	}
+	convID = strings.TrimSpace(convID)
+	reqID = strings.TrimSpace(reqID)
+	if convID == "" && reqID == "" {
+		return
+	}
+	s.streamsMu.Lock()
+	if st, ok := s.activeStreams[id]; ok {
+		if convID != "" && st.convID != convID {
+			st.convID = convID
+		}
+		if reqID != "" && st.reqID != reqID {
+			st.reqID = reqID
+		}
+	}
+	s.streamsMu.Unlock()
+}
+
+func (s *Server) unregisterChatStream(id uint64) {
+	if id == 0 {
+		return
+	}
+	s.streamsMu.Lock()
+	delete(s.activeStreams, id)
+	s.streamsMu.Unlock()
+}
+
+func (s *Server) cancelChatStreams(convID, reqID string) {
+	convID = strings.TrimSpace(convID)
+	reqID = strings.TrimSpace(reqID)
+	if convID == "" {
+		return
+	}
+	s.streamsMu.Lock()
+	var cancels []context.CancelFunc
+	for _, st := range s.activeStreams {
+		if st.convID != convID || st.cancel == nil {
+			continue
+		}
+		if reqID != "" && st.reqID != "" && st.reqID != reqID {
+			continue
+		}
+		cancels = append(cancels, st.cancel)
+	}
+	s.streamsMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Server {
 	s := &Server{
-		cfg:      cfg,
-		robinCli: robinCli,
-		sockPath: sockPath,
-		store:    newWorkspaceStore(),
-		imgCache: newImageCache(64<<20, 128, 10*time.Minute),
+		cfg:           cfg,
+		robinCli:      robinCli,
+		sockPath:      sockPath,
+		store:         newWorkspaceStore(),
+		imgCache:      newImageCache(64<<20, 128, 10*time.Minute),
+		activeStreams: make(map[uint64]*activeChatStream),
 	}
 	s.cards = newSubagentCards(s.store, s.latestTurn)
 	mux := http.NewServeMux()
@@ -135,6 +229,9 @@ func NewServer(cfg *config.Config, robinCli *robin.Client, sockPath string) *Ser
 
 // Serve는 Unix 도메인 소켓을 바인딩하고 ctx가 취소될 때까지 요청을 처리한다.
 func (s *Server) Serve(ctx context.Context) error {
+	s.baseCtxMu.Lock()
+	s.baseCtx = ctx
+	s.baseCtxMu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(s.sockPath), 0o700); err != nil {
 		return fmt.Errorf("소켓 디렉터리 생성 실패: %w", err)
 	}
@@ -1149,6 +1246,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 	if !s.requireRobinClient(w) {
 		return
 	}
+	s.cancelChatStreams(convID, "")
 	if err := s.robinCli.DeleteConversation(r.Context(), convID); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
@@ -1178,6 +1276,7 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 	// 서버는 임시 대화의 중단 요청에 성공이라고 답하고도 하던 일을 계속한다. 그래서 이 PC의 도구부터 끊고,
 	// 서버가 정말 멈추는 보통 대화만 다시 받는다. 그래야 휴대폰에서 이어 쓴 질문이 막히지 않는다.
 	// 부모와 도우미는 함께 멈춘다. 한쪽이 실패해도 다른 쪽은 멈춰야 한다.
+	s.cancelChatStreams(req.ConversationID, req.RequestID)
 	var wg sync.WaitGroup
 	var helperErr error
 	if s.remoteCtrl != nil {
@@ -1219,8 +1318,8 @@ func startSSE(w http.ResponseWriter) (func(event string, payload any) error, boo
 		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
 			return err
 		}
-		flusher.Flush()
-		return nil
+		// Flusher.Flush는 오류를 버린다. 이미 끊긴 앱에 보낸 것을 받은 것으로 세지 않도록 오류를 본다.
+		return http.NewResponseController(w).Flush()
 	}, true
 }
 
@@ -1282,121 +1381,219 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cards := s.cards.openStream(r.Context(), params.Temporary, func(parent string, subs []proto.SubagentActivity) error {
-		return writeSSE("chunk", proto.ChatStreamChunk{Type: "subagents", ConversationID: parent, Subagents: subs})
-	})
-	defer cards.close()
-	cards.note(params.ConversationID, "")
-	startedUnix := time.Now().Unix()
-	var lastState int32
-	var prevSentText, prevSentThoughts string
-	final, err := s.robinCli.StreamQuery(r.Context(), params, func(chunk proto.ChatStreamChunk) error {
-		if chunk.CompletenessState != 0 {
-			lastState = chunk.CompletenessState
+	var sseMu sync.Mutex
+	sseClosed := false
+	abortable := false
+	safeWriteSSE := func(event string, payload any) error {
+		sseMu.Lock()
+		defer sseMu.Unlock()
+		if sseClosed {
+			return context.Canceled
 		}
-		if proactiveLocal && !proactiveStarted && strings.TrimSpace(chunk.ConversationID) != "" {
-			proactiveStarted = true
-			s.remoteCtrl.EnsureProactiveSession(chunk.ConversationID)
+		if r.Context().Err() != nil {
+			sseClosed = true
+			return r.Context().Err()
 		}
-		if len(chunk.Subagents) > 0 {
-			parentID := strings.TrimSpace(chunk.ConversationID)
+		if err := writeSSE(event, payload); err != nil {
+			sseClosed = true
+			return err
+		}
+		if event == "chunk" {
+			if ch, ok := payload.(proto.ChatStreamChunk); ok &&
+				strings.TrimSpace(ch.ConversationID) != "" &&
+				strings.TrimSpace(ch.RequestID) != "" {
+				abortable = true
+			}
+		}
+		return nil
+	}
+
+	var streamCtx context.Context
+	var cancelStream context.CancelFunc
+	var streamID uint64
+	if params.Temporary {
+		streamCtx, cancelStream = context.WithCancel(r.Context())
+	} else {
+		streamCtx, cancelStream = context.WithCancel(s.serverContext())
+		streamID = s.registerChatStream(params.ConversationID, cancelStream)
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		defer cancelStream()
+		defer s.unregisterChatStream(streamID)
+		registeredConvID := strings.TrimSpace(params.ConversationID)
+		registeredReqID := ""
+		defer func() {
+			if rec := recover(); rec != nil {
+				fmt.Printf("[localapi] chat/stream 패닉 복구 (conv=%s, panic=%v)\n%s\n", registeredConvID, rec, debug.Stack())
+				_ = safeWriteSSE("error", map[string]string{"error": "internal error"})
+			}
+		}()
+
+		cards := s.cards.openStream(streamCtx, params.Temporary, func(parent string, subs []proto.SubagentActivity) error {
+			_ = safeWriteSSE("chunk", proto.ChatStreamChunk{Type: "subagents", ConversationID: parent, Subagents: subs})
+			return nil
+		})
+		defer cards.close()
+		cards.note(params.ConversationID, "")
+		startedUnix := time.Now().Unix()
+		var lastState int32
+		var prevSentText, prevSentThoughts string
+		final, err := s.robinCli.StreamQuery(streamCtx, params, func(chunk proto.ChatStreamChunk) error {
+			if err := streamCtx.Err(); err != nil {
+				return err
+			}
+			if chunk.CompletenessState != 0 {
+				lastState = chunk.CompletenessState
+			}
+			cid := strings.TrimSpace(chunk.ConversationID)
+			rid := strings.TrimSpace(chunk.RequestID)
+			if (cid != "" && cid != registeredConvID) || (rid != "" && rid != registeredReqID) {
+				if cid != "" {
+					registeredConvID = cid
+				}
+				if rid != "" {
+					registeredReqID = rid
+				}
+				s.setChatStreamIDs(streamID, registeredConvID, registeredReqID)
+			}
+			if proactiveLocal && !proactiveStarted && cid != "" {
+				proactiveStarted = true
+				s.remoteCtrl.EnsureProactiveSession(chunk.ConversationID)
+			}
+			if len(chunk.Subagents) > 0 {
+				parentID := cid
+				if parentID == "" {
+					parentID = strings.TrimSpace(params.ConversationID)
+				}
+				s.store.RecordSubagents(parentID, chunk.Subagents)
+			}
+			cards.note(chunk.ConversationID, chunk.RequestID)
+			wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
+			if werr := safeWriteSSE("chunk", wire); werr != nil {
+				sseMu.Lock()
+				canDetach := abortable && !params.Temporary
+				sseMu.Unlock()
+				if !canDetach {
+					cancelStream()
+					return werr
+				}
+			}
+			return nil
+		})
+		// 창을 닫아 연결이 끊긴 때에도 받은 질문은 남긴다. 다시 열었을 때 서버에는 질문이 없다.
+		if !params.Temporary && streamCtx.Err() == nil && final != nil && final.AskQuestion != nil {
+			s.store.SaveAskQuestion(final.ConversationID, final.RequestID, final.AskQuestion)
+		}
+		if err == nil && streamCtx.Err() != nil {
+			return
+		}
+		if err != nil {
+			convID := strings.TrimSpace(params.ConversationID)
+			reqID := ""
+			if final != nil {
+				if c := strings.TrimSpace(final.ConversationID); c != "" {
+					convID = c
+				}
+				reqID = strings.TrimSpace(final.RequestID)
+			}
+			if !params.Temporary && convID != "" && streamCtx.Err() == nil && robin.IsStreamEOFError(err) {
+				if recovered, ok := s.recoverChatTurnAfterEOF(streamCtx, convID, reqID, params.ParentRequestID, final); ok {
+					fmt.Printf("[localapi] chat/stream 조기 EOF 후 턴 재조회로 응답 복구 (conv=%s, req=%s)\n", convID, recovered.RequestID)
+					final = recovered
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			convIDForLog := strings.TrimSpace(params.ConversationID)
+			if final != nil && strings.TrimSpace(final.ConversationID) != "" {
+				convIDForLog = strings.TrimSpace(final.ConversationID)
+			}
+			fmt.Printf("[localapi] chat/stream 실패 (conv=%s, attachments=%d, err=%v)\n", convIDForLog, len(params.FilePaths)+len(params.Attachments), err)
+			if werr := safeWriteSSE("error", map[string]string{"error": err.Error()}); werr != nil && !errors.Is(werr, context.Canceled) {
+				fmt.Printf("[localapi] chat/stream error SSE 전송 실패 (conv=%s, err=%v)\n", convIDForLog, werr)
+			}
+			return
+		}
+		// 새 응답이 미디어·아티팩트·도구·첨부를 포함할 때만 미디어/라이브러리 캐시를 선택적으로 무효화한다.
+		hasMediaOrArtifact := len(params.FilePaths) > 0 ||
+			len(params.Attachments) > 0 ||
+			len(final.Artifacts) > 0 ||
+			len(final.ToolActivities) > 0 ||
+			strings.Contains(final.Text, "googleusercontent.com/image_generation_content/") ||
+			strings.Contains(final.Text, "immersive_entry_chip/")
+		if hasMediaOrArtifact {
+			s.invalidateMediaCache()
+			s.libraryCache.Invalidate()
+		}
+		if !params.Temporary && len(params.FilePaths) > 0 {
+			entries := make([]LibraryEntry, 0, len(params.FilePaths))
+			for _, fp := range params.FilePaths {
+				ext := strings.ToLower(filepath.Ext(fp))
+				kind := "file"
+				switch ext {
+				case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+					kind = "image"
+				case ".wav", ".mp3", ".m4a", ".ogg", ".flac":
+					kind = "audio"
+				}
+				entries = append(entries, LibraryEntry{
+					Kind:           kind,
+					Title:          filepath.Base(fp),
+					Path:           fp,
+					Preview:        params.Text,
+					ConversationID: final.ConversationID,
+				})
+			}
+			s.store.AddLibraryEntries(entries)
+		}
+		if len(final.Subagents) > 0 {
+			parentID := strings.TrimSpace(final.ConversationID)
 			if parentID == "" {
 				parentID = strings.TrimSpace(params.ConversationID)
 			}
-			s.store.RecordSubagents(parentID, chunk.Subagents)
+			s.store.RecordSubagents(parentID, final.Subagents)
 		}
-		cards.note(chunk.ConversationID, chunk.RequestID)
-		wire := compactStreamChunk(chunk, &prevSentText, &prevSentThoughts)
-		return writeSSE("chunk", wire)
-	})
-	// 창을 닫아 연결이 끊긴 때에도 받은 질문은 남긴다. 다시 열었을 때 서버에는 질문이 없다.
-	if !params.Temporary && final != nil && final.AskQuestion != nil {
-		s.store.SaveAskQuestion(final.ConversationID, final.RequestID, final.AskQuestion)
-	}
-	if err != nil {
-		convID := strings.TrimSpace(params.ConversationID)
-		reqID := ""
-		if final != nil {
-			if c := strings.TrimSpace(final.ConversationID); c != "" {
-				convID = c
+		// 연결이 먼저 닫혀 답이 아직 끝나지 않았으면 판단하지 않는다. 다시 열 때 저장된 턴으로 판단한다.
+		// 사용자의 답을 기다리며 멈춘 턴도 같다. 아직 보내지 않은 호출이 남아 있을 수 있다.
+		if s.remoteCtrl != nil && len(final.ToolActivities) > 0 && lastState != proto.CompletenessPartial && !final.AwaitingInput {
+			targetConvID := strings.TrimSpace(final.ConversationID)
+			if targetConvID == "" {
+				targetConvID = strings.TrimSpace(params.ConversationID)
 			}
-			reqID = strings.TrimSpace(final.RequestID)
+			s.remoteCtrl.AnnotateToolActivities(ToolTurn{
+				ConversationID: targetConvID,
+				DeviceID:       params.TargetDeviceID,
+				StartedUnix:    startedUnix,
+			}, final.ToolActivities)
 		}
-		if !params.Temporary && convID != "" && r.Context().Err() == nil && robin.IsStreamEOFError(err) {
-			if recovered, ok := s.recoverChatTurnAfterEOF(r.Context(), convID, reqID, params.ParentRequestID, final); ok {
-				fmt.Printf("[localapi] chat/stream 조기 EOF 후 턴 재조회로 응답 복구 (conv=%s, req=%s)\n", convID, recovered.RequestID)
-				final = recovered
-				err = nil
-			}
+		cards.note(final.ConversationID, final.RequestID)
+		final.Subagents = append(final.Subagents, cards.close()...)
+		if werr := safeWriteSSE("done", final); werr != nil && !errors.Is(werr, context.Canceled) {
+			fmt.Printf("[localapi] chat/stream done SSE 전송 실패 (conv=%s, err=%v)\n", final.ConversationID, werr)
 		}
-	}
-	if err != nil {
-		convIDForLog := strings.TrimSpace(params.ConversationID)
-		if final != nil && strings.TrimSpace(final.ConversationID) != "" {
-			convIDForLog = strings.TrimSpace(final.ConversationID)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-r.Context().Done():
+		sseMu.Lock()
+		sseClosed = true
+		detach := abortable && !params.Temporary
+		sseMu.Unlock()
+		if !detach {
+			cancelStream()
+			return
 		}
-		fmt.Printf("[localapi] chat/stream 실패 (conv=%s, attachments=%d, err=%v)\n", convIDForLog, len(params.FilePaths)+len(params.Attachments), err)
-		if werr := writeSSE("error", map[string]string{"error": err.Error()}); werr != nil {
-			fmt.Printf("[localapi] chat/stream error SSE 전송 실패 (conv=%s, err=%v)\n", convIDForLog, werr)
+		limitDur := s.detachedStreamLimit
+		if limitDur <= 0 {
+			limitDur = defaultDetachedStreamLimit
 		}
-		return
-	}
-	// 새 응답이 미디어·아티팩트·도구·첨부를 포함할 때만 미디어/라이브러리 캐시를 선택적으로 무효화한다.
-	hasMediaOrArtifact := len(params.FilePaths) > 0 ||
-		len(params.Attachments) > 0 ||
-		len(final.Artifacts) > 0 ||
-		len(final.ToolActivities) > 0 ||
-		strings.Contains(final.Text, "googleusercontent.com/image_generation_content/") ||
-		strings.Contains(final.Text, "immersive_entry_chip/")
-	if hasMediaOrArtifact {
-		s.invalidateMediaCache()
-		s.libraryCache.Invalidate()
-	}
-	if !params.Temporary && len(params.FilePaths) > 0 {
-		entries := make([]LibraryEntry, 0, len(params.FilePaths))
-		for _, fp := range params.FilePaths {
-			ext := strings.ToLower(filepath.Ext(fp))
-			kind := "file"
-			switch ext {
-			case ".png", ".jpg", ".jpeg", ".webp", ".gif":
-				kind = "image"
-			case ".wav", ".mp3", ".m4a", ".ogg", ".flac":
-				kind = "audio"
-			}
-			entries = append(entries, LibraryEntry{
-				Kind:           kind,
-				Title:          filepath.Base(fp),
-				Path:           fp,
-				Preview:        params.Text,
-				ConversationID: final.ConversationID,
-			})
-		}
-		s.store.AddLibraryEntries(entries)
-	}
-	if len(final.Subagents) > 0 {
-		parentID := strings.TrimSpace(final.ConversationID)
-		if parentID == "" {
-			parentID = strings.TrimSpace(params.ConversationID)
-		}
-		s.store.RecordSubagents(parentID, final.Subagents)
-	}
-	// 연결이 먼저 닫혀 답이 아직 끝나지 않았으면 판단하지 않는다. 다시 열 때 저장된 턴으로 판단한다.
-	// 사용자의 답을 기다리며 멈춘 턴도 같다. 아직 보내지 않은 호출이 남아 있을 수 있다.
-	if s.remoteCtrl != nil && len(final.ToolActivities) > 0 && lastState != proto.CompletenessPartial && !final.AwaitingInput {
-		targetConvID := strings.TrimSpace(final.ConversationID)
-		if targetConvID == "" {
-			targetConvID = strings.TrimSpace(params.ConversationID)
-		}
-		s.remoteCtrl.AnnotateToolActivities(ToolTurn{
-			ConversationID: targetConvID,
-			DeviceID:       params.TargetDeviceID,
-			StartedUnix:    startedUnix,
-		}, final.ToolActivities)
-	}
-	cards.note(final.ConversationID, final.RequestID)
-	final.Subagents = append(final.Subagents, cards.close()...)
-	if werr := writeSSE("done", final); werr != nil {
-		fmt.Printf("[localapi] chat/stream done SSE 전송 실패 (conv=%s, err=%v)\n", final.ConversationID, werr)
+		limit := time.AfterFunc(limitDur, cancelStream)
+		context.AfterFunc(streamCtx, func() { limit.Stop() })
 	}
 }
 

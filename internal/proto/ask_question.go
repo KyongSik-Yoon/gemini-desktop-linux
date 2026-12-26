@@ -101,7 +101,11 @@ func parseNumberedQuestions(lines []string) (questions []AskQuestionItem, start 
 		var options []string
 		for i > 0 && strings.HasPrefix(lines[i-1], "- ") {
 			i--
-			options = append(options, strings.TrimSpace(lines[i][2:]))
+			opt := strings.TrimSpace(lines[i][2:])
+			if opt == "" {
+				return nil, 0
+			}
+			options = append(options, opt)
 		}
 		if len(options) < 2 {
 			return nil, 0
@@ -118,7 +122,10 @@ func parseNumberedQuestions(lines []string) (questions []AskQuestionItem, start 
 			return nil, 0
 		}
 		want = number
-		prompt := strings.Join(append([]string{first}, lines[i+1:promptEnd]...), "\n")
+		prompt := strings.TrimSpace(strings.Join(append([]string{first}, lines[i+1:promptEnd]...), "\n"))
+		if prompt == "" {
+			return nil, 0
+		}
 		questions = append(questions, AskQuestionItem{Prompt: prompt, Options: options})
 		if number == 1 {
 			slices.Reverse(questions)
@@ -143,7 +150,7 @@ func parseSingleQuestion(lines []string) (questions []AskQuestionItem, start int
 			return nil, 0
 		}
 		i--
-		if number, option = numberedLine(lines[i]); number != want {
+		if number, option = numberedLine(lines[i]); number != want || option == "" {
 			return nil, 0
 		}
 		options[want-1] = option
@@ -155,7 +162,11 @@ func parseSingleQuestion(lines []string) (questions []AskQuestionItem, start int
 	if i == promptEnd {
 		return nil, 0
 	}
-	return []AskQuestionItem{{Prompt: strings.Join(lines[i:promptEnd], "\n"), Options: options}}, i
+	prompt := strings.TrimSpace(strings.Join(lines[i:promptEnd], "\n"))
+	if prompt == "" {
+		return nil, 0
+	}
+	return []AskQuestionItem{{Prompt: prompt, Options: options}}, i
 }
 
 func numberedLine(line string) (int, string) {
