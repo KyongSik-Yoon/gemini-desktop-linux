@@ -6076,6 +6076,12 @@ impl App {
             if is_done || ch.has_task_state {
                 last.awaiting_input = ch.awaiting_input;
             }
+            if is_done && ch.aborted {
+                last.aborted = true;
+                for sub in &mut last.subagents {
+                    sub.stop_with_parent();
+                }
+            }
             for act in &ch.tool_activities {
                 let exists = last.tool_activities.iter_mut().find(|existing| {
                     (!act.id.is_empty() && existing.id == act.id)
@@ -6908,6 +6914,7 @@ mod url_safety_tests {
             action_cards: Vec::new(),
             awaiting_input: false,
             has_task_state: false,
+            aborted: false,
             target_device_name: String::new(),
             title: String::new(),
             model: String::new(),
@@ -8666,6 +8673,24 @@ mod url_safety_tests {
             StreamEvent::Done(Box::new(dummy_chunk("", ""))),
         ));
         assert_eq!(app.conv_load_seq, seq_before_done + 1);
+    }
+
+    #[test]
+    fn a_turn_stopped_on_another_device_ends_as_stopped() {
+        for aborted in [false, true] {
+            let (mut app, _) = App::new(true);
+            app.is_streaming = true;
+            app.stream_seq = 1;
+            app.messages.push(ChatMessage::model(String::new(), String::new(), String::new()));
+            let progress = ChatStreamChunk { status_text: "명령을 기다리는 중".into(), ..dummy_chunk("", "") };
+            let _ = app.update(Message::StreamReceived(1, StreamEvent::Chunk(Box::new(progress))));
+            assert!(app.is_streaming && !app.messages[0].aborted);
+
+            let done = ChatStreamChunk { aborted, ..dummy_chunk("", "여기까지 했어요") };
+            let _ = app.update(Message::StreamReceived(1, StreamEvent::Done(Box::new(done))));
+            assert!(!app.is_streaming);
+            assert_eq!(app.messages[0].aborted, aborted);
+        }
     }
 
     #[test]

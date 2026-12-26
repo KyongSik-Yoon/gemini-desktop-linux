@@ -1060,6 +1060,9 @@ pub struct ChatStreamChunk {
     /// 거짓이면 이 조각은 기다리는지를 말하지 않는다(`awaiting_input`을 믿지 않는다).
     #[serde(default)]
     pub has_task_state: bool,
+    /// 이 앱이 아닌 곳에서 멈춘 답이다. 끝난 답(`done`)에만 온다.
+    #[serde(default)]
+    pub aborted: bool,
     #[serde(default)]
     pub target_device_name: String,
     #[serde(default)]
