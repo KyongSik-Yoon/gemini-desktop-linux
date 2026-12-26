@@ -428,11 +428,11 @@ func TestParentStoppedElsewhereStopsLocalAgents(t *testing.T) {
 				asked <- conversationID
 				return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{{RequestID: "r_p", Aborted: aborted}}}, nil
 			}
-			d.stopLocalAgentsIfAborted("c_parent") // 도는 도우미가 없으면 묻지도 않는다
+			d.settleFinishedTurn("c_parent") // 도는 도우미가 없으면 묻지도 않는다
 			if _, err := delegate(d, 30*time.Millisecond, tools.LocalAgentRequest{Prompt: "bg"}); err != nil {
 				t.Fatalf("시작 실패: %v", err)
 			}
-			d.stopLocalAgentsIfAborted("c_parent")
+			d.settleFinishedTurn("c_parent")
 			if id := <-asked; id != "c_parent" {
 				t.Fatalf("부모 대화를 봐야 함: %q", id)
 			}
@@ -488,9 +488,9 @@ func TestStopLocalAgentsEndsTheirRunningCommand(t *testing.T) {
 	}
 }
 
-func startBackgroundCommand(t *testing.T, d *Daemon, conv string) string {
+func startBackgroundCommand(t *testing.T, d *Daemon, conv, callID string) string {
 	t.Helper()
-	res := d.executor.ExecuteCall(context.Background(), tools.CallRequest{Name: "run_command", SessionID: conv, Args: map[string]any{
+	res := d.executor.ExecuteCall(context.Background(), tools.CallRequest{ID: callID, Name: "run_command", SessionID: conv, Args: map[string]any{
 		"command": "sleep 300 & wait", "WaitMsBeforeAsync": 50, "Cwd": t.TempDir(),
 	}}, false).Response
 	id, _ := res["command_id"].(string)
@@ -515,7 +515,7 @@ func TestStopLocalAgentsKillsTheirBackgroundCommands(t *testing.T) {
 			t.Fatalf("%s 시작 실패: %+v, err=%v", name, res, err)
 		}
 	}
-	mine, theirs := startBackgroundCommand(t, d, "c_mine"), startBackgroundCommand(t, d, "c_theirs")
+	mine, theirs := startBackgroundCommand(t, d, "c_mine", ""), startBackgroundCommand(t, d, "c_theirs", "")
 	if err := d.StopLocalAgents(context.Background(), "c_parent"); err != nil {
 		t.Fatal(err)
 	}
@@ -527,23 +527,105 @@ func TestStopLocalAgentsKillsTheirBackgroundCommands(t *testing.T) {
 	}
 }
 
-func TestTurnCompletedKeepsEarlierBackgroundCommands(t *testing.T) {
-	d := newTestLocalAgentDaemon(t, nil)
-	t.Cleanup(d.executor.Close)
-	var server, job string
+// completeTurn은 서버가 턴 끝을 알린 것처럼 만든다.
+func completeTurn(t *testing.T, d *Daemon, conv string) {
+	t.Helper()
 	d.sessionRunner = func(_ context.Context, _, _ string, hooks robin.SessionHooks) error {
-		server = startBackgroundCommand(t, d, "c_1")
-		hooks.OnToolEvent(robin.ToolExecEvent{SessionID: "c_1", Phase: "turn_completed"})
-		job = startBackgroundCommand(t, d, "c_1")
+		hooks.OnToolEvent(robin.ToolExecEvent{SessionID: conv, Phase: "turn_completed"})
 		return nil
 	}
-	d.runSessionLoop(t.Context(), t.Context(), "c_1", &sessionEntry{id: 1, refreshCh: make(chan struct{}, 1)}, "", true)
-	d.StopConversation("c_1")
-	d.ResumeConversation("c_1")
-	if got := commandStatus(d, "c_1", job); got != "completed" {
-		t.Fatalf("멈춘 턴의 명령이 끝나야 함: %v", got)
+	d.runSessionLoop(t.Context(), t.Context(), conv, &sessionEntry{id: 1, refreshCh: make(chan struct{}, 1)}, "", true)
+}
+
+func turnWithCall(callID string, aborted bool) proto.ConversationTurn {
+	return proto.ConversationTurn{
+		Aborted: aborted, CompletenessState: proto.CompletenessComplete, ToolActivities: []proto.RemoteToolActivity{{ID: callID}},
 	}
-	if got := commandStatus(d, "c_1", server); got != "running" {
-		t.Fatalf("끝난 턴이 켜 둔 명령은 계속 돌아야 함: %v", got)
+}
+
+// 휴대폰에서 멈추면 이 PC에는 턴이 끝났다는 신호만 온다.
+func TestTurnCompletedSettlesBackgroundCommands(t *testing.T) {
+	partial := turnWithCall("call_old", false)
+	partial.CompletenessState = proto.CompletenessPartial
+	type answer struct {
+		turns []proto.ConversationTurn
+		err   error
 	}
+	for _, tc := range []struct {
+		name    string
+		answers []answer // 물을 때마다 하나씩 쓰고, 마지막 것은 되풀이한다
+		want    string
+	}{
+		{"멈춘 턴", []answer{{turns: []proto.ConversationTurn{turnWithCall("call_old", true)}}}, "completed"},
+		{"정상으로 끝난 턴", []answer{{turns: []proto.ConversationTurn{turnWithCall("call_old", false)}}}, "running"},
+		{"묻는 사이 새 턴이 시작됨", []answer{{turns: []proto.ConversationTurn{turnWithCall("call_new", false), turnWithCall("call_old", true)}}}, "completed"},
+		{"묻는 사이 시작한 새 턴을 멈춤", []answer{{turns: []proto.ConversationTurn{turnWithCall("call_new", true), turnWithCall("call_old", false)}}}, "running"},
+		{"처음에는 못 읽음", []answer{{err: errors.New("offline")}, {turns: []proto.ConversationTurn{partial}}, {turns: []proto.ConversationTurn{turnWithCall("call_old", true)}}}, "completed"},
+		{"끝까지 못 읽음", []answer{{err: errors.New("offline")}}, "running"},
+		{"그 호출이 든 턴이 없음", []answer{{turns: []proto.ConversationTurn{turnWithCall("call_new", true)}}}, "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestLocalAgentDaemon(t, nil)
+			t.Cleanup(d.executor.Close)
+			asked, release := make(chan struct{}, 10), make(chan struct{})
+			n := 0
+			d.listTurnsFn = func(context.Context, string, int32, string) (*proto.ListConversationTurnsResult, error) {
+				asked <- struct{}{}
+				<-release
+				a := tc.answers[min(n, len(tc.answers)-1)]
+				n++
+				return &proto.ListConversationTurnsResult{Turns: a.turns}, a.err
+			}
+			old := startBackgroundCommand(t, d, "c_1", "call_old")
+			completeTurn(t, d, "c_1")
+			select {
+			case <-asked:
+			case <-time.After(3 * time.Second):
+				t.Fatal("서버에 턴이 멈췄는지 묻지 않음")
+			}
+			newer := startBackgroundCommand(t, d, "c_1", "call_new") // 답을 기다리는 사이에 새 턴이 켠 명령
+			close(release)
+			if tc.want == "completed" {
+				waitUntil(t, "멈춘 턴의 명령 끝남", func() bool { return commandStatus(d, "c_1", old) == "completed" })
+			} else {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if got := commandStatus(d, "c_1", old); got != tc.want {
+				t.Fatalf("끝난 턴의 명령 상태: got=%v want=%s", got, tc.want)
+			}
+			if got := commandStatus(d, "c_1", newer); got != "running" {
+				t.Fatalf("새 턴의 명령을 건드리면 안 됨: %v", got)
+			}
+			// 살려 둔 명령은 다음 턴을 멈춰도 계속 돈다.
+			d.StopConversation("c_1")
+			d.ResumeConversation("c_1")
+			if a, b := commandStatus(d, "c_1", old), commandStatus(d, "c_1", newer); a != tc.want || b != "completed" {
+				t.Fatalf("다음 턴을 멈춘 뒤: 끝난 턴=%v(want %s) 멈춘 턴=%v", a, tc.want, b)
+			}
+		})
+	}
+}
+
+func TestTurnCompletedAsksServerOnlyWhenCommandsRemain(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	t.Cleanup(d.executor.Close)
+	asked := make(chan string, 10)
+	d.listTurnsFn = func(_ context.Context, conv string, _ int32, _ string) (*proto.ListConversationTurnsResult, error) {
+		asked <- conv
+		return &proto.ListConversationTurnsResult{Turns: []proto.ConversationTurn{turnWithCall("call_1", false)}}, nil
+	}
+	expect := func(when string, want int) {
+		t.Helper()
+		completeTurn(t, d, "c_1")
+		time.Sleep(50 * time.Millisecond)
+		if got := len(asked); got != want {
+			t.Fatalf("%s: 서버에 물은 횟수 got=%d want=%d", when, got, want)
+		}
+	}
+	d.executor.ExecuteCall(context.Background(), tools.CallRequest{ID: "call_0", Name: "run_command", SessionID: "c_1", Args: map[string]any{"command": "true", "Cwd": t.TempDir()}}, false)
+	startBackgroundCommand(t, d, "c_2", "call_2")
+	expect("남은 명령 없음", 0)
+	startBackgroundCommand(t, d, "c_1", "call_1")
+	expect("남은 명령 있음", 1)
+	expect("이미 끝난 턴의 명령만 있음", 1)
 }

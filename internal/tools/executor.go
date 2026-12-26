@@ -106,6 +106,7 @@ type bgProcess struct {
 	mu         sync.Mutex
 	id         string
 	conv       string // 명령을 시작한 대화
+	callID     string // 명령을 시작한 도구 호출
 	turnDone   bool   // 명령을 시작한 턴이 끝났다. Executor.procMu로 지킨다.
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
@@ -159,6 +160,12 @@ func (p *bgProcess) kill() {
 	if !p.exited {
 		killProcessGroup(p.cmd)
 	}
+}
+
+func (p *bgProcess) alive() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.exited
 }
 
 // Close는 실행 중인 모든 백그라운드 프로세스 그룹을 종료하고 정리한다.
@@ -605,7 +612,7 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 	} else if cleanName == "ui_control" || cua.IsGranularTool(cleanName) {
 		out, attachments, uiState, err = e.runComputerUse(ctx, call.SessionID, cleanName, call.Args, skipPostScreenshot)
 	} else {
-		out, attachments, uiState, err = e.dispatch(ctx, call.SessionID, cleanName, call.Args)
+		out, attachments, uiState, err = e.dispatch(ctx, call.SessionID, call.ID, cleanName, call.Args)
 	}
 	if cause := context.Cause(ctx); errors.Is(cause, computeruse.ErrStopped) {
 		err = cause
@@ -620,10 +627,10 @@ func (e *Executor) ExecuteCall(ctx context.Context, call CallRequest, skipPostSc
 	return res
 }
 
-func (e *Executor) dispatch(ctx context.Context, conv, name string, args map[string]any) (map[string]any, []scotty.BlobAttachment, string, error) {
+func (e *Executor) dispatch(ctx context.Context, conv, callID, name string, args map[string]any) (map[string]any, []scotty.BlobAttachment, string, error) {
 	switch name {
 	case "run_command":
-		r, err := e.toolRunCommand(ctx, conv, args)
+		r, err := e.toolRunCommand(ctx, conv, callID, args)
 		return r, nil, "", err
 	case "command_status":
 		r, err := e.toolCommandStatus(ctx, args)
@@ -720,7 +727,7 @@ func (e *Executor) defaultWorkDir(args map[string]any) string {
 	return d
 }
 
-func (e *Executor) toolRunCommand(ctx context.Context, conv string, args map[string]any) (map[string]any, error) {
+func (e *Executor) toolRunCommand(ctx context.Context, conv, callID string, args map[string]any) (map[string]any, error) {
 	cmdStr := strArg(args, "command", "CommandLine")
 	if cmdStr == "" {
 		return nil, fmt.Errorf("command 파라미터가 비어 있습니다")
@@ -757,6 +764,7 @@ func (e *Executor) toolRunCommand(ctx context.Context, conv string, args map[str
 	proc := &bgProcess{
 		id:     newShortID(),
 		conv:   conv,
+		callID: callID,
 		cmd:    cmd,
 		stdin:  stdin,
 		stdout: newCappedBuffer(maxBgOutputBytes),

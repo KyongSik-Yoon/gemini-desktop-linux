@@ -127,7 +127,7 @@ func TestStopConversationRacesWithBackgrounding(t *testing.T) {
 // 중지가 명령을 목록에 올리기 직전에 오면 중지는 그 명령을 못 본다. 그때 시간도 다 됐으면 호출이 스스로 끝내야 한다.
 func TestCancelledRunCommandIsNeverBackgrounded(t *testing.T) {
 	ex := newStopTestExecutor(t)
-	if res, err := ex.toolRunCommand(timerWinsContext{context.Background()}, "c_1", map[string]any{"command": "sleep 300", "timeout_ms": 1}); err == nil {
+	if res, err := ex.toolRunCommand(timerWinsContext{context.Background()}, "c_1", "", map[string]any{"command": "sleep 300", "timeout_ms": 1}); err == nil {
 		t.Errorf("끊긴 호출이 뒤로 넘어갔습니다: %v", res["status"])
 	}
 	assertNoCommandsRunning(t, ex)

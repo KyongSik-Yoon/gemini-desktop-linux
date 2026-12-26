@@ -80,14 +80,30 @@ func (e *Executor) ResumeConversation(conv string) {
 	delete(e.stops.held, conv)
 }
 
-// FinishTurn은 대화의 턴이 끝났다고 서버가 알릴 때 부른다. 그 턴이 켜 둔 명령은 다음 턴을 멈춰도 계속 돈다.
-// 도구 호출에는 턴 번호가 없어 이 신호가 유일한 경계다. 신호를 놓치면 그 명령은 다음 중지 때 함께 끝난다.
-func (e *Executor) FinishTurn(conv string) {
+// FinishedCommand는 끝난 턴이 켜 두어 아직 도는 명령이다.
+type FinishedCommand struct {
+	CallID string // 명령을 시작한 도구 호출. 서버의 턴 기록과 짝을 맞춘다.
+	proc   *bgProcess
+}
+
+// Kill은 명령을 프로세스 그룹째 끝낸다.
+func (c FinishedCommand) Kill() { c.proc.kill() }
+
+// FinishTurn은 대화의 턴이 끝났다고 서버가 알릴 때 부르고, 그 턴이 켜 둔 채 아직 도는 명령을 돌려준다.
+// 그 명령은 다음 턴을 멈춰도 계속 돈다. 사용자가 멈춰서 끝난 턴이면 부른 쪽이 Kill로 끝낸다.
+// 이 PC가 받는 신호 가운데 턴의 경계는 이것뿐이다. 신호를 놓치면 그 명령은 다음 중지 때 함께 끝난다.
+func (e *Executor) FinishTurn(conv string) []FinishedCommand {
 	e.procMu.Lock()
 	defer e.procMu.Unlock()
+	var left []FinishedCommand
 	for _, p := range e.procs {
-		if p.conv == conv {
-			p.turnDone = true
+		if p.conv != conv || p.turnDone {
+			continue
+		}
+		p.turnDone = true
+		if p.alive() {
+			left = append(left, FinishedCommand{CallID: p.callID, proc: p})
 		}
 	}
+	return left
 }
