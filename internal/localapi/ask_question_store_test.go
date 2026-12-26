@@ -898,7 +898,7 @@ func TestChatAbortOlderRequestIDDoesNotCancelNewerStream(t *testing.T) {
 			_, _ = pw.Write(askStreamFrame(2, ids2))
 			select {
 			case <-releaseStream2:
-				_, _ = pw.Write(askStreamFrame(1, askAnswer(2, "newer reply")))
+				_, _ = pw.Write(askStreamFrame(1, askAnswerState(2, "newer reply", proto.CompletenessComplete)))
 				_ = pw.Close()
 			case <-req.Context().Done():
 				close(stream2Canceled)

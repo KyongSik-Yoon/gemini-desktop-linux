@@ -1809,6 +1809,7 @@ type ChatStreamChunk struct {
 	ModelDisplayName  string                  `json:"model_display_name,omitempty"`
 	BardModeID        string                  `json:"bard_mode_id,omitempty"`
 	CompletenessState int32                   `json:"completeness_state,omitempty"`
+	Aborted           bool                    `json:"aborted,omitempty"` // 저장된 턴으로 끝을 확인했을 때만 채운다
 	MemorySaved       bool                    `json:"memory_saved,omitempty"`
 	SegmentBreaks     []ResponseSegmentBreak  `json:"segment_breaks,omitempty"`
 	CollapsedBrowsers []CollapsedBrowserBlock `json:"collapsed_browsers,omitempty"`

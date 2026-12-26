@@ -63,6 +63,7 @@ type Server struct {
 
 	// 테스트에서 조기 EOF 턴 복구 폴링 간격을 단축할 때 사용한다(0이면 기본 800ms).
 	eofRecoverDelay time.Duration
+	turnWait        turnWaitTiming
 
 	detachedStreamLimit time.Duration
 }
@@ -1441,7 +1442,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		startedUnix := time.Now().Unix()
 		var lastState int32
 		var prevSentText, prevSentThoughts string
-		final, err := s.robinCli.StreamQuery(streamCtx, params, func(chunk proto.ChatStreamChunk) error {
+		onChunk := func(chunk proto.ChatStreamChunk) error {
 			if err := streamCtx.Err(); err != nil {
 				return err
 			}
@@ -1482,7 +1483,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			return nil
-		})
+		}
+		final, err := s.robinCli.StreamQuery(streamCtx, params, onChunk)
 		// 창을 닫아 연결이 끊긴 때에도 받은 질문은 남긴다. 다시 열었을 때 서버에는 질문이 없다.
 		if !params.Temporary && streamCtx.Err() == nil && final != nil && final.AskQuestion != nil {
 			s.store.SaveAskQuestion(final.ConversationID, final.RequestID, final.AskQuestion)
@@ -1517,6 +1519,18 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 				fmt.Printf("[localapi] chat/stream error SSE 전송 실패 (conv=%s, err=%v)\n", convIDForLog, werr)
 			}
 			return
+		}
+		// 임시 대화는 서버에 턴이 남지 않아 물어볼 수 없다.
+		if !params.Temporary && streamLeftTurnRunning(final) {
+			// 앱이 떠나면 알릴 곳이 없으므로 그만 지켜본다. 다시 열면 저장된 턴을 읽는다.
+			waitCtx, stopWait := context.WithCancel(streamCtx)
+			defer stopWait()
+			defer context.AfterFunc(r.Context(), stopWait)()
+			final = s.waitTurnEnd(waitCtx, final, onChunk)
+			if streamCtx.Err() != nil {
+				return
+			}
+			lastState = final.CompletenessState
 		}
 		// 새 응답이 미디어·아티팩트·도구·첨부를 포함할 때만 미디어/라이브러리 캐시를 선택적으로 무효화한다.
 		hasMediaOrArtifact := len(params.FilePaths) > 0 ||
@@ -1631,11 +1645,13 @@ func (s *Server) recoverChatTurnAfterEOF(
 			len(turn.ActionCards) > 0 ||
 			turn.FollowUp != nil ||
 			turn.Elicitations != nil ||
-			turn.AwaitingInput
+			turn.AwaitingInput ||
+			turn.Aborted ||
+			turn.CompletenessState == proto.CompletenessPartial // 아직 도는 턴이다. 끝날 때까지는 waitTurnEnd가 기다린다
 		if !hasPayload {
 			continue
 		}
-		if base != nil && len(turn.ModelText) < len(base.Text) && strings.TrimSpace(turn.ModelText) == "" {
+		if base != nil && turn.CompletenessState != proto.CompletenessPartial && len(turn.ModelText) < len(base.Text) && strings.TrimSpace(turn.ModelText) == "" {
 			continue
 		}
 		return mergeRecoveredTurn(base, convID, turn), true
@@ -1735,6 +1751,10 @@ func mergeRecoveredTurn(base *proto.ChatStreamChunk, convID string, turn proto.C
 	if turn.Elicitations != nil {
 		out.Elicitations = turn.Elicitations
 	}
+	if turn.CompletenessState != 0 {
+		out.CompletenessState = turn.CompletenessState
+	}
+	out.Aborted = turn.Aborted
 	out.AwaitingInput = turn.AwaitingInput
 	if turn.AskQuestion != nil {
 		out.AskQuestion = turn.AskQuestion
