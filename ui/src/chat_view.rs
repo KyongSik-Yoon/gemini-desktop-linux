@@ -54,6 +54,161 @@ pub(crate) fn format_error_banner_text(err: &str) -> Cow<'_, str> {
     }
 }
 
+pub(crate) struct ActionCardDisplay {
+    pub(crate) title: String,
+    pub(crate) description: String,
+    pub(crate) details_label: String,
+    pub(crate) details_body: String,
+}
+
+fn non_empty_trimmed(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn latest_action_card_tool(msg: &ChatMessage) -> Option<&crate::ipc::RemoteToolActivity> {
+    msg.tool_activities
+        .iter()
+        .rev()
+        .find(|a| !a.policy_blocked)
+        .or_else(|| msg.tool_activities.last())
+}
+
+pub(crate) fn resolve_action_card_display(
+    msg: &ChatMessage,
+    active_awaiting_input: bool,
+    loc: Locale,
+) -> ActionCardDisplay {
+    let primary_card = msg.primary_action_card();
+    let card_title = primary_card.and_then(|c| non_empty_trimmed(&c.title));
+    let card_desc = primary_card.and_then(|c| non_empty_trimmed(&c.description));
+    let card_details_label = primary_card.and_then(|c| non_empty_trimmed(&c.details_label));
+    let card_details_body = primary_card.and_then(|c| non_empty_trimmed(&c.details_body));
+
+    let use_tool_fallback = active_awaiting_input && primary_card.is_some();
+    let status = use_tool_fallback
+        .then(|| non_empty_trimmed(&msg.status_text))
+        .flatten();
+    let tool = use_tool_fallback
+        .then(|| latest_action_card_tool(msg))
+        .flatten();
+    let tool_name = tool.and_then(|a| {
+        non_empty_trimmed(&a.name).or_else(|| non_empty_trimmed(&a.tool_name))
+    });
+    let tool_action = tool.and_then(|a| non_empty_trimmed(&a.action));
+    let tool_summary = tool.and_then(|a| non_empty_trimmed(&a.summary));
+    let tool_explanation = tool.and_then(|a| non_empty_trimmed(&a.explanation));
+
+    let mut used_tool_name = false;
+    let title = if let Some(v) = card_title {
+        v.to_string()
+    } else if let Some(v) = status {
+        v.to_string()
+    } else if let Some(v) = tool_name {
+        used_tool_name = true;
+        v.to_string()
+    } else if active_awaiting_input {
+        t(loc, "답변 대기 중").to_string()
+    } else {
+        t(loc, "작업 카드").to_string()
+    };
+
+    let mut used_explanation = false;
+    let mut used_summary = false;
+
+    let mut description = if let Some(v) = card_desc {
+        v.to_string()
+    } else if use_tool_fallback {
+        let not_title = |opt: Option<&str>| -> Option<String> {
+            opt.filter(|s| *s != title).map(str::to_string)
+        };
+        if let Some(s) = not_title(status) {
+            s
+        } else if let Some(name) = not_title(tool_name) {
+            used_tool_name = true;
+            if let Some(expl) = not_title(tool_explanation).filter(|e| *e != name) {
+                used_explanation = true;
+                format!("{name} — {expl}")
+            } else if let Some(act) =
+                not_title(tool_action).filter(|a| !a.eq_ignore_ascii_case(&name))
+            {
+                format!("{name} ({act})")
+            } else {
+                name
+            }
+        } else if let Some(expl) = not_title(tool_explanation) {
+            used_explanation = true;
+            expl
+        } else if let Some(act) = not_title(tool_action) {
+            act
+        } else if tool_summary.is_some() {
+            String::new()
+        } else {
+            t(loc, "계속하려면 답변을 입력해 주세요.").to_string()
+        }
+    } else if active_awaiting_input {
+        t(loc, "계속하려면 답변을 입력해 주세요.").to_string()
+    } else {
+        t(loc, "이 턴에 작업 카드가 포함되어 있습니다.").to_string()
+    };
+
+    let details_body = if let Some(v) = card_details_body {
+        v.to_string()
+    } else if use_tool_fallback {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(name) = tool_name
+            && !used_tool_name
+            && name != title
+            && name != description
+        {
+            if let Some(sum) = tool_summary
+                && sum != name
+                && sum != title
+                && sum != description
+            {
+                used_summary = true;
+                parts.push(format!("{name}: {sum}"));
+            } else {
+                parts.push(name.to_string());
+            }
+        }
+        if let Some(expl) = tool_explanation
+            && !used_explanation
+            && expl != title
+            && expl != description
+            && !parts.iter().any(|p| p == expl)
+        {
+            parts.push(expl.to_string());
+        }
+        if let Some(sum) = tool_summary
+            && !used_summary
+            && sum != title
+            && sum != description
+            && !parts.iter().any(|p| p == sum)
+        {
+            parts.push(sum.to_string());
+        }
+        parts.join("\n")
+    } else {
+        String::new()
+    };
+
+    if description.is_empty() && details_body.is_empty() {
+        description = if active_awaiting_input {
+            t(loc, "계속하려면 답변을 입력해 주세요.").to_string()
+        } else {
+            t(loc, "이 턴에 작업 카드가 포함되어 있습니다.").to_string()
+        };
+    }
+
+    ActionCardDisplay {
+        title,
+        description,
+        details_label: card_details_label.unwrap_or("").to_string(),
+        details_body,
+    }
+}
+
 /// 도우미 묶음 전체의 모습. 하나라도 돌고 있으면 도는 중이다.
 fn subagents_look(subagents: &[SubagentActivity]) -> SubagentLook {
     let any = |look| subagents.iter().any(|sub| sub.look() == look);
@@ -2420,17 +2575,13 @@ impl App {
                     content = content.push(sub_section);
                 }
 
-                let has_running_subagent = !msg.subagents.is_empty()
-                    && subagents_look(&msg.subagents) == SubagentLook::Running;
                 let active_awaiting_input = msg.awaiting_input
                     && is_last
                     && !is_streaming_here
-                    && !has_running_subagent
                     && msg.ask.is_none();
                 let has_explicit_action_card = !msg.action_cards.is_empty();
-                let has_action_card = !is_streaming_here
-                    && !has_running_subagent
-                    && (active_awaiting_input || has_explicit_action_card);
+                let has_action_card =
+                    !is_streaming_here && (active_awaiting_input || has_explicit_action_card);
 
                 let has_body = !msg.raw_text.is_empty()
                     || !msg.generated_images.is_empty()
@@ -2467,96 +2618,142 @@ impl App {
                     content = content.push(self.view_past_ask_card(idx));
 
                     if has_action_card {
-                        let primary_card = msg
-                            .action_cards
-                            .iter()
-                            .find(|c| !c.title.is_empty() || !c.description.is_empty())
-                            .or_else(|| msg.action_cards.first());
-                        let title_label = primary_card
-                            .and_then(|c| (!c.title.is_empty()).then(|| c.title.clone()))
-                            .unwrap_or_else(|| {
-                                if active_awaiting_input {
-                                    t(loc, "답변 대기 중").to_string()
-                                } else {
-                                    t(loc, "작업 카드").to_string()
-                                }
-                            });
-                        let body_label = primary_card
-                            .and_then(|c| {
-                                (!c.description.is_empty()).then(|| c.description.clone())
-                            })
-                            .unwrap_or_else(|| {
-                                if active_awaiting_input {
-                                    t(loc, "계속하려면 답변을 입력해 주세요.").to_string()
-                                } else {
-                                    t(loc, "이 턴에 작업 카드가 포함되어 있습니다.").to_string()
-                                }
-                            });
+                        let primary_card = msg.primary_action_card();
+                        let display = resolve_action_card_display(msg, active_awaiting_input, loc);
                         let mut card_col = column![
                             row![
                                 Icon::Flag.view(16.0, text_muted),
-                                text(title_label)
+                                text(display.title)
                                     .size(14.0)
                                     .font(font_semibold())
                                     .color(text_primary),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
-                            text(body_label)
-                                .size(13.5)
-                                .line_height(text::LineHeight::Relative(1.5))
-                                .color(text_secondary)
-                                .wrapping(text::Wrapping::WordOrGlyph),
                         ]
                         .spacing(10)
                         .width(Fill);
 
-                        if let Some(details_body) = primary_card
-                            .and_then(|c| (!c.details_body.is_empty()).then_some(c.details_body.as_str()))
-                        {
-                            let preview = if details_body.chars().count() > 360 {
-                                let mut s: String = details_body.chars().take(360).collect();
-                                s.push_str("...");
-                                s
-                            } else {
-                                details_body.to_string()
-                            };
-                            let details_bg = pal.bg_composer;
+                        if !display.description.is_empty() {
                             card_col = card_col.push(
-                                container(
-                                    text(preview)
-                                        .size(12.5)
-                                        .line_height(text::LineHeight::Relative(1.45))
-                                        .color(text_secondary)
-                                        .wrapping(text::Wrapping::WordOrGlyph),
-                                )
-                                .padding([10, 12])
-                                .width(Fill)
-                                .style(move |_| container::Style {
-                                    background: Some(Background::Color(details_bg)),
-                                    border: Border {
-                                        radius: 10.0.into(),
-                                        width: 1.0,
-                                        color: border_subtle,
-                                    },
-                                    ..container::Style::default()
-                                }),
+                                text(display.description)
+                                    .size(13.5)
+                                    .line_height(text::LineHeight::Relative(1.5))
+                                    .color(text_secondary)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
                             );
                         }
 
-                        if has_explicit_action_card && active_awaiting_input {
+                        if !display.details_body.is_empty() {
+                            let is_long_details = display.details_body.chars().count() > 360
+                                || display.details_body.lines().count() > 8;
+                            if !display.details_label.is_empty() || is_long_details {
+                                let header_label = if !display.details_label.is_empty() {
+                                    display.details_label
+                                } else {
+                                    t(loc, "세부 정보").to_string()
+                                };
+                                let mut details_header = row![
+                                    text(header_label)
+                                        .size(12.0)
+                                        .font(font_medium())
+                                        .color(text_muted),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .width(Fill);
+                                if is_long_details {
+                                    let toggle_label = if msg.action_card_details_expanded {
+                                        t(loc, "접기")
+                                    } else {
+                                        t(loc, "전체 보기")
+                                    };
+                                    let chevron = if msg.action_card_details_expanded {
+                                        Icon::ChevronUp.view(14.0, text_muted)
+                                    } else {
+                                        Icon::ChevronDown.view(14.0, text_muted)
+                                    };
+                                    details_header = details_header
+                                        .push(space::horizontal())
+                                        .push(
+                                            button(
+                                                row![
+                                                    text(toggle_label)
+                                                        .size(11.5)
+                                                        .color(text_muted),
+                                                    chevron,
+                                                ]
+                                                .spacing(4)
+                                                .align_y(Alignment::Center),
+                                            )
+                                            .on_press(Message::ToggleActionCardDetails(idx))
+                                            .padding([2, 6])
+                                            .style(move |_, status| {
+                                                ghost_btn_style(status, bg_hover, text_secondary, 8.0)
+                                            }),
+                                        );
+                                }
+                                card_col = card_col.push(details_header);
+                            }
+
+                            let details_bg = pal.bg_composer;
+                            let details_text = text(display.details_body)
+                                .size(12.5)
+                                .line_height(text::LineHeight::Relative(1.45))
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph);
+                            let details_content: Element<'_, Message> =
+                                if is_long_details && !msg.action_card_details_expanded {
+                                    container(
+                                        scrollable(details_text)
+                                            .width(Fill)
+                                            .direction(scrollable::Direction::Vertical(
+                                                scrollable::Scrollbar::default()
+                                                    .width(5)
+                                                    .scroller_width(5)
+                                                    .spacing(4),
+                                            ))
+                                            .style(move |_, status| {
+                                                AppTheme::overflow_scrollable_style_with_fg(
+                                                    text_secondary,
+                                                    status,
+                                                )
+                                            }),
+                                    )
+                                    .max_height(220.0)
+                                    .width(Fill)
+                                    .into()
+                                } else {
+                                    details_text.into()
+                                };
+                            card_col = card_col.push(
+                                container(details_content)
+                                    .padding([10, 12])
+                                    .width(Fill)
+                                    .style(move |_| container::Style {
+                                        background: Some(Background::Color(details_bg)),
+                                        border: Border {
+                                            radius: 10.0.into(),
+                                            width: 1.0,
+                                            color: border_subtle,
+                                        },
+                                        ..container::Style::default()
+                                    }),
+                            );
+                        }
+
+                        if has_explicit_action_card
+                            && active_awaiting_input
+                            && !self.reply_target().0.is_empty()
+                        {
                             let cancel_label = primary_card
-                                .and_then(|c| (!c.cancel_label.is_empty()).then(|| c.cancel_label.clone()))
+                                .and_then(|c| non_empty_trimmed(&c.cancel_label))
+                                .map(str::to_string)
                                 .unwrap_or_else(|| t(loc, "취소").to_string());
-                            let cancel_reply = primary_card
-                                .and_then(|c| (!c.cancel_reply.is_empty()).then(|| c.cancel_reply.clone()))
-                                .unwrap_or_else(|| "Cancel".to_string());
                             let allow_label = primary_card
-                                .and_then(|c| (!c.allow_label.is_empty()).then(|| c.allow_label.clone()))
+                                .and_then(|c| non_empty_trimmed(&c.allow_label))
+                                .map(str::to_string)
                                 .unwrap_or_else(|| t(loc, "허용").to_string());
-                            let allow_reply = primary_card
-                                .and_then(|c| (!c.allow_reply.is_empty()).then(|| c.allow_reply.clone()))
-                                .unwrap_or_else(|| "Allow".to_string());
                             let accent = pal.accent;
                             let accent_fg = pal.accent_fg;
                             let bg_chip = pal.bg_chip;
@@ -2568,7 +2765,7 @@ impl App {
                                     .font(font_medium())
                                     .color(text_primary),
                             )
-                            .on_press(Message::SubmitActionCardReply(idx, cancel_reply))
+                            .on_press(Message::SubmitActionCardReply(idx, false))
                             .padding([6, 14])
                             .style(move |_, status| {
                                 let hovered = matches!(status, button::Status::Hovered);
@@ -2594,7 +2791,7 @@ impl App {
                                     .font(font_medium())
                                     .color(accent_fg),
                             )
-                            .on_press(Message::SubmitActionCardReply(idx, allow_reply))
+                            .on_press(Message::SubmitActionCardReply(idx, true))
                             .padding([6, 14])
                             .style(move |_, status| {
                                 let hovered = matches!(status, button::Status::Hovered);

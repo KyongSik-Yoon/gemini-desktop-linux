@@ -251,6 +251,7 @@ pub(crate) struct ChatMessage {
     pub(crate) follow_up: Option<FollowUpPrompt>,
     pub(crate) elicitations: Option<ElicitationsGroup>,
     pub(crate) action_cards: Vec<ActionCard>,
+    pub(crate) action_card_details_expanded: bool,
     pub(crate) awaiting_input: bool,
     pub(crate) worked_secs: Option<u64>,
     pub(crate) is_scheduled_run: bool,
@@ -294,6 +295,7 @@ impl ChatMessage {
             follow_up: None,
             elicitations: None,
             action_cards: Vec::new(),
+            action_card_details_expanded: false,
             awaiting_input: false,
             worked_secs: None,
             is_scheduled_run: false,
@@ -336,6 +338,7 @@ impl ChatMessage {
             follow_up: None,
             elicitations: None,
             action_cards: Vec::new(),
+            action_card_details_expanded: false,
             awaiting_input: false,
             worked_secs: None,
             is_scheduled_run: false,
@@ -354,6 +357,36 @@ impl ChatMessage {
             .map(markdown_view::ArtifactRenderMeta::from_artifact)
             .collect();
         self.artifacts = artifacts;
+    }
+
+    pub(crate) fn primary_action_card(&self) -> Option<&ActionCard> {
+        self.action_cards
+            .iter()
+            .find(|c| {
+                !c.title.trim().is_empty()
+                    || !c.description.trim().is_empty()
+                    || !c.details_body.trim().is_empty()
+            })
+            .or_else(|| self.action_cards.first())
+    }
+
+    pub(crate) fn action_card_reply(&self, allow: bool) -> Option<String> {
+        if !self.awaiting_input {
+            return None;
+        }
+        let card = self.primary_action_card()?;
+        let server_reply = if allow {
+            card.allow_reply.trim()
+        } else {
+            card.cancel_reply.trim()
+        };
+        if !server_reply.is_empty() {
+            Some(server_reply.to_string())
+        } else if allow {
+            Some("Allow".to_string())
+        } else {
+            Some("Cancel".to_string())
+        }
     }
 
     pub(crate) fn display_model_label(&self) -> &str {
@@ -765,6 +798,8 @@ pub(crate) struct App {
     streaming_temporary: bool,
     pub(crate) stream_started_at: Option<Instant>,
     stream_abort_handle: Option<task::Handle>,
+    #[cfg(test)]
+    pub(crate) last_dispatched_request: Option<ChatStreamRequest>,
     last_stream_reparse: Option<Instant>,
     last_stream_scroll: Option<Instant>,
     stream_markdown_dirty: bool,
@@ -939,7 +974,8 @@ pub(crate) enum Message {
     FeedbackSent(u64, usize, Option<bool>, Result<(), String>),
     SendFollowUp(usize),
     AskQuestion(ask_question::Action),
-    SubmitActionCardReply(usize, String),
+    SubmitActionCardReply(usize, bool),
+    ToggleActionCardDetails(usize),
     SendElicitation(usize, usize),
 
     // 노트북
@@ -1265,6 +1301,8 @@ impl App {
             streaming_temporary: false,
             stream_started_at: None,
             stream_abort_handle: None,
+            #[cfg(test)]
+            last_dispatched_request: None,
             last_stream_reparse: None,
             last_stream_scroll: None,
             stream_markdown_dirty: false,
@@ -5501,18 +5539,26 @@ impl App {
                 Task::none()
             }
             Message::AskQuestion(action) => self.update_ask_question(action),
-            Message::SubmitActionCardReply(msg_idx, reply) => {
-                if self.is_streaming || msg_idx != self.messages.len().saturating_sub(1) {
+            Message::SubmitActionCardReply(idx, allow) => {
+                if self.is_streaming
+                    || idx + 1 != self.messages.len()
+                    || self.reply_target().0.is_empty()
+                {
                     return Task::none();
                 }
-                if reply.trim().is_empty() {
-                    return Task::none();
-                }
-                let Some(msg) = self.messages.get_mut(msg_idx) else {
+                let Some(reply) = self.messages[idx].action_card_reply(allow) else {
                     return Task::none();
                 };
-                msg.awaiting_input = false;
-                self.dispatch_prompt(reply, Vec::new())
+                let task = self.dispatch_prompt(reply, Vec::new());
+                self.messages[idx].awaiting_input = false;
+                task
+            }
+            Message::ToggleActionCardDetails(idx) => {
+                if let Some(msg) = self.messages.get_mut(idx) {
+                    msg.action_card_details_expanded = !msg.action_card_details_expanded;
+                    self.text_selection.clear();
+                }
+                Task::none()
             }
             Message::SendFollowUp(idx) => {
                 if self.is_streaming {
@@ -5707,6 +5753,11 @@ impl App {
             file_paths,
             fast_computer_use,
         };
+
+        #[cfg(test)]
+        {
+            self.last_dispatched_request = Some(req.clone());
+        }
 
         let (stream_task, handle) = Task::run(ipc::stream_chat(req), move |ev| {
             Message::StreamReceived(stream_seq, ev)
@@ -5987,6 +6038,9 @@ impl App {
             if is_done || !ch.action_cards.is_empty() {
                 let mut next_cards = ch.action_cards.clone();
                 for card in &mut next_cards {
+                    if card.id.is_empty() {
+                        continue;
+                    }
                     if let Some(prev) = last.action_cards.iter().find(|c| c.id == card.id) {
                         if card.url.is_empty() && !prev.url.is_empty() {
                             card.url = prev.url.clone();
@@ -8068,15 +8122,23 @@ mod url_safety_tests {
         assert!(!app.messages[1].awaiting_input);
 
         app.messages[1].awaiting_input = true;
+        app.messages[1].action_cards.push(crate::ipc::ActionCard {
+            id: "card_2".into(),
+            allow_reply: "Allow".into(),
+            ..Default::default()
+        });
         app.is_streaming = true;
         let msg_count_before = app.messages.len();
-        let _ = app.update(Message::SubmitActionCardReply(1, "Allow".into()));
+        let _ = app.update(Message::SubmitActionCardReply(1, true));
         assert!(app.messages[1].awaiting_input);
         assert_eq!(app.messages.len(), msg_count_before);
 
         app.is_streaming = false;
-        let _ = app.update(Message::SubmitActionCardReply(1, "Allow".into()));
+        let _ = app.update(Message::SubmitActionCardReply(1, true));
         assert!(!app.messages[1].awaiting_input);
+        let req = app.last_dispatched_request.as_ref().unwrap();
+        assert_eq!(req.conversation_id, "c_1");
+        assert_eq!(req.text, "Allow");
 
         app.is_streaming = true;
         app.stream_started_at = Some(std::time::Instant::now());
@@ -8084,6 +8146,181 @@ mod url_safety_tests {
         assert!(!app.is_streaming);
         assert!(app.stream_started_at.is_none());
         assert!(app.messages.last().unwrap().worked_secs.is_some());
+    }
+
+    #[test]
+    fn action_card_reply_in_temporary_chat_targets_active_conversation_and_guards_empty_target() {
+        let setup_temp_card = |allow_reply: &str, cancel_reply: &str| {
+            let (mut app, _) = App::new(true);
+            app.temporary_chat = true;
+            let _ = app.dispatch_prompt("run tool".into(), Vec::new());
+            let mut done = dummy_chunk("", "Ready to run.");
+            done.conversation_id = "c_temp_1".into();
+            done.request_id = "r_temp_1".into();
+            done.response_id = "rc_temp_1".into();
+            done.has_task_state = true;
+            done.awaiting_input = true;
+            done.action_cards.push(crate::ipc::ActionCard {
+                id: "card_temp".into(),
+                title: "Run command?".into(),
+                allow_reply: allow_reply.into(),
+                cancel_reply: cancel_reply.into(),
+                ..Default::default()
+            });
+            let _ = app.update(Message::StreamReceived(
+                app.stream_seq,
+                StreamEvent::Done(Box::new(done)),
+            ));
+            app.last_dispatched_request = None;
+            app
+        };
+
+        let mut allow_app = setup_temp_card("  Approve now  ", "");
+        assert!(allow_app.active_conv_id.is_none());
+        let assistant_idx = allow_app.messages.len() - 1;
+        let _ = allow_app.update(Message::SubmitActionCardReply(assistant_idx, true));
+        assert!(!allow_app.messages[assistant_idx].awaiting_input);
+        assert!(allow_app.is_streaming);
+        let req = allow_app.last_dispatched_request.as_ref().unwrap();
+        assert_eq!(req.conversation_id, "c_temp_1");
+        assert_eq!(req.parent_request_id, "r_temp_1");
+        assert_eq!(req.parent_response_id, "rc_temp_1");
+        assert_eq!(req.text, "Approve now");
+        assert!(req.temporary);
+
+        let mut cancel_app = setup_temp_card("", "");
+        let assistant_idx = cancel_app.messages.len() - 1;
+        let _ = cancel_app.update(Message::SubmitActionCardReply(assistant_idx, false));
+        assert!(!cancel_app.messages[assistant_idx].awaiting_input);
+        let req = cancel_app.last_dispatched_request.as_ref().unwrap();
+        assert_eq!(req.conversation_id, "c_temp_1");
+        assert_eq!(req.text, "Cancel");
+
+        let mut toggled_off = setup_temp_card("", "");
+        let assistant_idx = toggled_off.messages.len() - 1;
+        let count_before = toggled_off.messages.len();
+        let _ = toggled_off.update(Message::ToggleTemporary);
+        assert!(!toggled_off.temporary_chat);
+        assert!(toggled_off.reply_target().0.is_empty());
+        let _ = toggled_off.update(Message::SubmitActionCardReply(assistant_idx, true));
+        assert!(toggled_off.messages[assistant_idx].awaiting_input);
+        assert!(!toggled_off.is_streaming);
+        assert_eq!(toggled_off.messages.len(), count_before);
+        assert!(toggled_off.last_dispatched_request.is_none());
+
+        let mut no_target = setup_temp_card("", "");
+        let assistant_idx = no_target.messages.len() - 1;
+        no_target.streaming_conv_id.clear();
+        let count_before = no_target.messages.len();
+        let _ = no_target.update(Message::SubmitActionCardReply(assistant_idx, true));
+        assert!(no_target.messages[assistant_idx].awaiting_input);
+        assert!(!no_target.is_streaming);
+        assert_eq!(no_target.messages.len(), count_before);
+        assert!(no_target.last_dispatched_request.is_none());
+
+        let mut question_only = setup_temp_card("", "");
+        let assistant_idx = question_only.messages.len() - 1;
+        question_only.messages[assistant_idx].action_cards.clear();
+        let count_before = question_only.messages.len();
+        let _ = question_only.update(Message::SubmitActionCardReply(assistant_idx, true));
+        assert!(question_only.messages[assistant_idx].awaiting_input);
+        assert_eq!(question_only.messages.len(), count_before);
+        assert!(question_only.last_dispatched_request.is_none());
+    }
+
+    #[test]
+    fn apply_chunk_does_not_merge_empty_id_action_cards() {
+        let (mut app, _) = App::new(true);
+        app.messages.push(ChatMessage::user("go".into(), Vec::new()));
+        app.messages
+            .push(ChatMessage::model(String::new(), String::new(), String::new()));
+
+        let mut first = dummy_chunk("", "");
+        first.action_cards.push(crate::ipc::ActionCard {
+            id: String::new(),
+            title: "First card".into(),
+            description: "First desc".into(),
+            details_body: "first secret details".into(),
+            allow_reply: "Allow first".into(),
+            ..Default::default()
+        });
+        app.apply_chunk(&first, false);
+
+        let mut second = dummy_chunk("", "");
+        second.action_cards.push(crate::ipc::ActionCard {
+            id: String::new(),
+            description: "Second desc".into(),
+            ..Default::default()
+        });
+        app.apply_chunk(&second, false);
+
+        let card = &app.messages[1].action_cards[0];
+        assert!(card.id.is_empty());
+        assert_eq!(card.description, "Second desc");
+        assert!(card.title.is_empty());
+        assert!(card.details_body.is_empty());
+        assert!(card.allow_reply.is_empty());
+    }
+
+    #[test]
+    fn resolve_action_card_display_uses_status_and_tool_fallbacks_when_154_missing() {
+        let mut msg = ChatMessage::model(String::new(), String::new(), String::new());
+        msg.action_cards.push(crate::ipc::ActionCard {
+            id: "c1".into(),
+            ..Default::default()
+        });
+        msg.awaiting_input = true;
+
+        let bare = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
+        assert_eq!(bare.title, "Waiting for your reply");
+        assert_eq!(bare.description, "Reply to continue this turn.");
+        assert!(bare.details_body.is_empty());
+
+        msg.status_text = "Confirm shell command".into();
+        let status_only = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
+        assert_eq!(status_only.title, "Confirm shell command");
+        assert_eq!(status_only.description, "Reply to continue this turn.");
+        assert!(status_only.details_body.is_empty());
+
+        msg.tool_activities = vec![
+            crate::ipc::RemoteToolActivity {
+                id: "t1".into(),
+                name: "read_file".into(),
+                action: "Read".into(),
+                summary: "Cargo.toml".into(),
+                ..Default::default()
+            },
+            crate::ipc::RemoteToolActivity {
+                id: "t2".into(),
+                name: "run_command".into(),
+                action: "Run".into(),
+                summary: "rm -rf target/tmp".into(),
+                explanation: "Clean scratch files".into(),
+                ..Default::default()
+            },
+        ];
+        let with_both = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
+        assert_eq!(with_both.title, "Confirm shell command");
+        assert_eq!(with_both.description, "run_command — Clean scratch files");
+        assert_eq!(with_both.details_body, "rm -rf target/tmp");
+
+        msg.status_text.clear();
+        let tool_only = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
+        assert_eq!(tool_only.title, "run_command");
+        assert_eq!(tool_only.description, "Clean scratch files");
+        assert_eq!(tool_only.details_body, "rm -rf target/tmp");
+
+        msg.tool_activities[1].explanation.clear();
+        msg.tool_activities[1].action.clear();
+        let summary_only = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
+        assert_eq!(summary_only.title, "run_command");
+        assert!(summary_only.description.is_empty());
+        assert_eq!(summary_only.details_body, "rm -rf target/tmp");
+
+        let resolved = crate::chat_view::resolve_action_card_display(&msg, false, Locale::En);
+        assert_eq!(resolved.title, "Action card");
+        assert_eq!(resolved.description, "This turn included an action card.");
+        assert!(resolved.details_body.is_empty());
     }
 
     #[test]

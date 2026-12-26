@@ -1964,6 +1964,9 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "このターンにはアクションカードが含まれています。",
             "此轮对话包含操作卡片。",
         ),
+        "세부 정보" => ("Details", "詳細", "详细信息"),
+        "전체 보기" => ("Show all", "すべて表示", "展开全部"),
+        "접기" => ("Collapse", "折りたたむ", "收起"),
         "생각하는 중" => ("Thinking", "思考中", "思考中"),
 
         _ => return None,

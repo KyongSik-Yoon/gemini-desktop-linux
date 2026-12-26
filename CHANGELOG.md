@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **Approve or Cancel Tool Actions Directly in Chat**: When Gemini pauses to ask for permission before running a tool, the card now shows what is being requested along with **Allow** and **Cancel** buttons, even in temporary chats or while a helper is still active. Long command details can be scrolled or expanded in full instead of being cut off.
+
 ## [v0.10.1] - 2026-12-23
 
 

@@ -232,6 +232,21 @@ fn 채팅_화면_스냅샷() {
         sample_action_card_chat(&mut ac_app, true);
         shoot(&ac_app, &format!("chat-action-card-{tag}"));
 
+        let mut ac_long_app = sample_app(mode);
+        sample_action_card_chat(&mut ac_long_app, true);
+        ac_long_app.messages[1].action_cards = de(json!([{
+            "id": "card_long",
+            "title": "Run deployment command?",
+            "description": "Allow Gemini to run this command on your machine?",
+            "details_label": "Command",
+            "details_body": "bash -lc 'set -euo pipefail\ncargo fmt --check\ncargo test --workspace --all-targets\ncargo clippy --workspace --all-targets -- -D warnings\necho \"checking step 1\"\necho \"checking step 2\"\necho \"checking step 3\"\necho \"checking step 4\"\necho \"checking step 5\"\necho \"checking step 6\"\necho \"checking step 7\"\necho \"checking step 8\"\necho \"checking step 9\"\necho \"checking step 10\"\necho \"checking step 11\"\necho \"checking step 12\"\necho \"TAIL_VISIBLE_CHECK\"'",
+            "allow_label": "Allow",
+            "allow_reply": "Allow",
+            "cancel_label": "Cancel",
+            "cancel_reply": "Cancel"
+        }]));
+        shoot(&ac_long_app, &format!("chat-action-card-long-{tag}"));
+
         for (name, expanded) in [("folded", false), ("open", true)] {
             let mut app = sample_app(mode);
             sample_working_chat(&mut app, expanded);
@@ -1214,7 +1229,9 @@ fn action_card_click_and_state_guards() {
             Size::new(WINDOW.0, WINDOW.1),
             app.view(window::Id::unique()),
         );
-        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("write_to_file").is_ok());
+        assert!(sim.find("Write").is_ok());
+        assert!(sim.find("README.md").is_ok());
         assert!(sim.find("Cancel").is_ok());
         assert!(sim.find("Allow").is_ok());
         assert!(sim.find("Approval required").is_err());
@@ -1224,7 +1241,7 @@ fn action_card_click_and_state_guards() {
         let msgs: Vec<crate::Message> = sim.into_messages().collect();
         assert!(msgs
             .iter()
-            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, reply) if reply == "Allow")));
+            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, true))));
     }
 
     {
@@ -1237,7 +1254,47 @@ fn action_card_click_and_state_guards() {
         let msgs: Vec<crate::Message> = sim.into_messages().collect();
         assert!(msgs
             .iter()
-            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, reply) if reply == "Cancel")));
+            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, false))));
+    }
+
+    let mut status_fallback = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut status_fallback, true);
+    status_fallback.messages[1].status_text = "Waiting for command approval".into();
+    status_fallback.messages[1].tool_activities = de(json!([{
+        "id": "t3",
+        "name": "run_command",
+        "action": "Run",
+        "summary": "rm -rf target/tmp",
+        "explanation": "Clean temporary build artifacts",
+        "tool_name": "run_command"
+    }]));
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            status_fallback.view(window::Id::unique()),
+        );
+        assert!(sim.find("Waiting for command approval").is_ok());
+        assert!(sim.find("run_command — Clean temporary build artifacts").is_ok());
+        assert!(sim.find("rm -rf target/tmp").is_ok());
+        assert!(sim.find("Allow").is_ok());
+        assert!(sim.find("Cancel").is_ok());
+    }
+
+    let mut bare_fallback = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut bare_fallback, true);
+    bare_fallback.messages[1].status_text.clear();
+    bare_fallback.messages[1].tool_activities.clear();
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            bare_fallback.view(window::Id::unique()),
+        );
+        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("Reply to continue this turn.").is_ok());
+        assert!(sim.find("Allow").is_ok());
+        assert!(sim.find("Cancel").is_ok());
     }
 
     let mut confirm_app = sample_app(ThemeMode::Dark);
@@ -1266,7 +1323,64 @@ fn action_card_click_and_state_guards() {
         let msgs: Vec<crate::Message> = sim.into_messages().collect();
         assert!(msgs
             .iter()
-            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, reply) if reply == "Allow")));
+            .any(|m| matches!(m, crate::Message::SubmitActionCardReply(1, true))));
+    }
+
+    let mut long_details_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut long_details_app, true);
+    let long_cmd = format!(
+        "{} TAIL_MARKER_END_999",
+        "echo step && ".repeat(45)
+    );
+    assert!(long_cmd.chars().count() > 500);
+    long_details_app.messages[1].action_cards = de(json!([{
+        "id": "card_long",
+        "title": "Run long command?",
+        "description": "Review full command before allowing.",
+        "details_label": "Command",
+        "details_body": long_cmd,
+        "allow_label": "Allow",
+        "cancel_label": "Cancel"
+    }]));
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            long_details_app.view(window::Id::unique()),
+        );
+        assert!(sim.find("Show all").is_ok());
+        assert!(sim.find(long_cmd.as_str()).is_ok());
+        sim.click("Show all").expect("click Show all");
+        let msgs: Vec<crate::Message> = sim.into_messages().collect();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, crate::Message::ToggleActionCardDetails(1))));
+        for m in msgs {
+            let _ = long_details_app.update(m);
+        }
+        assert!(long_details_app.messages[1].action_card_details_expanded);
+    }
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            long_details_app.view(window::Id::unique()),
+        );
+        assert!(sim.find("Collapse").is_ok());
+        assert!(sim.find(long_cmd.as_str()).is_ok());
+    }
+
+    let mut no_target_app = sample_app(ThemeMode::Dark);
+    sample_action_card_chat(&mut no_target_app, true);
+    no_target_app.active_conv_id = None;
+    {
+        let mut sim = Simulator::with_size(
+            settings(),
+            Size::new(WINDOW.0, WINDOW.1),
+            no_target_app.view(window::Id::unique()),
+        );
+        assert!(sim.find("Allow").is_err());
+        assert!(sim.find("Cancel").is_err());
     }
 
     let mut question_only = sample_app(ThemeMode::Dark);
@@ -1345,8 +1459,9 @@ fn action_card_click_and_state_guards() {
             streaming_subagent.view(window::Id::unique()),
         );
         assert!(sim.find("Remove Windows support").is_ok());
-        assert!(sim.find("Waiting for your reply").is_err());
-        assert!(sim.find("Action card").is_err());
+        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("Allow").is_ok());
+        assert!(sim.find("Cancel").is_ok());
     }
 
     let mut streaming_only = sample_app(ThemeMode::Dark);
