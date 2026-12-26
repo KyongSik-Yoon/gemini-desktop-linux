@@ -1338,31 +1338,52 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		}()
 	}
 
-	// 로컬 도우미를 부르는 호출은 프레임 하나에 하나씩 온다. 끝날 때까지 기다리면 다음 호출을 읽지 못해
-	// 도우미가 함께 돌지 못하므로 따로 실행한다. 이 호출에는 id가 없어 서버가 순서로 짝을 맞춘다.
-	// 그래서 먼저 끝난 도우미가 있어도 답은 언제나 호출이 온 순서대로 보낸다.
-	callCtx, cancelCalls := context.WithCancel(ctx)
+	// 휴대폰이나 웹에서 멈추면 턴이 끝났다는 신호만 온다. 도구가 도는 중에도 읽을 수 있도록 호출은 모두 따로 실행한다.
+	// 프레임끼리는 온 순서대로 하나씩 실행하되, 도우미 호출은 다음 프레임을 막지 않아 함께 돌 수 있다.
+	// 도우미 호출에는 id가 없어 서버가 순서로 짝을 맞추므로, 답은 언제나 호출이 온 순서대로 보낸다.
+	callCtx, cancelCalls := context.WithCancel(ctx) // 턴이 끝나면 끊긴다
 	defer cancelCalls()
+	replyCtx, stopReplies := context.WithCancel(callCtx) // 이 스트림으로 답할 수 없게 되면 끊긴다
+	defer stopReplies()
 	var replies sync.WaitGroup
+	// finishCalls는 더 답하지 않기로 하고, 이미 도는 호출이 끝나기를 기다린다.
+	finishCalls := func() {
+		stopReplies()
+		closeReqWrite() // 보내다 막힌 답을 놓아 준다
+		replies.Wait()
+	}
+	defer finishCalls()
+	var replyErr error               // 답을 보내지 못한 까닭. stateMu로 지킨다.
+	lastRun := make(chan struct{})   // 바로 앞 프레임의 실행이 끝나면 닫힌다. 도우미 호출은 세지 않는다.
 	lastReply := make(chan struct{}) // 바로 앞 프레임의 답이 나가면 닫힌다
+	close(lastRun)
 	close(lastReply)
-	sendReply := func(prev <-chan struct{}, sent chan<- struct{}, results []proto.FunctionResponseInput) error {
+	sendReply := func(prev <-chan struct{}, sent chan<- struct{}, results []proto.FunctionResponseInput) {
 		defer close(sent)
 		<-prev
 		stateMu.Lock()
 		unanswered--
 		stateMu.Unlock()
 		var err error
-		if callCtx.Err() == nil { // 턴이 이미 끝났으면 답을 받을 곳이 없다
-			if err = sendFrame(proto.EncodeRemoteToolResultRequest(c.buildMetadata(), results)); err == nil {
+		// 턴이 끝났거나 스트림이 끊겼으면 답을 받을 곳이 없다. 턴이 끝나면 결과도 덜 찼으므로 callCtx를 따로 본다.
+		if callCtx.Err() == nil && replyCtx.Err() == nil {
+			err = sendFrame(proto.EncodeRemoteToolResultRequest(c.buildMetadata(), results))
+			switch {
+			case err == nil:
 				fmt.Printf("[robin] 도구 실행 결과 %d건 응답 완료\n", len(results))
+			case replyCtx.Err() == nil: // 우리가 닫아서 난 오류가 아니다. 읽기를 깨워 스트림을 다시 열게 한다.
+				stateMu.Lock()
+				replyErr = err
+				stateMu.Unlock()
+				stopReplies()
+				closeRespBody()
 			}
 		}
 		stateMu.Lock()
 		defer stateMu.Unlock()
 		openCalls--
 		if openCalls > 0 {
-			return err
+			return
 		}
 		// 240초 롤오버가 지연되어 있더라도 턴 완료(SessionComplete)가 도착할 때까지 즉시 끊지 않고
 		// 안전 유예 타이머만 가동해 1회 갱신으로 수렴시킨다.
@@ -1372,7 +1393,6 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 		if hooks.OnToolCallEnd != nil {
 			hooks.OnToolCallEnd()
 		}
-		return err
 	}
 
 	for {
@@ -1384,14 +1404,15 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 
 		frameBytes, err := ReadGRPCFrame(resp.Body)
 		if err != nil {
-			// 끊긴 스트림은 돌고 있는 호출이 모두 끝난 뒤에 다시 연다.
-			cancelCalls()
-			closeReqWrite()
-			replies.Wait()
+			// 끊긴 스트림은 돌고 있는 호출이 모두 끝난 뒤에 다시 연다. 잠깐 끊긴 것은 사용자가 멈춘 것이 아니므로
+			// 도는 명령은 끝까지 둔다. 줄 서 있던 호출은 답할 곳이 없어 시작하지 않는다. 도우미의 일은 호출과
+			// 따로 돌고 결과를 나중에 찾아갈 수 있어 기다리지 않는다.
+			finishCalls()
 		}
 		stateMu.Lock()
 		renewClosing := closingForRenew
 		byHint := closedByHintRefresh
+		sendErr := replyErr
 		stateMu.Unlock()
 		if renewClosing {
 			if err == io.EOF {
@@ -1406,6 +1427,9 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				carried = append(carried, ev.FunctionCalls...)
 			}
 			continue
+		}
+		if err != nil && sendErr != nil {
+			return makeRes(streamError, hadToolCalls, "", false, false, fmt.Errorf("도구 실행 결과 전송 실패: %w", sendErr))
 		}
 		if err == io.EOF {
 			grpcStatus := resp.Trailer.Get("Grpc-Status")
@@ -1490,7 +1514,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 			hadHealthyActivity = true
 			hadToolCalls = true
 
-			execOne := func(i int, fc proto.RemoteFunctionCall) proto.FunctionResponseInput {
+			execOne := func(runCtx context.Context, i int, fc proto.RemoteFunctionCall) proto.FunctionResponseInput {
 				startedAt := time.Now()
 				argsBrief := summarizeToolArgs(fc.Args)
 				if isDebugWireEnabled() {
@@ -1511,7 +1535,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					})
 				}
 				skipPost := i < len(ev.FunctionCalls)-1
-				callResp := c.executor.ExecuteCall(callCtx, tools.CallRequest{
+				callResp := c.executor.ExecuteCall(runCtx, tools.CallRequest{
 					ID:        fc.ID,
 					Name:      fc.Name,
 					Args:      fc.Args,
@@ -1561,11 +1585,15 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				}
 			}
 
-			execAll := func() []proto.FunctionResponseInput {
+			// 턴이 끝나면 남은 호출은 시작하지 않는다. ctx를 보지 않는 도구(파일 쓰기 등)도 있어 여기서 막는다.
+			execAll := func(runCtx context.Context) []proto.FunctionResponseInput {
 				results := make([]proto.FunctionResponseInput, len(ev.FunctionCalls))
 				if !canParallelizeToolBatch(ev.FunctionCalls) {
 					for i, fc := range ev.FunctionCalls {
-						results[i] = execOne(i, fc)
+						if runCtx.Err() != nil {
+							break
+						}
+						results[i] = execOne(runCtx, i, fc)
 					}
 					return results
 				}
@@ -1577,36 +1605,40 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 						defer batchWG.Done()
 						sem <- struct{}{}
 						defer func() { <-sem }()
-						results[idx] = execOne(idx, call)
+						if runCtx.Err() == nil {
+							results[idx] = execOne(runCtx, idx, call)
+						}
 					}(i, fc)
 				}
 				batchWG.Wait()
 				return results
 			}
 
-			prev, sent := lastReply, make(chan struct{})
+			prevRun, prev, sent := lastRun, lastReply, make(chan struct{})
 			lastReply = sent
 			if onlyLocalAgentCalls(ev.FunctionCalls) {
 				replies.Go(func() {
-					if err := sendReply(prev, sent, execAll()); err != nil {
-						fmt.Printf("[robin] 로컬 도우미 결과 전송 실패: %v\n", err)
-					}
+					<-prevRun
+					sendReply(prev, sent, execAll(replyCtx))
 				})
 			} else {
-				results := execAll()
-				select {
-				case <-prev:
-					if err := sendReply(prev, sent, results); err != nil {
-						return makeRes(streamError, hadToolCalls, "", false, false, fmt.Errorf("도구 실행 결과 전송 실패: %w", err))
+				ran := make(chan struct{})
+				lastRun = ran
+				replies.Go(func() {
+					<-prevRun
+					var results []proto.FunctionResponseInput
+					if replyCtx.Err() == nil {
+						results = execAll(callCtx)
 					}
-				default:
-					// 앞선 도우미가 아직 답하지 않았다. 여기서 기다리면 다음 호출을 못 읽으므로 답만 줄을 세운다.
-					replies.Go(func() {
-						if err := sendReply(prev, sent, results); err != nil {
-							fmt.Printf("[robin] 도구 실행 결과 전송 실패: %v\n", err)
-						}
-					})
-				}
+					select {
+					case <-prev: // 답까지 보낸 뒤에 다음 호출을 시작한다
+						sendReply(prev, sent, results)
+						close(ran)
+					default: // 앞선 도우미가 아직 답하지 않았다. 다음 호출은 시작하고 답만 줄을 세운다.
+						close(ran)
+						sendReply(prev, sent, results)
+					}
+				})
 			}
 		}
 
@@ -1621,7 +1653,7 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 				}
 				cancelCalls()
 			}
-			replies.Wait()
+			finishCalls()
 			stateMu.Lock()
 			turnActive = false
 			rolloverDeferred = false
@@ -1649,7 +1681,6 @@ func (c *Client) runSingleRemoteToolStream(ctx context.Context, sessionRoutingKe
 					TimestampUnix: time.Now().Unix(),
 				})
 			}
-			closeReqWrite()
 		}
 	}
 }

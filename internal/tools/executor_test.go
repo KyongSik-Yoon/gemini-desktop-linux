@@ -21,7 +21,7 @@ func TestCappedBufferAndBgCommandRaceFree(t *testing.T) {
 	ex := NewExecutor(cfg, nil, nil, nil)
 
 	ctx := context.Background()
-	res, err := ex.toolRunCommand(ctx, map[string]any{
+	res, err := ex.toolRunCommand(ctx, "", "", map[string]any{
 		"command":    "for i in $(seq 1 5); do echo line-$i; sleep 0.05; done",
 		"timeout_ms": 80,
 	})
@@ -353,7 +353,7 @@ func TestRunCommandProcessGroupKillCloseAndMaxConcurrent(t *testing.T) {
 		}
 		cancel()
 	}()
-	_, err := ex.toolRunCommand(cctx, map[string]any{
+	_, err := ex.toolRunCommand(cctx, "", "", map[string]any{
 		"command":    "sleep 60 & echo $! > " + pidFile + "; wait",
 		"timeout_ms": 5000,
 	})
@@ -377,7 +377,7 @@ func TestRunCommandProcessGroupKillCloseAndMaxConcurrent(t *testing.T) {
 		if i == 0 {
 			cmdStr = "sleep 60 & echo $! > " + pidFile2 + "; wait"
 		}
-		res, err := ex.toolRunCommand(context.Background(), map[string]any{
+		res, err := ex.toolRunCommand(context.Background(), "", "", map[string]any{
 			"command":    cmdStr,
 			"timeout_ms": 40,
 		})
@@ -385,7 +385,7 @@ func TestRunCommandProcessGroupKillCloseAndMaxConcurrent(t *testing.T) {
 			t.Fatalf("%d번째 백그라운드 명령 시작 실패: res=%v err=%v", i+1, res, err)
 		}
 	}
-	if _, err := ex.toolRunCommand(context.Background(), map[string]any{
+	if _, err := ex.toolRunCommand(context.Background(), "", "", map[string]any{
 		"command":    "sleep 60",
 		"timeout_ms": 40,
 	}); err == nil {
@@ -405,7 +405,7 @@ func TestSendCommandInputDoesNotDeadlockOnFullPipe(t *testing.T) {
 	defer ex.Close()
 
 	// stdin을 전혀 읽지 않고 대기하는 자식 프로세스 기동
-	res, err := ex.toolRunCommand(context.Background(), map[string]any{
+	res, err := ex.toolRunCommand(context.Background(), "", "", map[string]any{
 		"command":    "sleep 30",
 		"timeout_ms": 40,
 	})
