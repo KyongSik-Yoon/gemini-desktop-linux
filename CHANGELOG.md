@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **No More Web-Only Notice When Attaching Files**: Attaching a file to a chat no longer makes Gemini answer that files can only be read on the web. Raw `[file-tag: ...]` markers that Gemini includes when it creates a file are also removed from responses.
+
 ## [v0.10.1] - 2026-12-23
 
 
