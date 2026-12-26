@@ -151,3 +151,110 @@ func assertNoCommandsRunning(t *testing.T, ex *Executor) {
 	}
 	t.Fatalf("명령 %d개가 살아남았습니다", n)
 }
+
+// startSurvivor는 bash가 끝난 뒤에도 자식이 남는 명령을 돌리고, 남은 자식의 PID를 돌려준다.
+func startSurvivor(t *testing.T, ex *Executor, conv, prefix string) (pid int) {
+	t.Helper()
+	res := callTool(ex, conv, "run_command", map[string]any{"command": prefix + "sleep 300 >/dev/null 2>&1 & echo $!"})
+	out, _ := res["stdout"].(string)
+	pid, _ = strconv.Atoi(strings.TrimSpace(out))
+	if res["status"] != "completed" || res["exit_code"] != 0 || pid <= 0 {
+		t.Fatalf("명령이 자식만 남기고 끝나야 합니다: %v", res)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+func pidAlive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+func requireGroupSignal(t *testing.T) {
+	t.Helper()
+	ex := newStopTestExecutor(t)
+	startSurvivor(t, ex, "c_probe", "")
+	for _, p := range ex.procs {
+		if p.pidfd == nil {
+			t.Skip("이 커널은 pidfd로 그룹에 신호를 보내지 못합니다(6.9 이상 필요)")
+		}
+	}
+}
+
+func TestStopConversationKillsChildrenLeftByFinishedShell(t *testing.T) {
+	requireGroupSignal(t)
+	ex := newStopTestExecutor(t)
+	server := startSurvivor(t, ex, "c_1", "")
+	if left := ex.FinishTurn("c_1"); len(left) != 1 {
+		t.Fatalf("남은 자식이 있는 명령을 알려야 합니다: %d개", len(left))
+	}
+	stopped, other := startSurvivor(t, ex, "c_1", ""), startSurvivor(t, ex, "c_2", "")
+	detached := startSurvivor(t, ex, "c_1", "setsid ")
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if pgid, _ := syscall.Getpgid(detached); pgid == detached {
+			break
+		}
+	}
+	ex.procMu.Lock()
+	running := ex.runningProcsLocked()
+	ex.procMu.Unlock()
+	if running != 0 {
+		t.Fatalf("남은 자식은 동시 실행 상한에 넣지 않습니다: %d", running)
+	}
+
+	ex.StopConversation("c_1")
+	waitForPIDGone(t, stopped)
+	if !pidAlive(server) || !pidAlive(other) || !pidAlive(detached) {
+		t.Fatalf("살아 있어야 합니다: 끝난 턴=%v 다른 대화=%v 떨어져 나간 것=%v", pidAlive(server), pidAlive(other), pidAlive(detached))
+	}
+
+	last := startSurvivor(t, ex, "c_2", "")
+	for _, c := range ex.FinishTurn("c_2") {
+		c.Kill()
+	}
+	waitForPIDGone(t, last)
+	ex.Close()
+	if !pidAlive(server) {
+		t.Fatal("데몬을 끌 때는 남은 자식을 건드리지 않습니다")
+	}
+}
+
+func TestFinishedShellWithLiveChildrenStaysTracked(t *testing.T) {
+	requireGroupSignal(t)
+	ex := newStopTestExecutor(t)
+	child := startSurvivor(t, ex, "c_1", "")
+	callTool(ex, "c_1", "run_command", map[string]any{"command": "true"})
+	age := func() (left int) {
+		ex.procMu.Lock()
+		defer ex.procMu.Unlock()
+		for _, p := range ex.procs {
+			p.finishedAt = time.Now().Add(-2 * procRetainTTL)
+		}
+		ex.pruneExitedProcsLocked()
+		return len(ex.procs)
+	}
+	if n := age(); n != 1 {
+		t.Fatalf("자식이 남은 명령만 목록에 있어야 합니다: %d개", n)
+	}
+	for range maxTrackedProcs + 5 {
+		callTool(ex, "c_2", "run_command", map[string]any{"command": "true"})
+	}
+	if n := len(ex.procs); n > maxTrackedProcs {
+		t.Fatalf("목록 상한을 넘었습니다: %d개", n)
+	}
+	ex.StopConversation("c_1")
+	waitForPIDGone(t, child)
+	if n := age(); n != 0 {
+		t.Fatalf("자식이 끝난 명령은 지워야 합니다: %d개", n)
+	}
+}
+
+// 중지가 명령을 목록에 올리기 직전에 지나갔고 bash도 금세 끝났으면, 호출이 남은 자식을 스스로 끝내야 한다.
+func TestCancelledRunCommandLeavesNoChildren(t *testing.T) {
+	requireGroupSignal(t)
+	ex := newStopTestExecutor(t)
+	res, _ := ex.toolRunCommand(timerWinsContext{context.Background()}, "c_1", "", map[string]any{"command": "sleep 300 >/dev/null 2>&1 & echo $!"})
+	out, _ := res["stdout"].(string)
+	pid, _ := strconv.Atoi(strings.TrimSpace(out))
+	if pid <= 0 {
+		t.Fatalf("PID를 읽지 못했습니다: %v", res)
+	}
+	waitForPIDGone(t, pid)
+}

@@ -109,6 +109,7 @@ type bgProcess struct {
 	callID     string // 명령을 시작한 도구 호출
 	turnDone   bool   // 명령을 시작한 턴이 끝났다. Executor.procMu로 지킨다.
 	cmd        *exec.Cmd
+	pidfd      *os.File // 그룹을 가리키는 손잡이. 그룹이 비었거나 커널이 주지 않으면 nil이다.
 	stdin      io.WriteCloser
 	stdout     *cappedBuffer
 	stderr     *cappedBuffer
@@ -153,20 +154,45 @@ func killProcessGroup(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
-// kill은 아직 도는 명령을 프로세스 그룹째 끝낸다.
+const (
+	sysPidfdSendSignal      = 424 // 모든 아키텍처에서 같다
+	pidfdSignalProcessGroup = 1 << 2
+)
+
+// signalGroup은 명령의 프로세스 그룹에 신호를 보낸다. 0이면 남은 프로세스가 있는지만 본다. p.mu를 쥐고 부른다.
+// 그룹이 빈 뒤에 다른 프로세스가 같은 번호를 받을 수 있어 번호로는 보내지 않는다. pidfd는 처음 띄운 그 그룹만
+// 가리키고, 확인과 신호가 커널 안에서 한 번에 일어난다. 리눅스 6.9보다 낮으면 EINVAL이다.
+func (p *bgProcess) signalGroup(sig syscall.Signal) error {
+	if p.pidfd == nil {
+		return syscall.ESRCH
+	}
+	_, _, errno := syscall.Syscall6(sysPidfdSendSignal, p.pidfd.Fd(), uintptr(sig), 0, pidfdSignalProcessGroup, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// kill은 명령을 프로세스 그룹째 끝낸다. bash가 먼저 끝나고 자식만 남았어도 끝낸다.
+// setsid나 systemd로 떨어져 나간 것은 사용자가 쓰는 편집기 같은 앱일 수 있어 건드리지 않는다.
 func (p *bgProcess) kill() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.exited {
+	err := p.signalGroup(syscall.SIGKILL)
+	if !p.exited && (p.pidfd == nil || errors.Is(err, syscall.EINVAL)) {
 		killProcessGroup(p.cmd)
 	}
 }
 
+// alive는 bash나 그 그룹에 남은 자식이 아직 도는지 본다.
 func (p *bgProcess) alive() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.exited
+	return !p.exited || p.signalGroup(0) == nil
 }
+
+// prunable은 목록에서 지워도 되는지 본다. 자식이 남았고 턴이 아직 안 끝났으면 중지가 찾을 수 있게 둔다.
+func (p *bgProcess) prunable() bool { return p.turnDone || !p.alive() }
 
 // Close는 실행 중인 모든 백그라운드 프로세스 그룹을 종료하고 정리한다.
 func (e *Executor) Close() {
@@ -252,7 +278,7 @@ func (e *Executor) pruneExitedProcsLocked() {
 		exited := p.exited
 		fin := p.finishedAt
 		p.mu.Unlock()
-		if exited && !fin.IsZero() && now.Sub(fin) > procRetainTTL {
+		if exited && !fin.IsZero() && now.Sub(fin) > procRetainTTL && p.prunable() {
 			delete(e.procs, id)
 		}
 	}
@@ -264,7 +290,7 @@ func (e *Executor) pruneExitedProcsLocked() {
 			exited := p.exited
 			fin := p.finishedAt
 			p.mu.Unlock()
-			if exited && (oldestID == "" || fin.Before(oldestTime)) {
+			if exited && (oldestID == "" || fin.Before(oldestTime)) && p.prunable() {
 				oldestID = id
 				oldestTime = fin
 			}
@@ -752,7 +778,8 @@ func (e *Executor) toolRunCommand(ctx context.Context, conv, callID string, args
 
 	cmd := exec.Command("bash", "-c", cmdStr)
 	cmd.Dir = wd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	pidfd := -1
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, PidFD: &pidfd}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		e.procMu.Lock()
@@ -781,6 +808,9 @@ func (e *Executor) toolRunCommand(ctx context.Context, conv, callID string, args
 		_ = stdin.Close()
 		return nil, err
 	}
+	if pidfd >= 0 {
+		proc.pidfd = os.NewFile(uintptr(pidfd), "pidfd")
+	}
 
 	e.procMu.Lock()
 	e.startingProcs--
@@ -804,6 +834,10 @@ func (e *Executor) toolRunCommand(ctx context.Context, conv, callID string, args
 				proc.exitCode = 1
 			}
 		}
+		if proc.pidfd != nil && proc.signalGroup(0) != nil {
+			_ = proc.pidfd.Close()
+			proc.pidfd = nil
+		}
 		proc.mu.Unlock()
 		close(proc.done)
 	}()
@@ -813,6 +847,9 @@ func (e *Executor) toolRunCommand(ctx context.Context, conv, callID string, args
 
 	select {
 	case <-proc.done:
+		if ctx.Err() != nil { // 아래 타이머 쪽과 같은 까닭으로 남은 자식을 끝낸다
+			proc.kill()
+		}
 		proc.mu.Lock()
 		exitCode := proc.exitCode
 		proc.mu.Unlock()
