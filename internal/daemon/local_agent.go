@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,8 @@ const (
 	newLocalAgentChatGrace = 5 * time.Second
 	maxLocalAgentRun       = time.Hour
 	localAgentStopTimeout  = 15 * time.Second
+	finishedTurnTries      = 3
+	finishedTurnPageSize   = 5 // 묻는 사이에 시작된 새 턴 뒤에서도 끝난 턴을 찾을 만큼
 )
 
 var (
@@ -683,27 +686,66 @@ func (d *Daemon) abortLocalAgent(ctx context.Context, run *localAgentRun, abortD
 	return nil
 }
 
-// stopLocalAgentsIfAborted는 부모 턴이 끝났는데 도우미가 아직 돌 때 부른다. 휴대폰처럼 이 앱이 아닌 곳에서
-// 답을 멈췄으면 도우미도 멈춘다. 부모가 기다리지 않고 답을 마친 것이면 도우미는 하던 일을 마저 한다.
-func (d *Daemon) stopLocalAgentsIfAborted(parentConvID string) {
+// settleFinishedTurn은 턴이 끝났는데 그 턴이 켠 PC 명령이나 도우미가 아직 돌 때 정리한다. 휴대폰처럼 이 앱이 아닌
+// 곳에서 답을 멈춰도 여기에는 턴이 끝났다는 신호만 오므로, 멈춘 턴인지 서버에 물어 멈췄으면 함께 끝낸다.
+// 정상으로 마친 턴이면 명령(개발 서버 등)도 도우미도 하던 일을 마저 한다.
+func (d *Daemon) settleFinishedTurn(convID string) {
+	var commands []tools.FinishedCommand
+	if d.executor != nil {
+		commands = d.executor.FinishTurn(convID)
+	}
 	d.localAgentMu.Lock()
-	running := false
+	helpers := false
 	for run := range d.localAgents {
-		running = running || (run.parent == parentConvID && !run.stopping)
+		helpers = helpers || (run.parent == convID && !run.stopping)
 	}
 	d.localAgentMu.Unlock()
-	if !running {
+	if !helpers && len(commands) == 0 {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(d.getServeCtx(), localAgentStopTimeout)
 		defer cancel()
-		turns, err := d.doListConversationTurns(ctx, parentConvID, 1, "")
-		if err != nil || turns == nil || len(turns.Turns) == 0 || !turns.Turns[0].Aborted {
-			return
+		// 묻는 사이에 새 턴이 시작될 수 있어 명령은 호출 번호가 든 턴으로 판단한다.
+		// 끝내 알아내지 못하면 살려 둔다. 남은 명령은 나중에 끌 수 있지만, 잘못 끝낸 일은 되돌릴 수 없다.
+		for try := range finishedTurnTries {
+			if try > 0 {
+				select {
+				case <-time.After(d.localAgentPollDelay(0)):
+				case <-ctx.Done():
+					return
+				}
+			}
+			res, err := d.doListConversationTurns(ctx, convID, finishedTurnPageSize, "")
+			if err == nil && res != nil && len(res.Turns) > 0 {
+				commands = killCommandsOfAbortedTurns(commands, res.Turns)
+				if helpers && res.Turns[0].Aborted {
+					if err := d.StopLocalAgents(ctx, convID); err != nil {
+						fmt.Printf("[daemon] %v\n", err)
+					}
+				}
+				helpers = false
+			}
+			if len(commands) == 0 {
+				return
+			}
 		}
-		if err := d.StopLocalAgents(ctx, parentConvID); err != nil {
-			fmt.Printf("[daemon] %v\n", err)
-		}
+		fmt.Printf("[daemon] 끝난 턴이 멈춘 턴인지 알 수 없어 PC 명령 %d개를 그대로 둡니다\n", len(commands))
 	}()
+}
+
+// killCommandsOfAbortedTurns는 멈춘 턴의 명령을 끝내고, 아직 판단할 수 없는 명령을 돌려준다.
+func killCommandsOfAbortedTurns(commands []tools.FinishedCommand, turns []proto.ConversationTurn) (unknown []tools.FinishedCommand) {
+	for _, c := range commands {
+		i := slices.IndexFunc(turns, func(t proto.ConversationTurn) bool {
+			return c.CallID != "" && slices.ContainsFunc(t.ToolActivities, func(a proto.RemoteToolActivity) bool { return a.ID == c.CallID })
+		})
+		switch {
+		case i >= 0 && turns[i].Aborted:
+			c.Kill()
+		case i < 0 || turns[i].CompletenessState == proto.CompletenessPartial:
+			unknown = append(unknown, c)
+		}
+	}
+	return unknown
 }
