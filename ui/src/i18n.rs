@@ -1964,6 +1964,12 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "このターンにはアクションカードが含まれています。",
             "此轮对话包含操作卡片。",
         ),
+        "무엇을 허락하는지 Gemini가 정확히 알려 주지 않았습니다. 확실하지 않으면 취소하고 물어보세요." => (
+            "Gemini did not say exactly what it is asking to do. If you are not sure, cancel and ask.",
+            "Gemini は何の許可を求めているかを正確に示していません。不明な場合はキャンセルして確認してください。",
+            "Gemini 没有准确说明请求允许的操作。如不确定，请取消并询问。",
+        ),
+        "이번 턴의 활동" => ("Activity in this turn", "このターンのアクティビティ", "本轮活动"),
         "세부 정보" => ("Details", "詳細", "详细信息"),
         "전체 보기" => ("Show all", "すべて表示", "展开全部"),
         "접기" => ("Collapse", "折りたたむ", "收起"),

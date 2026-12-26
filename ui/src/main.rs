@@ -8263,64 +8263,45 @@ mod url_safety_tests {
     }
 
     #[test]
-    fn resolve_action_card_display_uses_status_and_tool_fallbacks_when_154_missing() {
+    fn action_card_without_154_lists_every_tool_and_picks_none() {
         let mut msg = ChatMessage::model(String::new(), String::new(), String::new());
+        msg.awaiting_input = true;
         msg.action_cards.push(crate::ipc::ActionCard {
             id: "c1".into(),
             ..Default::default()
         });
-        msg.awaiting_input = true;
-
-        let bare = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
-        assert_eq!(bare.title, "Waiting for your reply");
-        assert_eq!(bare.description, "Reply to continue this turn.");
-        assert!(bare.details_body.is_empty());
-
-        msg.status_text = "Confirm shell command".into();
-        let status_only = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
-        assert_eq!(status_only.title, "Confirm shell command");
-        assert_eq!(status_only.description, "Reply to continue this turn.");
-        assert!(status_only.details_body.is_empty());
-
+        // 실제 서버 순서: 허락을 기다리는 도구가 먼저, 허락이 필요 없는 도구가 나중에 온다.
+        msg.status_text = "Preparing your note deletion".into();
         msg.tool_activities = vec![
             crate::ipc::RemoteToolActivity {
                 id: "t1".into(),
-                name: "read_file".into(),
-                action: "Read".into(),
-                summary: "Cargo.toml".into(),
+                name: "Running MCP tool".into(),
+                tool_name: "execute_mcp".into(),
                 ..Default::default()
             },
             crate::ipc::RemoteToolActivity {
                 id: "t2".into(),
-                name: "run_command".into(),
-                action: "Run".into(),
-                summary: "rm -rf target/tmp".into(),
-                explanation: "Clean scratch files".into(),
+                name: "Running command".into(),
+                tool_name: "run_command".into(),
+                explanation: "Reading hello.txt".into(),
                 ..Default::default()
             },
         ];
-        let with_both = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
-        assert_eq!(with_both.title, "Confirm shell command");
-        assert_eq!(with_both.description, "run_command — Clean scratch files");
-        assert_eq!(with_both.details_body, "rm -rf target/tmp");
+        let d = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
+        assert_eq!(d.title, "Waiting for your reply");
+        assert!(d.description.contains("did not say exactly"));
+        assert!(
+            d.details_body.contains("execute_mcp") && d.details_body.contains("Reading hello.txt")
+        );
 
-        msg.status_text.clear();
-        let tool_only = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
-        assert_eq!(tool_only.title, "run_command");
-        assert_eq!(tool_only.description, "Clean scratch files");
-        assert_eq!(tool_only.details_body, "rm -rf target/tmp");
-
-        msg.tool_activities[1].explanation.clear();
-        msg.tool_activities[1].action.clear();
-        let summary_only = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
-        assert_eq!(summary_only.title, "run_command");
-        assert!(summary_only.description.is_empty());
-        assert_eq!(summary_only.details_body, "rm -rf target/tmp");
-
-        let resolved = crate::chat_view::resolve_action_card_display(&msg, false, Locale::En);
-        assert_eq!(resolved.title, "Action card");
-        assert_eq!(resolved.description, "This turn included an action card.");
-        assert!(resolved.details_body.is_empty());
+        msg.action_cards[0].title = "Delete note?".into();
+        let d = crate::chat_view::resolve_action_card_display(&msg, true, Locale::En);
+        assert_eq!(d.title, "Delete note?");
+        assert!(d.details_body.is_empty() && !d.description.contains("hello.txt"));
+        msg.action_cards[0].title.clear();
+        let d = crate::chat_view::resolve_action_card_display(&msg, false, Locale::En);
+        assert_eq!(d.title, "Action card");
+        assert!(d.details_body.is_empty());
     }
 
     #[test]

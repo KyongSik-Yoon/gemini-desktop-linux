@@ -1229,9 +1229,8 @@ fn action_card_click_and_state_guards() {
             Size::new(WINDOW.0, WINDOW.1),
             app.view(window::Id::unique()),
         );
-        assert!(sim.find("write_to_file").is_ok());
-        assert!(sim.find("Write").is_ok());
-        assert!(sim.find("README.md").is_ok());
+        assert!(sim.find("Waiting for your reply").is_ok());
+        assert!(sim.find("• run_command · Run · cargo test --quiet\n• write_to_file · Write · README.md").is_ok());
         assert!(sim.find("Cancel").is_ok());
         assert!(sim.find("Allow").is_ok());
         assert!(sim.find("Approval required").is_err());
@@ -1274,9 +1273,7 @@ fn action_card_click_and_state_guards() {
             Size::new(WINDOW.0, WINDOW.1),
             status_fallback.view(window::Id::unique()),
         );
-        assert!(sim.find("Waiting for command approval").is_ok());
-        assert!(sim.find("run_command — Clean temporary build artifacts").is_ok());
-        assert!(sim.find("rm -rf target/tmp").is_ok());
+        assert!(sim.find("Waiting for command approval\n• run_command · Run · Clean temporary build artifacts · rm -rf target/tmp").is_ok());
         assert!(sim.find("Allow").is_ok());
         assert!(sim.find("Cancel").is_ok());
     }
@@ -1292,7 +1289,6 @@ fn action_card_click_and_state_guards() {
             bare_fallback.view(window::Id::unique()),
         );
         assert!(sim.find("Waiting for your reply").is_ok());
-        assert!(sim.find("Reply to continue this turn.").is_ok());
         assert!(sim.find("Allow").is_ok());
         assert!(sim.find("Cancel").is_ok());
     }
