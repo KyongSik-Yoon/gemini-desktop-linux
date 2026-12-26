@@ -1318,8 +1318,8 @@ func startSSE(w http.ResponseWriter) (func(event string, payload any) error, boo
 		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
 			return err
 		}
-		flusher.Flush()
-		return nil
+		// Flusher.Flush는 오류를 버린다. 이미 끊긴 앱에 보낸 것을 받은 것으로 세지 않도록 오류를 본다.
+		return http.NewResponseController(w).Flush()
 	}, true
 }
 
