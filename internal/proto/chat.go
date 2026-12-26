@@ -9,6 +9,11 @@ import (
 	"strings"
 )
 
+const (
+	fileTagPrefix  = "[file-tag:"
+	fileTagPattern = `\[file-tag: code-generated-file-[0-9a-fA-F-]+\]|\[file-tag:[^\[\]\n]*\z`
+)
+
 var (
 	spanTagRe               = regexp.MustCompile(`\[span_\d+\]\((?:start|end)_span\)`)
 	followUpTagRe           = regexp.MustCompile(`(?s)<FollowUp\b([^>]*?)/>`)
@@ -19,6 +24,13 @@ var (
 	actionCardPlaceholderRe = regexp.MustCompile(`(?:\!?\[[^\]]*\]\((https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*))\)|(https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)))`)
 	excessiveNewlinesRe     = regexp.MustCompile(`\n{3,}`)
 	trailingURLRe           = regexp.MustCompile(`(?:!?\[[^\]\n]*\]\()?https?://([A-Za-z0-9./_-]*)$`)
+	fileTagRe               = regexp.MustCompile(
+		`(?m)^[ \t]*(?:(?:` + fileTagPattern + `)[ \t]*)+(?:\r?\n|\z)` +
+			`|(?m)^[ \t]*(?:(?:` + fileTagPattern + `)[ \t]*)+` +
+			`|(?m)[ \t]*(?:(?:` + fileTagPattern + `)[ \t]*)+(\r?)$` +
+			`|([ \t]+)(?:` + fileTagPattern + `)(?:[ \t]*(?:` + fileTagPattern + `))*[ \t]+` +
+			`|(?:` + fileTagPattern + `)`,
+	)
 )
 
 // RobinService 대화 클라이언트 열거형 상수
@@ -76,6 +88,16 @@ const (
 	extContinuationIdentifiersRs uint32 = 1014
 )
 
+const (
+	capabilityCardBlock              int32 = 68
+	capabilityGeneratedFileRendering int32 = 97
+)
+
+var defaultChatCapabilities = [...]int32{
+	capabilityCardBlock,
+	capabilityGeneratedFileRendering,
+}
+
 // EncodeChatRequestMetadata는 RobinService 대화/스트리밍 RPC용 RequestMetadata를 인코딩한다.
 func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 	if locale == "" {
@@ -93,6 +115,11 @@ func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 		logMeta.AppendString(17, strings.ToUpper(deviceID))
 	}
 
+	caps := NewBuilder()
+	for _, id := range defaultChatCapabilities {
+		caps.AppendInt32(2, id)
+	}
+
 	tz := NewBuilder()
 	tz.AppendString(1, timeZone)
 
@@ -101,6 +128,7 @@ func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 	b.AppendMessage(3, logMeta.Bytes())
 	b.AppendInt32(4, ClientTypeMacOS)
 	b.AppendInt32(5, UISourceFullScreen)
+	b.AppendMessage(6, caps.Bytes())
 	b.AppendString(7, locale)
 	b.AppendMessage(19, tz.Bytes())
 	return b.Bytes()
@@ -1036,6 +1064,8 @@ func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) 
 	} else if out.CompletenessState == CompletenessComplete && strings.Contains(displayText, lmdxURLPath) {
 		out.hiddenDisplay = displayText
 	}
+	displayText = stripFileTags(displayText)
+	cleanText = stripFileTags(cleanText)
 	displayText, endsWithLMDX := stripLMDXPlaceholders(displayText)
 	allowIncompleteTail := out.CompletenessState != CompletenessComplete
 	strippedDisplay, followUp, elicitations, hadInteractive := extractInteractiveSuggestionsWithMode(displayText, allowIncompleteTail)
@@ -1080,6 +1110,35 @@ func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) 
 }
 
 const actionCardURLPath = "googleusercontent.com/action_card_content/"
+
+func stripFileTags(raw string) string {
+	if !strings.Contains(raw, fileTagPrefix) {
+		return raw
+	}
+	stripped := false
+	cleaned, codeRanges := replaceOutsideCodeWithRanges(raw, markdownCodeRanges(raw), fileTagRe, func(_ string, sub []string) string {
+		stripped = true
+		if len(sub) > 2 && sub[2] != "" {
+			return " "
+		}
+		if len(sub) > 1 && sub[1] != "" {
+			return sub[1]
+		}
+		return ""
+	})
+	if !stripped {
+		return raw
+	}
+	cleaned, codeRanges = replaceOutsideCodeWithRanges(cleaned, codeRanges, excessiveNewlinesRe, func(string, []string) string {
+		return "\n\n"
+	})
+	safeFloor := 0
+	if len(codeRanges) > 0 {
+		safeFloor = codeRanges[len(codeRanges)-1][1]
+	}
+	cleaned = cleaned[:safeFloor+len(strings.TrimRight(cleaned[safeFloor:], " \t\r\n"))]
+	return strings.TrimLeft(cleaned, "\r\n")
+}
 
 // trimPartialPlaceholder는 받는 중인 글 끝에 걸린 카드나 꾸밈 요소의 주소를 가린다. 주소가 덜 왔을 수 있어, 그대로 두면
 // 주소 조각이 화면에 비치고 잘린 번호로 엉뚱한 카드가 생긴다. 다음 조각이나 마지막 글에서 온전히 처리된다.
