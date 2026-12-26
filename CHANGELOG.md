@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **Stop Also Ends Background Commands**: When Gemini moved a long command on your PC to the background, pressing Stop left it running until it finished by itself. Stop now ends it, along with everything it started, and does the same for the local helpers that stop with the chat. Commands from earlier answers that finished normally, such as a dev server you asked for, and commands from other chats keep running.
+
 ## [v0.10.1] - 2026-12-23
 
 

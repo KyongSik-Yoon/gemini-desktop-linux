@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/proto"
+	"github.com/sam/gemini-remote-linux/internal/robin"
 	"github.com/sam/gemini-remote-linux/internal/tools"
 )
 
@@ -484,5 +485,65 @@ func TestStopLocalAgentsEndsTheirRunningCommand(t *testing.T) {
 				t.Fatalf("멈춘 뒤의 호출 거절=%v", refused)
 			}
 		})
+	}
+}
+
+func startBackgroundCommand(t *testing.T, d *Daemon, conv string) string {
+	t.Helper()
+	res := d.executor.ExecuteCall(context.Background(), tools.CallRequest{Name: "run_command", SessionID: conv, Args: map[string]any{
+		"command": "sleep 300 & wait", "WaitMsBeforeAsync": 50, "Cwd": t.TempDir(),
+	}}, false).Response
+	id, _ := res["command_id"].(string)
+	if res["status"] != "running" || id == "" {
+		t.Fatalf("명령이 뒤로 넘어가지 않음: %v", res)
+	}
+	return id
+}
+
+func commandStatus(d *Daemon, conv, id string) any {
+	return d.executor.ExecuteCall(context.Background(), tools.CallRequest{Name: "command_status", SessionID: conv, Args: map[string]any{
+		"command_id": id, "wait_seconds": 1,
+	}}, false).Response["status"]
+}
+
+func TestStopLocalAgentsKillsTheirBackgroundCommands(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	t.Cleanup(d.executor.Close)
+	newFakeWorkers(d)
+	for name, parent := range map[string]string{"mine": "c_parent", "theirs": "c_other"} {
+		if res, err := delegate(d, 30*time.Millisecond, tools.LocalAgentRequest{ParentSessionID: parent, Prompt: name}); err != nil || !res.StillRunning {
+			t.Fatalf("%s 시작 실패: %+v, err=%v", name, res, err)
+		}
+	}
+	mine, theirs := startBackgroundCommand(t, d, "c_mine"), startBackgroundCommand(t, d, "c_theirs")
+	if err := d.StopLocalAgents(context.Background(), "c_parent"); err != nil {
+		t.Fatal(err)
+	}
+	if got := commandStatus(d, "c_mine", mine); got != "completed" {
+		t.Fatalf("함께 멈춘 도우미의 명령이 끝나야 함: %v", got)
+	}
+	if got := commandStatus(d, "c_theirs", theirs); got != "running" {
+		t.Fatalf("다른 대화의 도우미 명령은 계속 돌아야 함: %v", got)
+	}
+}
+
+func TestTurnCompletedKeepsEarlierBackgroundCommands(t *testing.T) {
+	d := newTestLocalAgentDaemon(t, nil)
+	t.Cleanup(d.executor.Close)
+	var server, job string
+	d.sessionRunner = func(_ context.Context, _, _ string, hooks robin.SessionHooks) error {
+		server = startBackgroundCommand(t, d, "c_1")
+		hooks.OnToolEvent(robin.ToolExecEvent{SessionID: "c_1", Phase: "turn_completed"})
+		job = startBackgroundCommand(t, d, "c_1")
+		return nil
+	}
+	d.runSessionLoop(t.Context(), t.Context(), "c_1", &sessionEntry{id: 1, refreshCh: make(chan struct{}, 1)}, "", true)
+	d.StopConversation("c_1")
+	d.ResumeConversation("c_1")
+	if got := commandStatus(d, "c_1", job); got != "completed" {
+		t.Fatalf("멈춘 턴의 명령이 끝나야 함: %v", got)
+	}
+	if got := commandStatus(d, "c_1", server); got != "running" {
+		t.Fatalf("끝난 턴이 켜 둔 명령은 계속 돌아야 함: %v", got)
 	}
 }
