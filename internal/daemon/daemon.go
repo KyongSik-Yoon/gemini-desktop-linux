@@ -570,7 +570,7 @@ func (d *Daemon) runSessionLoop(parentCtx, sessionCtx context.Context, routingKe
 		OnToolEvent: func(ev robin.ToolExecEvent) {
 			d.recordToolEvent(ev)
 			if ev.Phase == "turn_completed" {
-				d.stopLocalAgentsIfAborted(routingKey)
+				d.settleFinishedTurn(routingKey)
 			}
 		},
 		OnTurnEndedEarly: func() {
