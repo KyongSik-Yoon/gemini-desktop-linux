@@ -706,6 +706,40 @@ func TestStreamKeepsOnlyCardsOfTheLatestText(t *testing.T) {
 	}
 }
 
+func TestStreamPreservesConfirmationCardMetadata(t *testing.T) {
+	const cardURL = "http://googleusercontent.com/action_card_content/42"
+
+	allowAction := proto.NewBuilder()
+	allowAction.AppendString(4, "Allow")
+	allowBtn := proto.NewBuilder()
+	allowBtn.AppendString(1, "Allow")
+	allowBtn.AppendMessage(2, allowAction.Bytes())
+	confirm := proto.NewBuilder()
+	confirm.AppendString(2, "Run delegate_task?")
+	confirm.AppendMessage(7, allowBtn.Bytes())
+	extMap := proto.NewBuilder()
+	extMap.AppendMessage(154, confirm.Bytes())
+	cardContent := proto.NewBuilder()
+	cardContent.AppendString(1, cardURL)
+	cardContent.AppendMessage(2, extMap.Bytes())
+	richExt := proto.NewBuilder()
+	richExt.AppendMessage(35, cardContent.Bytes())
+
+	dt := proto.NewBuilder()
+	dt.AppendString(1, "\n\n"+cardURL)
+	mr := proto.NewBuilder()
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendMessage(13, richExt.Bytes())
+	mr.AppendInt32(19, 1)
+	enrichedEv := proto.NewBuilder()
+	enrichedEv.AppendMessage(1, mr.Bytes())
+
+	_, final := streamChunks(t, enrichedEv.Bytes(), answerEvent("\n\n"+cardURL, "", 2))
+	if len(final.ActionCards) != 1 || final.ActionCards[0].Title != "Run delegate_task?" || final.ActionCards[0].AllowReply != "Allow" {
+		t.Fatalf("subsequent bare chunk dropped #154 metadata: %+v", final.ActionCards)
+	}
+}
+
 func TestStreamTellsWhenGeminiStopsWaiting(t *testing.T) {
 	chunks, final := streamChunks(t, taskEvent("Asking", 2), answerEvent("Which one?", "", 1), taskEvent("Working again", 4))
 	var states []string

@@ -747,6 +747,22 @@ pub struct ActionCard {
     pub id: String,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub details_label: String,
+    #[serde(default)]
+    pub details_body: String,
+    #[serde(default)]
+    pub allow_label: String,
+    #[serde(default)]
+    pub allow_reply: String,
+    #[serde(default)]
+    pub cancel_label: String,
+    #[serde(default)]
+    pub cancel_reply: String,
 }
 
 #[allow(dead_code)]

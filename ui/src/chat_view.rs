@@ -54,6 +54,92 @@ pub(crate) fn format_error_banner_text(err: &str) -> Cow<'_, str> {
     }
 }
 
+pub(crate) struct ActionCardDisplay<'a> {
+    pub(crate) title: Cow<'a, str>,
+    pub(crate) description: Cow<'a, str>,
+    pub(crate) details_label: Cow<'a, str>,
+    pub(crate) details_body: Cow<'a, str>,
+}
+
+fn non_empty_trimmed(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// 이번 턴의 상태 글과 도구를 모두 적는다. 서버가 어느 도구의 허락인지 알려 주지 않으므로 하나만 고르지 않는다.
+fn action_card_turn_log(msg: &ChatMessage) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(non_empty_trimmed(&msg.status_text).map(str::to_string));
+    for act in &msg.tool_activities {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in [
+            &act.name,
+            &act.tool_name,
+            &act.action,
+            &act.explanation,
+            &act.summary,
+        ] {
+            if let Some(part) = non_empty_trimmed(part)
+                && !parts.contains(&part)
+            {
+                parts.push(part);
+            }
+        }
+        if !parts.is_empty() {
+            lines.push(format!("• {}", parts.join(" · ")));
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn resolve_action_card_display(
+    msg: &ChatMessage,
+    active_awaiting_input: bool,
+    loc: Locale,
+) -> ActionCardDisplay<'_> {
+    let field = |get: fn(&crate::ipc::ActionCard) -> &String| {
+        msg.primary_action_card()
+            .and_then(|c| non_empty_trimmed(get(c)))
+    };
+    let (title, description) = (field(|c| &c.title), field(|c| &c.description));
+    let (label, body) = (field(|c| &c.details_label), field(|c| &c.details_body));
+    let unexplained = active_awaiting_input
+        && msg.primary_action_card().is_some()
+        && title.is_none()
+        && description.is_none()
+        && body.is_none();
+    let (default_title, default_description) = if unexplained {
+        (
+            "답변 대기 중",
+            "무엇을 허락하는지 Gemini가 정확히 알려 주지 않았습니다. 확실하지 않으면 취소하고 물어보세요.",
+        )
+    } else if active_awaiting_input {
+        ("답변 대기 중", "계속하려면 답변을 입력해 주세요.")
+    } else {
+        ("작업 카드", "이 턴에 작업 카드가 포함되어 있습니다.")
+    };
+    let log = if unexplained {
+        action_card_turn_log(msg)
+    } else {
+        String::new()
+    };
+    let default_label = if log.is_empty() {
+        ""
+    } else {
+        t(loc, "이번 턴의 활동")
+    };
+    ActionCardDisplay {
+        title: title.unwrap_or_else(|| t(loc, default_title)).into(),
+        description: match description {
+            Some(d) => d.into(),
+            None if body.is_some() => "".into(),
+            None => t(loc, default_description).into(),
+        },
+        details_label: label.unwrap_or(default_label).into(),
+        details_body: body.map_or(Cow::Owned(log), Cow::Borrowed),
+    }
+}
+
 /// 도우미 묶음 전체의 모습. 하나라도 돌고 있으면 도는 중이다.
 fn subagents_look(subagents: &[SubagentActivity]) -> SubagentLook {
     let any = |look| subagents.iter().any(|sub| sub.look() == look);
@@ -2420,8 +2506,13 @@ impl App {
                     content = content.push(sub_section);
                 }
 
-                let active_awaiting_input = msg.awaiting_input && is_last && msg.ask.is_none();
-                let has_action_card = active_awaiting_input || !msg.action_cards.is_empty();
+                let active_awaiting_input = msg.awaiting_input
+                    && is_last
+                    && !is_streaming_here
+                    && msg.ask.is_none();
+                let has_explicit_action_card = !msg.action_cards.is_empty();
+                let has_action_card =
+                    !is_streaming_here && (active_awaiting_input || has_explicit_action_card);
 
                 let has_body = !msg.raw_text.is_empty()
                     || !msg.generated_images.is_empty()
@@ -2458,34 +2549,206 @@ impl App {
                     content = content.push(self.view_past_ask_card(idx));
 
                     if has_action_card {
-                        let title_label = if active_awaiting_input {
-                            t(loc, "답변 대기 중")
-                        } else {
-                            t(loc, "작업 카드")
-                        };
-                        let body_label = if active_awaiting_input {
-                            t(loc, "계속하려면 답변을 입력해 주세요.")
-                        } else {
-                            t(loc, "이 턴에 작업 카드가 포함되어 있습니다.")
-                        };
-                        let card_col = column![
+                        let primary_card = msg.primary_action_card();
+                        let display = resolve_action_card_display(msg, active_awaiting_input, loc);
+                        let mut card_col = column![
                             row![
                                 Icon::Flag.view(16.0, text_muted),
-                                text(title_label)
+                                text(display.title)
                                     .size(14.0)
                                     .font(font_semibold())
                                     .color(text_primary),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
-                            text(body_label)
-                                .size(13.5)
-                                .line_height(text::LineHeight::Relative(1.5))
-                                .color(text_secondary)
-                                .wrapping(text::Wrapping::WordOrGlyph),
                         ]
-                        .spacing(8)
+                        .spacing(10)
                         .width(Fill);
+
+                        if !display.description.is_empty() {
+                            card_col = card_col.push(
+                                text(display.description)
+                                    .size(13.5)
+                                    .line_height(text::LineHeight::Relative(1.5))
+                                    .color(text_secondary)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            );
+                        }
+
+                        if !display.details_body.is_empty() {
+                            let is_long_details = display.details_body.chars().count() > 360
+                                || display.details_body.lines().count() > 8;
+                            if !display.details_label.is_empty() || is_long_details {
+                                let header_label = if !display.details_label.is_empty() {
+                                    display.details_label
+                                } else {
+                                    t(loc, "세부 정보").into()
+                                };
+                                let mut details_header = row![
+                                    text(header_label)
+                                        .size(12.0)
+                                        .font(font_medium())
+                                        .color(text_muted),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .width(Fill);
+                                if is_long_details {
+                                    let toggle_label = if msg.action_card_details_expanded {
+                                        t(loc, "접기")
+                                    } else {
+                                        t(loc, "전체 보기")
+                                    };
+                                    let chevron = if msg.action_card_details_expanded {
+                                        Icon::ChevronUp.view(14.0, text_muted)
+                                    } else {
+                                        Icon::ChevronDown.view(14.0, text_muted)
+                                    };
+                                    details_header = details_header
+                                        .push(space::horizontal())
+                                        .push(
+                                            button(
+                                                row![
+                                                    text(toggle_label)
+                                                        .size(11.5)
+                                                        .color(text_muted),
+                                                    chevron,
+                                                ]
+                                                .spacing(4)
+                                                .align_y(Alignment::Center),
+                                            )
+                                            .on_press(Message::ToggleActionCardDetails(idx))
+                                            .padding([2, 6])
+                                            .style(move |_, status| {
+                                                ghost_btn_style(status, bg_hover, text_secondary, 8.0)
+                                            }),
+                                        );
+                                }
+                                card_col = card_col.push(details_header);
+                            }
+
+                            let details_bg = pal.bg_composer;
+                            let details_text = text(display.details_body)
+                                .size(12.5)
+                                .line_height(text::LineHeight::Relative(1.45))
+                                .color(text_secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph);
+                            let details_content: Element<'_, Message> =
+                                if is_long_details && !msg.action_card_details_expanded {
+                                    container(
+                                        scrollable(details_text)
+                                            .width(Fill)
+                                            .direction(scrollable::Direction::Vertical(
+                                                scrollable::Scrollbar::default()
+                                                    .width(5)
+                                                    .scroller_width(5)
+                                                    .spacing(4),
+                                            ))
+                                            .style(move |_, status| {
+                                                AppTheme::overflow_scrollable_style_with_fg(
+                                                    text_secondary,
+                                                    status,
+                                                )
+                                            }),
+                                    )
+                                    .max_height(220.0)
+                                    .width(Fill)
+                                    .into()
+                                } else {
+                                    details_text.into()
+                                };
+                            card_col = card_col.push(
+                                container(details_content)
+                                    .padding([10, 12])
+                                    .width(Fill)
+                                    .style(move |_| container::Style {
+                                        background: Some(Background::Color(details_bg)),
+                                        border: Border {
+                                            radius: 10.0.into(),
+                                            width: 1.0,
+                                            color: border_subtle,
+                                        },
+                                        ..container::Style::default()
+                                    }),
+                            );
+                        }
+
+                        if has_explicit_action_card
+                            && active_awaiting_input
+                            && !self.reply_target().0.is_empty()
+                        {
+                            let cancel_label = primary_card
+                                .and_then(|c| non_empty_trimmed(&c.cancel_label))
+                                .map(str::to_string)
+                                .unwrap_or_else(|| t(loc, "취소").to_string());
+                            let allow_label = primary_card
+                                .and_then(|c| non_empty_trimmed(&c.allow_label))
+                                .map(str::to_string)
+                                .unwrap_or_else(|| t(loc, "허용").to_string());
+                            let accent = pal.accent;
+                            let accent_fg = pal.accent_fg;
+                            let bg_chip = pal.bg_chip;
+                            let bg_hover = pal.bg_hover;
+
+                            let cancel_btn = button(
+                                text(cancel_label)
+                                    .size(12.5)
+                                    .font(font_medium())
+                                    .color(text_primary),
+                            )
+                            .on_press(Message::SubmitActionCardReply(idx, false))
+                            .padding([6, 14])
+                            .style(move |_, status| {
+                                let hovered = matches!(status, button::Status::Hovered);
+                                button::Style {
+                                    background: Some(Background::Color(if hovered {
+                                        bg_hover
+                                    } else {
+                                        bg_chip
+                                    })),
+                                    text_color: text_primary,
+                                    border: Border {
+                                        radius: 14.0.into(),
+                                        width: 1.0,
+                                        color: border_subtle,
+                                    },
+                                    ..button::Style::default()
+                                }
+                            });
+
+                            let allow_btn = button(
+                                text(allow_label)
+                                    .size(12.5)
+                                    .font(font_medium())
+                                    .color(accent_fg),
+                            )
+                            .on_press(Message::SubmitActionCardReply(idx, true))
+                            .padding([6, 14])
+                            .style(move |_, status| {
+                                let hovered = matches!(status, button::Status::Hovered);
+                                button::Style {
+                                    background: Some(Background::Color(if hovered {
+                                        mix(accent, Color::BLACK, 0.08)
+                                    } else {
+                                        accent
+                                    })),
+                                    text_color: accent_fg,
+                                    border: Border {
+                                        radius: 14.0.into(),
+                                        width: 0.0,
+                                        color: Color::TRANSPARENT,
+                                    },
+                                    ..button::Style::default()
+                                }
+                            });
+
+                            card_col = card_col.push(
+                                row![space::horizontal(), cancel_btn, allow_btn]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center)
+                                    .width(Fill),
+                            );
+                        }
 
                         content = content.push(
                             container(card_col)

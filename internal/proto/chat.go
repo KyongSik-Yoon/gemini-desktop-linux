@@ -9,6 +9,11 @@ import (
 	"strings"
 )
 
+const (
+	fileTagPrefix  = "[file-tag:"
+	fileTagPattern = `\[file-tag: code-generated-file-[0-9a-fA-F-]+\]|\[file-tag:[^\[\]\n]*\z`
+)
+
 var (
 	spanTagRe               = regexp.MustCompile(`\[span_\d+\]\((?:start|end)_span\)`)
 	followUpTagRe           = regexp.MustCompile(`(?s)<FollowUp\b([^>]*?)/>`)
@@ -19,6 +24,13 @@ var (
 	actionCardPlaceholderRe = regexp.MustCompile(`(?:\!?\[[^\]]*\]\((https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*))\)|(https?://googleusercontent\.com/action_card_content/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)))`)
 	excessiveNewlinesRe     = regexp.MustCompile(`\n{3,}`)
 	trailingURLRe           = regexp.MustCompile(`(?:!?\[[^\]\n]*\]\()?https?://([A-Za-z0-9./_-]*)$`)
+	fileTagRe               = regexp.MustCompile(
+		`(?m)^[ \t]*(?:(?:` + fileTagPattern + `)[ \t]*)+(?:\r?\n|\z)` +
+			`|(?m)^[ \t]*(?:(?:` + fileTagPattern + `)[ \t]*)+` +
+			`|(?m)[ \t]*(?:(?:` + fileTagPattern + `)[ \t]*)+(\r?)$` +
+			`|([ \t]+)(?:` + fileTagPattern + `)(?:[ \t]*(?:` + fileTagPattern + `))*[ \t]+` +
+			`|(?:` + fileTagPattern + `)`,
+	)
 )
 
 // RobinService 대화 클라이언트 열거형 상수
@@ -76,6 +88,16 @@ const (
 	extContinuationIdentifiersRs uint32 = 1014
 )
 
+const (
+	capabilityCardBlock              int32 = 68
+	capabilityGeneratedFileRendering int32 = 97
+)
+
+var defaultChatCapabilities = [...]int32{
+	capabilityCardBlock,
+	capabilityGeneratedFileRendering,
+}
+
 // EncodeChatRequestMetadata는 RobinService 대화/스트리밍 RPC용 RequestMetadata를 인코딩한다.
 func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 	if locale == "" {
@@ -93,6 +115,11 @@ func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 		logMeta.AppendString(17, strings.ToUpper(deviceID))
 	}
 
+	caps := NewBuilder()
+	for _, id := range defaultChatCapabilities {
+		caps.AppendInt32(2, id)
+	}
+
 	tz := NewBuilder()
 	tz.AppendString(1, timeZone)
 
@@ -101,6 +128,7 @@ func EncodeChatRequestMetadata(locale, timeZone, deviceID string) []byte {
 	b.AppendMessage(3, logMeta.Bytes())
 	b.AppendInt32(4, ClientTypeMacOS)
 	b.AppendInt32(5, UISourceFullScreen)
+	b.AppendMessage(6, caps.Bytes())
 	b.AppendString(7, locale)
 	b.AppendMessage(19, tz.Bytes())
 	return b.Bytes()
@@ -307,8 +335,16 @@ type ElicitationsGroup struct {
 }
 
 type ActionCard struct {
-	ID  string `json:"id"`
-	URL string `json:"url,omitempty"`
+	ID           string `json:"id"`
+	URL          string `json:"url,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Description  string `json:"description,omitempty"`
+	DetailsLabel string `json:"details_label,omitempty"`
+	DetailsBody  string `json:"details_body,omitempty"`
+	AllowLabel   string `json:"allow_label,omitempty"`
+	AllowReply   string `json:"allow_reply,omitempty"`
+	CancelLabel  string `json:"cancel_label,omitempty"`
+	CancelReply  string `json:"cancel_reply,omitempty"`
 }
 
 // ConversationTurn은 대화방 내 단일 질문-응답 턴이다.
@@ -989,6 +1025,7 @@ func decodeModelResponse(data []byte) decodedModelResponse {
 func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) decodedModelResponse {
 	var out decodedModelResponse
 	var displayText, cleanText string
+	var extCards []ActionCard
 	fields, _ := ParseFields(data)
 	for _, f := range fields {
 		switch f.Num {
@@ -1022,6 +1059,9 @@ func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) 
 				if art, ok := decodeTurnArtifact(f.Bytes); ok {
 					out.Artifacts = append(out.Artifacts, art)
 				}
+				if decodedCards := decodeActionCardExtensions(f.Bytes); len(decodedCards) > 0 {
+					extCards = append(extCards, decodedCards...)
+				}
 			}
 		case 19:
 			out.CompletenessState = int32(f.Varint)
@@ -1036,6 +1076,8 @@ func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) 
 	} else if out.CompletenessState == CompletenessComplete && strings.Contains(displayText, lmdxURLPath) {
 		out.hiddenDisplay = displayText
 	}
+	displayText = stripFileTags(displayText)
+	cleanText = stripFileTags(cleanText)
 	displayText, endsWithLMDX := stripLMDXPlaceholders(displayText)
 	allowIncompleteTail := out.CompletenessState != CompletenessComplete
 	strippedDisplay, followUp, elicitations, hadInteractive := extractInteractiveSuggestionsWithMode(displayText, allowIncompleteTail)
@@ -1073,13 +1115,268 @@ func decodeModelResponseRevealed(data []byte, revealed map[string]RevealedText) 
 		_, displayCards := extractActionCards(displayText)
 		cards = displayCards
 	}
+	cards = mergeDecodedActionCards(cards, extCards)
 	if len(cards) > 0 {
 		out.ActionCards = cards
 	}
 	return out
 }
 
+func MergeActionCardMetadata(prev, next []ActionCard) []ActionCard {
+	if len(next) == 0 || len(prev) == 0 {
+		return next
+	}
+	out := append([]ActionCard(nil), next...)
+	for i := range out {
+		if out[i].ID == "" {
+			continue
+		}
+		for _, old := range prev {
+			if old.ID == out[i].ID {
+				mergeActionCardFields(&out[i], old)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func mergeDecodedActionCards(base, extra []ActionCard) []ActionCard {
+	if len(extra) == 0 {
+		return base
+	}
+	out := append([]ActionCard(nil), base...)
+	for _, item := range extra {
+		if item.ID == "" && item.Title == "" && item.Description == "" {
+			continue
+		}
+		merged := false
+		for i := range out {
+			if item.ID != "" && out[i].ID == item.ID {
+				mergeActionCardFields(&out[i], item)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func mergeActionCardFields(dst *ActionCard, src ActionCard) {
+	if dst.URL == "" && src.URL != "" {
+		dst.URL = src.URL
+	}
+	if dst.Title == "" && src.Title != "" {
+		dst.Title = src.Title
+	}
+	if dst.Description == "" && src.Description != "" {
+		dst.Description = src.Description
+	}
+	if dst.DetailsLabel == "" && src.DetailsLabel != "" {
+		dst.DetailsLabel = src.DetailsLabel
+	}
+	if dst.DetailsBody == "" && src.DetailsBody != "" {
+		dst.DetailsBody = src.DetailsBody
+	}
+	if dst.AllowLabel == "" && src.AllowLabel != "" {
+		dst.AllowLabel = src.AllowLabel
+	}
+	if dst.AllowReply == "" && src.AllowReply != "" {
+		dst.AllowReply = src.AllowReply
+	}
+	if dst.CancelLabel == "" && src.CancelLabel != "" {
+		dst.CancelLabel = src.CancelLabel
+	}
+	if dst.CancelReply == "" && src.CancelReply != "" {
+		dst.CancelReply = src.CancelReply
+	}
+}
+
+func decodeActionCardExtensions(data []byte) []ActionCard {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return nil
+	}
+	var cards []ActionCard
+	for _, f := range fields {
+		if f.Num != 35 || f.WireType != WireBytes {
+			continue
+		}
+		if card, ok := decodeActionCardContent(f.Bytes); ok {
+			cards = append(cards, card)
+		}
+	}
+	return cards
+}
+
+func decodeActionCardContent(data []byte) (ActionCard, bool) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return ActionCard{}, false
+	}
+	var card ActionCard
+	for _, f := range fields {
+		switch f.Num {
+		case 1:
+			if f.WireType == WireBytes && card.URL == "" {
+				urlStr := strings.TrimSpace(string(f.Bytes))
+				if sub := actionCardPlaceholderRe.FindStringSubmatch(urlStr); len(sub) >= 5 {
+					if sub[2] != "" {
+						card.URL = strings.TrimSpace(sub[1])
+						card.ID = strings.TrimSpace(sub[2])
+					} else if sub[4] != "" {
+						card.URL = strings.TrimSpace(sub[3])
+						card.ID = strings.TrimSpace(sub[4])
+					}
+				}
+			}
+		case 2:
+			if f.WireType == WireBytes {
+				extFields, _ := ParseFields(f.Bytes)
+				for _, ef := range extFields {
+					if ef.Num == 154 && ef.WireType == WireBytes {
+						decodeToolConfirmationCard(ef.Bytes, &card)
+					}
+				}
+			}
+		}
+	}
+	if card.ID == "" && card.Title == "" && card.Description == "" {
+		return ActionCard{}, false
+	}
+	return card, true
+}
+
+func decodeToolConfirmationCard(data []byte, card *ActionCard) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return
+	}
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 2:
+			if card.Title == "" {
+				card.Title = strings.TrimSpace(string(f.Bytes))
+			}
+		case 3:
+			if card.Description == "" {
+				card.Description = strings.TrimSpace(string(f.Bytes))
+			}
+		case 7:
+			label, reply := decodeActionCardButton(f.Bytes)
+			if card.AllowLabel == "" && label != "" {
+				card.AllowLabel = label
+			}
+			if card.AllowReply == "" && reply != "" {
+				card.AllowReply = reply
+			}
+		case 9:
+			label, reply := decodeActionCardButton(f.Bytes)
+			if card.CancelLabel == "" && label != "" {
+				card.CancelLabel = label
+			}
+			if card.CancelReply == "" && reply != "" {
+				card.CancelReply = reply
+			}
+		case 12:
+			label, body := decodeActionCardDetails(f.Bytes)
+			if card.DetailsLabel == "" && label != "" {
+				card.DetailsLabel = label
+			}
+			if card.DetailsBody == "" && body != "" {
+				card.DetailsBody = body
+			}
+		}
+	}
+}
+
+func decodeActionCardButton(data []byte) (string, string) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return "", ""
+	}
+	var label, reply string
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 1:
+			if label == "" {
+				label = strings.TrimSpace(string(f.Bytes))
+			}
+		case 2:
+			actFields, _ := ParseFields(f.Bytes)
+			for _, af := range actFields {
+				if af.Num == 4 && af.WireType == WireBytes && reply == "" {
+					reply = strings.TrimSpace(string(af.Bytes))
+				}
+			}
+		}
+	}
+	return label, reply
+}
+
+func decodeActionCardDetails(data []byte) (string, string) {
+	fields, err := ParseFields(data)
+	if err != nil {
+		return "", ""
+	}
+	var label, body string
+	for _, f := range fields {
+		if f.WireType != WireBytes {
+			continue
+		}
+		switch f.Num {
+		case 2:
+			if label == "" {
+				label = strings.TrimSpace(string(f.Bytes))
+			}
+		case 3:
+			if body == "" {
+				body = strings.TrimSpace(string(f.Bytes))
+			}
+		}
+	}
+	return label, body
+}
+
 const actionCardURLPath = "googleusercontent.com/action_card_content/"
+
+func stripFileTags(raw string) string {
+	if !strings.Contains(raw, fileTagPrefix) {
+		return raw
+	}
+	stripped := false
+	cleaned, codeRanges := replaceOutsideCodeWithRanges(raw, markdownCodeRanges(raw), fileTagRe, func(_ string, sub []string) string {
+		stripped = true
+		if len(sub) > 2 && sub[2] != "" {
+			return " "
+		}
+		if len(sub) > 1 && sub[1] != "" {
+			return sub[1]
+		}
+		return ""
+	})
+	if !stripped {
+		return raw
+	}
+	cleaned, codeRanges = replaceOutsideCodeWithRanges(cleaned, codeRanges, excessiveNewlinesRe, func(string, []string) string {
+		return "\n\n"
+	})
+	safeFloor := 0
+	if len(codeRanges) > 0 {
+		safeFloor = codeRanges[len(codeRanges)-1][1]
+	}
+	cleaned = cleaned[:safeFloor+len(strings.TrimRight(cleaned[safeFloor:], " \t\r\n"))]
+	return strings.TrimLeft(cleaned, "\r\n")
+}
 
 // trimPartialPlaceholder는 받는 중인 글 끝에 걸린 카드나 꾸밈 요소의 주소를 가린다. 주소가 덜 왔을 수 있어, 그대로 두면
 // 주소 조각이 화면에 비치고 잘린 번호로 엉뚱한 카드가 생긴다. 다음 조각이나 마지막 글에서 온전히 처리된다.

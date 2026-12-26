@@ -2,9 +2,11 @@ package proto
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestEncodeProcessQueryFramesAndDecodeResponse(t *testing.T) {
@@ -588,6 +590,52 @@ func TestEncodeAcceptTermsOfServiceRequest(t *testing.T) {
 	}
 }
 
+func TestEncodeChatRequestMetadataIncludesFileCapabilities(t *testing.T) {
+	extractCaps := func(meta []byte) map[int32]bool {
+		got := map[int32]bool{}
+		fields, err := ParseFields(meta)
+		if err != nil {
+			t.Fatalf("parse metadata failed: %v", err)
+		}
+		for _, f := range fields {
+			if f.Num != 6 || f.WireType != WireBytes {
+				continue
+			}
+			capFields, err := ParseFields(f.Bytes)
+			if err != nil {
+				t.Fatalf("parse client_capabilities failed: %v", err)
+			}
+			for _, cf := range capFields {
+				if cf.Num == 2 && cf.WireType == WireVarint {
+					got[int32(cf.Varint)] = true
+				}
+			}
+		}
+		return got
+	}
+
+	meta := EncodeChatRequestMetadata("en-US", "Asia/Manila", "test-device-id")
+	caps := extractCaps(meta)
+	for _, want := range []int32{68, 97} {
+		if !caps[want] {
+			t.Fatalf("EncodeChatRequestMetadata missing capability %d: got=%v", want, caps)
+		}
+	}
+
+	turnReq := EncodeGetConversationTurnRequest(meta, HiddenResponse{
+		ConversationID: "c_1",
+		RequestID:      "r_1",
+		ResponseID:     "rc_1",
+	})
+	turnMeta := firstBytesField(turnReq, 6)
+	turnCaps := extractCaps(turnMeta)
+	for _, want := range []int32{68, 97, capabilityOriginalMarkup} {
+		if !turnCaps[want] {
+			t.Fatalf("EncodeGetConversationTurnRequest missing capability %d: got=%v", want, turnCaps)
+		}
+	}
+}
+
 func TestDecodeGetUserStatusResponseTosRequired(t *testing.T) {
 	tosReq := NewBuilder()
 	tosReq.AppendInt32(1, UserStatusTosRequired)
@@ -923,6 +971,130 @@ func TestDecodeActionCardAndAwaitingInputAndNestedRemyToolIdentity(t *testing.T)
 	}
 }
 
+func buildConfirmationCard154Fixture() []byte {
+	allowAction := NewBuilder()
+	allowAction.AppendString(4, "Allow")
+	allowBtn := NewBuilder()
+	allowBtn.AppendString(1, "Allow")
+	allowBtn.AppendMessage(2, allowAction.Bytes())
+	allowBtn.AppendString(10, "Allowed")
+
+	cancelAction := NewBuilder()
+	cancelAction.AppendString(4, "Cancel")
+	cancelBtn := NewBuilder()
+	cancelBtn.AppendString(1, "Cancel")
+	cancelBtn.AppendMessage(2, cancelAction.Bytes())
+	cancelBtn.AppendString(10, "Canceled")
+
+	details := NewBuilder()
+	details.AppendString(1, "terminal")
+	details.AppendString(2, "Details")
+	details.AppendString(3, `{"prompt":"Run live test"}`)
+
+	confirm := NewBuilder()
+	confirm.AppendString(2, "Run delegate_task?")
+	confirm.AppendString(3, "Allow Gemini to run delegate_task on your machine?")
+	confirm.AppendMessage(7, allowBtn.Bytes())
+	confirm.AppendMessage(9, cancelBtn.Bytes())
+	confirm.AppendInt32(10, 1)
+	confirm.AppendMessage(12, details.Bytes())
+
+	extMap := NewBuilder()
+	extMap.AppendMessage(154, confirm.Bytes())
+
+	cardContent := NewBuilder()
+	cardContent.AppendString(1, "http://googleusercontent.com/action_card_content/11030807301645194019")
+	cardContent.AppendMessage(2, extMap.Bytes())
+
+	richExt := NewBuilder()
+	richExt.AppendMessage(35, cardContent.Bytes())
+	return richExt.Bytes()
+}
+
+func TestDecodeActionCardConfirmationExtension154(t *testing.T) {
+	richExt := buildConfirmationCard154Fixture()
+
+	dt := NewBuilder()
+	dt.AppendString(1, "\n\nhttp://googleusercontent.com/action_card_content/11030807301645194019")
+
+	mr := NewBuilder()
+	mr.AppendString(1, "rc_47b664fc480af658")
+	mr.AppendMessage(2, dt.Bytes())
+	mr.AppendMessage(13, richExt)
+	mr.AppendInt32(19, CompletenessComplete)
+
+	pauseState := NewBuilder()
+	pauseState.AppendInt32(1, 2)
+	remy := NewBuilder()
+	remy.AppendMessage(5, pauseState.Bytes())
+	status := NewBuilder()
+	status.AppendMessage(13, remy.Bytes())
+
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mr.Bytes())
+	savedResp.AppendMessage(5, status.Bytes())
+
+	ids := NewBuilder()
+	ids.AppendString(1, "c_confirm_test")
+	ids.AppendString(2, "r_confirm_test")
+
+	turn := NewBuilder()
+	turn.AppendMessage(1, ids.Bytes())
+	turn.AppendMessage(4, savedResp.Bytes())
+
+	resp := NewBuilder()
+	resp.AppendMessage(1, turn.Bytes())
+
+	decoded, err := DecodeListConversationTurnsResponse(resp.Bytes())
+	if err != nil || len(decoded.Turns) != 1 {
+		t.Fatalf("decode turns failed: turns=%d err=%v", len(decoded.Turns), err)
+	}
+	cards := decoded.Turns[0].ActionCards
+	if len(cards) != 1 {
+		t.Fatalf("expected 1 action card, got %+v", cards)
+	}
+	c := cards[0]
+	if c.ID != "11030807301645194019" ||
+		c.Title != "Run delegate_task?" ||
+		c.Description != "Allow Gemini to run delegate_task on your machine?" ||
+		c.DetailsLabel != "Details" ||
+		c.DetailsBody != `{"prompt":"Run live test"}` ||
+		c.AllowLabel != "Allow" ||
+		c.AllowReply != "Allow" ||
+		c.CancelLabel != "Cancel" ||
+		c.CancelReply != "Cancel" {
+		t.Fatalf("unexpected decoded confirmation card: %+v", c)
+	}
+
+	merged := MergeActionCardMetadata(cards, []ActionCard{{
+		ID:  "11030807301645194019",
+		URL: "http://googleusercontent.com/action_card_content/11030807301645194019",
+	}})
+	if len(merged) != 1 || merged[0].Title != "Run delegate_task?" || merged[0].AllowReply != "Allow" {
+		t.Fatalf("MergeActionCardMetadata lost decoded fields: %+v", merged)
+	}
+	if cleared := MergeActionCardMetadata(cards, nil); len(cleared) != 0 {
+		t.Fatalf("MergeActionCardMetadata should not revive removed cards: %+v", cleared)
+	}
+}
+
+func FuzzDecodeActionCardExtensions(f *testing.F) {
+	f.Add(buildConfirmationCard154Fixture())
+	f.Add([]byte{})
+	f.Add([]byte{0x9a, 0x02, 0x00})
+	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		cards := decodeActionCardExtensions(data)
+		for _, c := range cards {
+			if c.ID == "" && c.Title == "" && c.Description == "" {
+				t.Fatalf("returned empty ActionCard: %+v", c)
+			}
+		}
+		_ = MergeActionCardMetadata(cards, cards)
+	})
+}
+
 func TestExtractActionCardsPreservesCodeBlocks(t *testing.T) {
 	raw := "예시:\n```\nhttp://googleusercontent.com/action_card_content/999\n```\n"
 	cleaned, cards := extractActionCards(raw)
@@ -1185,4 +1357,278 @@ func TestHalfStreamedActionCardURLIsNeverShown(t *testing.T) {
 			t.Fatalf("%q was changed to %q %+v", text, got.Text, got.ActionCards)
 		}
 	}
+}
+
+func TestStripFileTags(t *testing.T) {
+	const uuid1 = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+	const uuid2 = "ABCDEF01-2345-6789-abcd-0123456789ef"
+	tag1 := "[file-tag: code-generated-file-" + uuid1 + "]"
+	tag2 := "[file-tag: code-generated-file-" + uuid2 + "]"
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "complete marker between paragraphs",
+			in:   "Here is your CSV.\n\n" + tag1 + "\n\nLet me know if you need changes.",
+			want: "Here is your CSV.\n\nLet me know if you need changes.",
+		},
+		{
+			name: "complete marker on single line between lines",
+			in:   "Created report.csv:\n" + tag1 + "\nSummary follows.",
+			want: "Created report.csv:\nSummary follows.",
+		},
+		{
+			name: "complete marker at end of message",
+			in:   "Here is your file.\n\n" + tag1,
+			want: "Here is your file.",
+		},
+		{
+			name: "complete marker at start of message",
+			in:   tag1 + "\n\nHere is your file.",
+			want: "Here is your file.",
+		},
+		{
+			name: "only complete marker",
+			in:   tag1,
+			want: "",
+		},
+		{
+			name: "inline marker between words",
+			in:   "Before " + tag1 + " After",
+			want: "Before After",
+		},
+		{
+			name: "inline marker at end of line",
+			in:   "Here is the file: " + tag1,
+			want: "Here is the file:",
+		},
+		{
+			name: "inline marker at start of line",
+			in:   tag1 + " Summary.",
+			want: "Summary.",
+		},
+		{
+			name: "marker immediately followed by text",
+			in:   "Before " + tag1 + "After",
+			want: "Before After",
+		},
+		{
+			name: "marker tightly between words",
+			in:   "Before" + tag1 + "After",
+			want: "BeforeAfter",
+		},
+		{
+			name: "multiple markers on consecutive lines",
+			in:   "Files ready.\n\n" + tag1 + "\n" + tag2 + "\n\nDone.",
+			want: "Files ready.\n\nDone.",
+		},
+		{
+			name: "multiple markers inline",
+			in:   "Files " + tag1 + " " + tag2 + " ready.",
+			want: "Files ready.",
+		},
+		{
+			name: "mid-stream bare prefix",
+			in:   "Here is your file.\n\n[file-tag:",
+			want: "Here is your file.",
+		},
+		{
+			name: "mid-stream partial id",
+			in:   "Here is your file. [file-tag: code-generated-file-abc",
+			want: "Here is your file.",
+		},
+		{
+			name: "preserved inside fenced backtick code block",
+			in:   "Example:\n```text\n" + tag1 + "\n```\nEnd.",
+			want: "Example:\n```text\n" + tag1 + "\n```\nEnd.",
+		},
+		{
+			name: "preserved inside fenced tilde code block",
+			in:   "Example:\n~~~\n" + tag1 + "\n~~~",
+			want: "Example:\n~~~\n" + tag1 + "\n~~~",
+		},
+		{
+			name: "preserved inside unclosed fenced code block",
+			in:   "Example:\n```\n" + tag1 + "\n[file-tag: code-generated-file-abc",
+			want: "Example:\n```\n" + tag1 + "\n[file-tag: code-generated-file-abc",
+		},
+		{
+			name: "preserved inside inline code span",
+			in:   "Literal `" + tag1 + "` and `[file-tag:` stay.",
+			want: "Literal `" + tag1 + "` and `[file-tag:` stay.",
+		},
+		{
+			name: "mixed code span and real marker on same line",
+			in:   "Doc `" + tag1 + "` " + tag2,
+			want: "Doc `" + tag1 + "`",
+		},
+		{
+			name: "mixed incomplete code span and incomplete trailing marker",
+			in:   "Doc `[file-tag: partial` and [file-tag: code-generated-file-abc",
+			want: "Doc `[file-tag: partial` and",
+		},
+		{
+			name: "blank lines inside code block preserved when stripping outside",
+			in:   "Intro\n\n```py\na = 1\n\n\n\nb = 2\n```\n\n" + tag1,
+			want: "Intro\n\n```py\na = 1\n\n\n\nb = 2\n```\n",
+		},
+		{
+			name: "unrelated bracket text preserved",
+			in:   "See [note], [file-tag: other], [file-tag: code-generated-file-], [file-tag: code-generated-file-xyz].",
+			want: "See [note], [file-tag: other], [file-tag: code-generated-file-], [file-tag: code-generated-file-xyz].",
+		},
+		{
+			name: "unclosed non-trailing file-tag in middle of text preserved",
+			in:   "Line 1 [file-tag: draft\nLine 2 normal",
+			want: "Line 1 [file-tag: draft\nLine 2 normal",
+		},
+		{
+			name: "crlf line endings",
+			in:   "Line 1\r\n" + tag1 + "\r\nLine 2",
+			want: "Line 1\r\nLine 2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripFileTags(tc.in); got != tc.want {
+				t.Fatalf("stripFileTags(%q)\ngot  = %q\nwant = %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDecodeModelResponseAndStreamStripsFileTags(t *testing.T) {
+	const tag = "[file-tag: code-generated-file-12345678-90ab-cdef-1234-567890abcdef]"
+
+	buildStreamFrame := func(display, clean string, completeness int32) []byte {
+		dt := NewBuilder()
+		dt.AppendString(1, display)
+		mr := NewBuilder()
+		mr.AppendString(1, "rc_file")
+		mr.AppendMessage(2, dt.Bytes())
+		if clean != "" {
+			mr.AppendString(4, clean)
+		}
+		mr.AppendInt32(19, completeness)
+
+		ids := NewBuilder()
+		ids.AppendString(1, "c_file")
+		ids.AppendString(2, "r_file")
+
+		cgr := NewBuilder()
+		cgr.AppendMessage(1, mr.Bytes())
+		cgr.AppendMessage(2, ids.Bytes())
+
+		stream := NewBuilder()
+		stream.AppendMessage(1, cgr.Bytes())
+
+		frame := NewBuilder()
+		frame.AppendMessage(extClientGenerateRespStream, stream.Bytes())
+		return frame.Bytes()
+	}
+
+	fullDisplay := "Created report.csv.\n\n" + tag + "\n\nReady to download."
+	for cut := strings.Index(fullDisplay, "[file-tag:") + len("[file-tag:"); cut <= len(fullDisplay); cut++ {
+		chunks, err := DecodeProcessQueryResponseFrame(buildStreamFrame(fullDisplay[:cut], "", CompletenessPartial))
+		if err != nil || len(chunks) != 1 {
+			t.Fatalf("DecodeProcessQueryResponseFrame failed at cut %d: chunks=%d err=%v", cut, len(chunks), err)
+		}
+		if strings.Contains(chunks[0].Text, "[file-tag:") {
+			t.Fatalf("raw file-tag leaked at cut %d: %q", cut, chunks[0].Text)
+		}
+	}
+
+	chunks, err := DecodeProcessQueryResponseFrame(buildStreamFrame(fullDisplay, "", CompletenessComplete))
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("DecodeProcessQueryResponseFrame complete failed: chunks=%d err=%v", len(chunks), err)
+	}
+	if want := "Created report.csv.\n\nReady to download."; chunks[0].Text != want {
+		t.Fatalf("complete stream text mismatch: got=%q want=%q", chunks[0].Text, want)
+	}
+
+	codeDisplay := "Format:\n```\n" + tag + "\n```\nInline `" + tag + "`."
+	codeChunks, err := DecodeProcessQueryResponseFrame(buildStreamFrame(codeDisplay, "", CompletenessComplete))
+	if err != nil || len(codeChunks) != 1 {
+		t.Fatalf("DecodeProcessQueryResponseFrame code failed: chunks=%d err=%v", len(codeChunks), err)
+	}
+	if codeChunks[0].Text != codeDisplay {
+		t.Fatalf("code block file-tag was altered: got=%q want=%q", codeChunks[0].Text, codeDisplay)
+	}
+
+	mrSaved := NewBuilder()
+	mrSaved.AppendString(1, "rc_saved")
+	dtSaved := NewBuilder()
+	dtSaved.AppendString(1, "Saved.\n\n"+tag)
+	mrSaved.AppendMessage(2, dtSaved.Bytes())
+	mrSaved.AppendString(4, "Saved.\n\n"+tag)
+	mrSaved.AppendInt32(19, CompletenessComplete)
+	savedResp := NewBuilder()
+	savedResp.AppendMessage(1, mrSaved.Bytes())
+	gotTurn := decodeTestTurn(t, savedResp.Bytes())
+	if gotTurn.ModelText != "Saved." {
+		t.Fatalf("saved turn leaked file-tag via cleanText: got=%q want=%q", gotTurn.ModelText, "Saved.")
+	}
+
+	revealedList := turnWithAnswer("rc_rev", "Intro.\n\n"+tag+"\n\n"+lmdxURL+"Ab1", "Intro.\n\n"+tag, CompletenessComplete)
+	revRes, err := DecodeListConversationTurnsRevealed(revealedList, map[string]RevealedText{
+		"rc_rev": {Display: "Intro.\n\n" + tag, Clean: "Intro.\n\n" + tag},
+	})
+	if err != nil || len(revRes.Turns) != 1 || revRes.Turns[0].ModelText != "Intro." {
+		t.Fatalf("revealed turn leaked file-tag: turns=%+v err=%v", revRes.Turns, err)
+	}
+}
+
+func FuzzStripFileTags(f *testing.F) {
+	seeds := []string{
+		"",
+		"plain text",
+		"[file-tag:",
+		"[file-tag: code-generated-file-1234abcd-5678-ef90-1234-567890abcdef]",
+		"Intro\n\n[file-tag: code-generated-file-a1b2]\n\nOutro",
+		"Intro [file-tag: code-generated-file-a1b2",
+		"```\n[file-tag: code-generated-file-a1b2]\n```",
+		"```\n[file-tag: code-generated-file-a1b2",
+		"`[file-tag: code-generated-file-a1b2]` [file-tag: code-generated-file-c3d4]",
+		"[file-tag:[file-tag: code-generated-file-a1b2]",
+		"A\r\n[file-tag: code-generated-file-a1b2]\r\nB",
+		"x\x00[file-tag: code-generated-file-a1b2]\x00y",
+		strings.Repeat("[file-tag: code-generated-file-1] ", 50),
+		strings.Repeat("`", 40) + "[file-tag: code-generated-file-1]" + strings.Repeat("`", 40),
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+
+	completeTagRe := regexp.MustCompile(`\[file-tag: code-generated-file-[0-9a-fA-F-]+\]`)
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		out := stripFileTags(raw)
+		if len(out) > len(raw) {
+			t.Fatalf("output grew: len(raw)=%d len(out)=%d raw=%q out=%q", len(raw), len(out), raw, out)
+		}
+		if utf8.ValidString(raw) && !utf8.ValidString(out) {
+			t.Fatalf("valid UTF-8 became invalid: raw=%q out=%q", raw, out)
+		}
+		if !strings.Contains(raw, fileTagPrefix) && out != raw {
+			t.Fatalf("input without file-tag prefix changed: raw=%q out=%q", raw, out)
+		}
+		cursor := 0
+		for _, r := range markdownCodeRanges(raw) {
+			code := raw[r[0]:r[1]]
+			idx := strings.Index(out[cursor:], code)
+			if idx < 0 {
+				t.Fatalf("markdown code range lost: code=%q raw=%q out=%q", code, raw, out)
+			}
+			cursor += idx + len(code)
+		}
+		if !strings.ContainsAny(raw, "`~") && strings.Count(raw, "[file-tag:") <= 1 {
+			if completeTagRe.MatchString(out) {
+				t.Fatalf("complete file-tag remained outside code: raw=%q out=%q", raw, out)
+			}
+		}
+	})
 }
