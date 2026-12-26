@@ -8,6 +8,10 @@ During release, `.github/workflows/release.yml` promotes `## [Unreleased]` to `#
 
 <!-- Add user-facing changes in English under ### Highlights, ### Features, or ### Fixes & Polish. -->
 
+### Fixes & Polish
+
+- **Question Cards Survive Switching Chats**: If you switch to another chat or close the window while Gemini is still sending a question card, the card is now saved in the background so it is waiting when you come back. Pressing Stop or deleting the chat still cancels it.
+
 ## [v0.10.1] - 2026-12-23
 
 
