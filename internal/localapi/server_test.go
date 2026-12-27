@@ -1072,6 +1072,7 @@ func TestHandleChatStreamAnnotatesOnlyFinishedAnswer(t *testing.T) {
 		}), nil)
 		srv := NewServer(&config.Config{DeviceID: "DEV-A"}, cli, filepath.Join(t.TempDir(), "s.sock"))
 		var asked []ToolTurn
+		srv.turnWait.poll = time.Millisecond
 		srv.SetRemoteController(&fakeRemoteController{annotateFn: func(turn ToolTurn, _ []proto.RemoteToolActivity) {
 			asked = append(asked, turn)
 		}})
